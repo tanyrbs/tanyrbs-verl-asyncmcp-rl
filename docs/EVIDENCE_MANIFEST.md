@@ -46,6 +46,9 @@
 | `EV-GATE5B-LOCAL-E2E` | `docs/impl_notes/runs/gate5b_local_e2e/evidence/trajectories.jsonl` | 31,225 | `5b0780d342106c01e72fdf4ceccb6d1b10b78dc135ae1ca9359e159ec1da7438` | R1 本地真实 TCP HTTP+SQLite E2E（4 轨：`+1.0/-1.0/+0.5`/HTTP 503，真 `<tools>` 进模板、非空 `tool_records`、`gvpo_taca` 生效、0 shm 泄漏；`local_http_sqlite_harness_not_official_openenv`，官方 `OpenEnv@be4c714` 待 Colab `--mode live_openenv`） |
 | `EV-GATE5B-LOCAL-E2E` | `docs/impl_notes/runs/gate5b_local_e2e/evidence/e2e_report.json` | 6,580 | `641e5b6849a2ad43e6382cb309cd6cd04a3fe7560b08f466b3c0d835eb677cf3` | R1 本地 E2E 汇总报告（18/18 checks 通过，含 `official_openenv_local_check.available=false` 如实披露） |
 | `EV-GATE5B-LOCAL-E2E` | `docs/impl_notes/runs/gate5b_local_e2e/evidence/MANIFEST.sha256` | 167 | `e6fedda7c79465398688fbbf19afe8936463a6ce3326feb4d454696241d2342e` | R1 本地 E2E 校验清单（`verify_sha256_manifest` 通过） |
+| `EV-GATE7-REPRO` | `docs/impl_notes/runs/gate7_audit/evidence/gate7_repro_audit.json` | 47,051 | `fe2f0045aaeeb924107ec12ba52cc6ac5fa47be7c7e80e7f2ba401acde0a5e6f` | R2 可复算 Gate 7 审计（815 洁净环境、`8150` 唯一总题、`6761=6105+656`、`6107→6104` 3 题隔离、`10×4+70×3=250` 前缀与 `406` 未使用 held-out、word-level 13-gram=0；本机无 `awm_data` 如实标 `table_tool_names_available_locally=false`，支持 Colab `--awm-data-dir`） |
+| `EV-GATE7-REPRO` | `docs/impl_notes/runs/gate7_audit/evidence/tool_schema_length_audit.json` | 20,153 | `2a79a6dced80659d10f95e5536151452db8be2faa7f53226e14c6abddc67923d` | R2 tool-schema 长度审计（`num_tools>42`：训 `967/6104`、测 `30/250`，max `72`；Stage A smoke cap 42 vs 生产 `bucket_std+bucket_heavy` 与动态 `<=3840` 策略；本机保守三档估算，Colab 支持 `--tokenizer-path`/`--awm-data-dir`） |
+| `EV-GATE7-REPRO` | `docs/impl_notes/runs/gate7_audit/evidence/MANIFEST.sha256` | 185 | `f42f9fcaccca432ff2317b646a173204f35b4081212ca85a00c7e525fcda6bfc` | R2 Gate 7 与长度审计校验清单（`verify_sha256_manifest` 通过） |
 
 ---
 
