@@ -1,7 +1,7 @@
 # ARM1_DAPO_TIS — Evidence Index
 
 > Owner: **anti**  
-> Last Updated: 2026-12-14  
+> Last Updated: 2026-12-15  
 > Rule: 完整 SHA256 清单见 [EVIDENCE_MANIFEST.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/EVIDENCE_MANIFEST.md) §4；跨臂分析见 [PHASE0_FINDINGS_2026-12-14.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/PHASE0_FINDINGS_2026-12-14.md)。
 
 ---
@@ -20,6 +20,6 @@
 
 ## 2. 关键原始发现与关联结论（详见 `CLAIM_LEDGER`）
 
-- **已验证（`verified`）**：`CLM-008`（r2 共享 `POOL-K4-V2-35` 同 SHA）、`CLM-012`（全三条 lag 均 0–5）、`CLM-015`（r2 `post_merge_max_w_delta` 从 Step 6 起饱和 1 bf16 ULP；另原 `r2/metrics.jsonl` Step 6 出现 `k3_kl_adj` 单步尖峰 `43.12`，提示高 lr 探针下 KL 稳定性风险）。
+- **已验证（`verified`）**：`CLM-008`（r2 共享 `POOL-K4-V2-35` 同 SHA）、`CLM-012`（全三条 lag 均 0–5）、`CLM-015`（r2 `post_merge_max_w_delta` 从 Step 6 起饱和 1 bf16 ULP）、`CLM-021`（r2 Step 6/9 `k3_kl_raw=43.12/11.47` 为样本级 k3 估计器单 token 离群放大而非真实策略漂移，精确支撑 KL `d_kl_rev_in` 仅 `0.0046/0.0059`；`k3_kl_raw` 单独不得作 movement/漂移证据）。
 - **已作废（`invalidated`）**：`CLM-009`（35=fallback）、`CLM-013`（Steps 10–20 真 off-policy）、`CLM-014`（与 Arm 2b 头对头）、`CLM-019`（无分母 77.8% / `bnd_pass` 信号）。
 - **T0 交叉证据**：`t0_audit_k4_704.json`（`EV-ARM1-TUNED`）中 `hard_4xx` 不通过 `B_exec` 门槛且捕获 `http_500_app` 49/704，支持 `DEC-006` 暂缓 `B_exec` 准入与真 `verl` 5xx `failure_keys` 强校验。

@@ -49,6 +49,8 @@
 | `EV-GATE7-REPRO` | `docs/impl_notes/runs/gate7_audit/evidence/gate7_repro_audit.json` | 47,051 | `fe2f0045aaeeb924107ec12ba52cc6ac5fa47be7c7e80e7f2ba401acde0a5e6f` | R2 可复算 Gate 7 审计（815 洁净环境、`8150` 唯一总题、`6761=6105+656`、`6107→6104` 3 题隔离、`10×4+70×3=250` 前缀与 `406` 未使用 held-out、word-level 13-gram=0；本机无 `awm_data` 如实标 `table_tool_names_available_locally=false`，支持 Colab `--awm-data-dir`） |
 | `EV-GATE7-REPRO` | `docs/impl_notes/runs/gate7_audit/evidence/tool_schema_length_audit.json` | 20,153 | `2a79a6dced80659d10f95e5536151452db8be2faa7f53226e14c6abddc67923d` | R2 tool-schema 长度审计（`num_tools>42`：训 `967/6104`、测 `30/250`，max `72`；Stage A smoke cap 42 vs 生产 `bucket_std+bucket_heavy` 与动态 `<=3840` 策略；本机保守三档估算，Colab 支持 `--tokenizer-path`/`--awm-data-dir`） |
 | `EV-GATE7-REPRO` | `docs/impl_notes/runs/gate7_audit/evidence/MANIFEST.sha256` | 185 | `f42f9fcaccca432ff2317b646a173204f35b4081212ca85a00c7e525fcda6bfc` | R2 Gate 7 与长度审计校验清单（`verify_sha256_manifest` 通过） |
+| `EV-CLOSURE-AUDIT` | `docs/audit/FIX_AND_PLAN_DELTA_2026-12-15.md` | 49,634 | `52d753c355789eff459319fc5e85ed6b564473aeadf03258d11960a8e22fb926` | M7 工程收口完整修复台账（D-01..D-18）、计划变更汇总与本地证据 SHA 表（`01a13c7..02ea092`） |
+| `EV-CLOSURE-AUDIT` | `patches/verl_9cd40aa_gate5b.patch` | 17,419 | `63b98293c60841fce0496e8a8809601b7f63c9c94e54a0f5a9c6ac169df26cb5` | M6 更新后 4 文件最小补丁（含 `score_centering_ppo_loss` snapshot-before-pop + 精确 `sc_d_kl_fwd_in`，`PASS_VERL_9CD40AA` + 隔离 `py_compile` 绿） |
 
 ---
 

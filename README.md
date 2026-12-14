@@ -22,12 +22,13 @@
 - **全仓文档地图与旧→新映射**：[docs/DOC_MAP.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/DOC_MAP.md)
 - **总表与附表**：[RUN_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/RUN_REGISTRY.md) | [POOL_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/POOL_REGISTRY.md) | [CLAIM_LEDGER.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/CLAIM_LEDGER.md) | [DECISIONS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/DECISIONS.md) | [EVIDENCE_MANIFEST.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/EVIDENCE_MANIFEST.md)
 - **阶段复盘**：[docs/experiments/PHASE0_FINDINGS_2026-12-14.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/PHASE0_FINDINGS_2026-12-14.md)
+- **Gate 5b 工程收口修复与计划增量审计**：[docs/audit/FIX_AND_PLAN_DELTA_2026-12-15.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/FIX_AND_PLAN_DELTA_2026-12-15.md)
 - **分实验目录**：
   - [ARM2B_RSC_TIS](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/ARM2B_RSC_TIS/STATUS.md)（旗舰 `RSC+TIS`）
   - [ARM1_DAPO_TIS](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/ARM1_DAPO_TIS/STATUS.md)（基线 `DAPO+TIS`）
   - [ARM2A_SFC_KL](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/ARM2A_SFC_KL/STATUS.md)（对照 `SFC+KL`）
   - [ARM0_SFT](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/ARM0_SFT/STATUS.md)（冷启动 SFT）
   - [BASELINE](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/BASELINE/STATUS.md)（Base 评测与 Gate 1–7）
-- **合同 / 裁决 / 原始证据**：`docs/tasks/` | `docs/reviews/` | `docs/audit/`
+- **合同 / 现行裁决 / 原始证据与审计报告**：`docs/tasks/` | `docs/audit/` | `docs/DECISIONS.md` + `docs/CLAIM_LEDGER.md`（`docs/reviews/` 为 `DEC-007` 冻结只读历史参考，不再写入）
 - **根治理文件**：[OWNERS.md](file:///D:/00_project/AsyncMCP-RL-v2/OWNERS.md) | [AGENTS.md](file:///D:/00_project/AsyncMCP-RL-v2/AGENTS.md)
 - **历史归档与只读参考**：`docs/archive/2026-12-14/` | `docs/plan/` | `docs/reference/`

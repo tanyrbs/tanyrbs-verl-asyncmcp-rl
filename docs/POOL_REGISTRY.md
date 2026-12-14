@@ -16,7 +16,7 @@
 | **`POOL-K4-ARM1-30`** | Phase 0 Arm 1 Tuned Final | `176`（140 normal + 36 boundary；704 raw trajs） | `4/8`（20×K4 + 10×K8） | `30`（25 normal + 5 boundary：`2 tool_missing + 2 state_deficient + 1 param_missing[4/4全pass]`；29 empirically mixed；`boundary_share=16.7%`） | `docs/impl_notes/runs/arm1/evidence/tuned/screened_k4_pool_arm1.json` | `8dd1e8fd1ddf882f7d12f672faa45faab012970e053270cc5dcd9b922d3bfbd9` | `ds_arm1_dapo_tuned_l4`（历史旧池，不再复用） |
 | **`POOL-UNSCREENED-V1`** | Phase 0 Unscreened | `UNVERIFIED` | `—` | `UNVERIFIED`（前 9 步实测 `16.7%` overall boundary，逐 step `0–25%`，见 `CLM-019`） | `UNVERIFIED`（未落盘文件） | `UNVERIFIED` | `arm2b_rsc_gvpo_l4_long` |
 | **`POOL-UNSCREENED-ARM1`** | Phase 0 Unscreened | `UNVERIFIED` | `—` | `UNVERIFIED`（前 9 步实测 `16.7%` overall boundary，逐 step `0–25%`，见 `CLM-019`） | `UNVERIFIED`（未落盘文件） | `UNVERIFIED` | `ds_arm1_dapo_tis_l4` |
-| **`POOL-PROD-2000`** | Production Target（未冻结） | `6,104`（源 `POOL-TRAIN-CAND-6107` 经 `DEC-010` 隔离后有效洁净题） | `4` | `2,000`（目标含 15–18% 三子类边界；**尚未生成/冻结**；须过 `DEC-008`/`DEC-010` 严格 `K=4` + `0<pass<K` 真 mixed 含 `param_missing` + 含完整 tool schema 的 tokenizer 长度审计 + 全候选 outcome + `source_csv_sha256`/零重叠 + SHA 门禁） | `PENDING` | `PENDING` | 计划用于 AutoDL 80 步正式矩阵及真 `verl` 单卡短跑 |
+| **`POOL-PROD-2000`** | Production Target（未冻结） | `6,104`（源 `POOL-TRAIN-CAND-6107` 经 `DEC-010` 隔离后有效洁净题） | `4` | `2,000`（目标含 15–18% 三子类边界；**尚未生成/冻结**；M4 `f90a81f` 已交付 builder/三子类边界生成器/工具长度审计策略，待 Step 4 真 `verl` outcomes 构建；须过 `DEC-008`/`DEC-010` 严格 `K=4` + `0<pass<K` 真 mixed 含 `param_missing` + 含完整 tool schema 的 tokenizer 长度审计 + `bucket_std+bucket_heavy` 动态 cap `<=3840` + 全候选 outcome + `source_csv_sha256`/零重叠 + SHA 门禁） | `PENDING` | `PENDING` | 计划用于 AutoDL 80 步正式矩阵及真 `verl` 单卡短跑 |
 
 ---
 

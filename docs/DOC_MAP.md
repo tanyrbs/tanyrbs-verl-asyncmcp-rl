@@ -1,7 +1,7 @@
 # DOC_MAP — 全仓文档导航与旧→新路径映射
 
 > Owner: **anti**  
-> Last Updated: 2026-12-14  
+> Last Updated: 2026-12-15  
 > Replaces: `docs/impl_notes/INDEX.md`（已归档至 [docs/archive/2026-12-14/INDEX.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/archive/2026-12-14/INDEX.md)）
 
 ---
@@ -39,11 +39,11 @@
 - `docs/experiments/BASELINE/` — [RUN_CARD.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/BASELINE/RUN_CARD.md) | [EVIDENCE.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/BASELINE/EVIDENCE.md) | [STATUS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/BASELINE/STATUS.md)
 
 ### 任务合同、审查裁决、原始证据与实现者 Lane
-- **合同与子代理指派总账（`docs/tasks/`，anti）**：[TASK-gate5b.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/TASK-gate5b.md)、[TASK-matrix.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/TASK-matrix.md)、[TASK_TEMPLATE.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/TASK_TEMPLATE.md)、[DISPATCH_LOG.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/DISPATCH_LOG.md)（全仓所有子代理/Worker 对话与命令指派总账，每次交互实时更新）
-- **裁决（`docs/reviews/`，2026-12-14 起降级为只读历史参考，现行裁决见 `DECISIONS.md`（`DEC-007`））**：[REVIEW-strict-audit-2026-12-14.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/reviews/REVIEW-strict-audit-2026-12-14.md)、[REVIEW-doc-consistency-2026-12-14.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/reviews/REVIEW-doc-consistency-2026-12-14.md)、[REVIEW-algo-decision.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/reviews/REVIEW-algo-decision.md)、[DS_gate_review.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/reviews/DS_gate_review.md)、[DS审查意见.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/reviews/DS审查意见.md)
-- **原始证据（`docs/audit/`，anti，不可变）**：`environment.lock`、`step1_source_audit.md`、`DS_review_results.md`、`gate4..7`、`gate5b_colab.md`（纯组件 smoke 实测）、`EXP-2026-12-14-async-drift-sweep.md` + JSON、`bf16_merge_ulp_2026-12-14.json`
+- **合同与子代理指派总账（`docs/tasks/`，anti）**：[TASK-gate5b.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/TASK-gate5b.md)、[TASK-matrix.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/TASK-matrix.md)、[TASK_TEMPLATE.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/TASK_TEMPLATE.md)、[DISPATCH_LOG.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/DISPATCH_LOG.md)（全仓所有子代理/Worker 对话与命令指派总账，每次交互实时更新，唯一真相源）
+- **历史审查归档（`docs/reviews/`，2026-12-14 起冻结只读历史参考；现行裁决见 `DECISIONS.md`/`CLAIM_LEDGER.md` 与 `docs/audit/` 报告，`DEC-007`/`DEC-008`）**：[REVIEW-strict-audit-2026-12-14.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/reviews/REVIEW-strict-audit-2026-12-14.md)、[REVIEW-doc-consistency-2026-12-14.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/reviews/REVIEW-doc-consistency-2026-12-14.md)、[REVIEW-algo-decision.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/reviews/REVIEW-algo-decision.md)、[DS_gate_review.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/reviews/DS_gate_review.md)、[DS审查意见.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/reviews/DS审查意见.md)
+- **原始证据与现行审计（`docs/audit/`，anti）**：`environment.lock`、`step1_source_audit.md`、`DS_review_results.md`、`gate4..7`、`gate5b_colab.md`（纯组件 smoke 实测）、`EXP-2026-12-14-async-drift-sweep.md` + JSON、`bf16_merge_ulp_2026-12-14.json`；**Gate 5b 工程收口完整修复 + 计划增量 + 本地 SHA 证据总账**：[FIX_AND_PLAN_DELTA_2026-12-15.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/FIX_AND_PLAN_DELTA_2026-12-15.md)（现行审计报告；原始证据仍不可删改）
 - **实现者 Lane（`docs/impl_notes/`，DS）**：[README.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/impl_notes/README.md)、[CHANGESET_TEMPLATE.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/impl_notes/CHANGESET_TEMPLATE.md)、以及原位保留的 `runs/{arm1,arm2b}/evidence/**`（原始工件，绝不删）
-- **只读保护**：`docs/plan/`、`docs/reference/`、`data/frozen/`、`archive/reference/`
+- **只读保护**：`docs/plan/`、`docs/reference/`、`data/frozen/`、`archive/reference/`、`docs/reviews/`（`DEC-007` 冻结只读历史参考）
 
 ---
 

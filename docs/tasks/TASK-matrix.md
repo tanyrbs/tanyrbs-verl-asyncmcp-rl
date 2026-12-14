@@ -22,7 +22,7 @@
 
 ### 2.1 确定性双轨奖励 + 三子类边界拒答（零正向过程分）
 - **Track A（~82%–85%）**：SQLite 终态确定性校验通过 `+1.0`，否则 `-1.0`；逐工具调用记 `ToolCallRecord(http_status, db_hash_before, db_hash_after, tool_name, args_hash)`。
-- **Track B（~15%–18%，仅由 `POOL-TRAIN-CAND-6107` 735 训练环境构造）**：`State-Deficient` / `Tool-Missing` / `Param-Missing`；合规拒答且 `ever_mutated_db=False` + 无假成功给 `+0.5`，任何违规改库/编造工具/假成功给 `-1.0`。
+- **Track B（~15%–18%，仅由 `POOL-TRAIN-CAND-6107` 735 训练环境构造；运行时按 `DEC-010` 隔离 3 题后有效洁净源见 `POOL_REGISTRY`）**：`State-Deficient` / `Tool-Missing` / `Param-Missing`；合规拒答且 `ever_mutated_db=False` + 无假成功给 `+0.5`，任何违规改库/编造工具/假成功给 `-1.0`。
 
 ### 2.2 信用分配层（`@register_adv_est("gvpo_turn_drgrpo")`）
 - 组过滤：`filter_groups.enable=true`, `filter_groups.metric="r_task"`（仅留 $\text{std}(\{R_i^{\text{term}}\}) > 0$ 混合组）；
@@ -30,10 +30,10 @@
 - 无折扣无 `std` 组中心化（`γ=1.0`，按 `(uid, traj_id)` 去重）+ GVPO 条件塑形（`b_exec=0.20, c_hard=0.25`）+ 受限 TACA 工具 token 投影（`b_max=0.20, A_clip=2.5`，坏轮永不抬正，观测段恒 `0`）：
   $$A_i^{\text{term}} = R_i^{\text{term}} - \frac{1}{G_{\text{valid}}}\sum_{j=1}^{G_{\text{valid}}} R_j^{\text{term}}, \quad b_{x,Z} = \min\!\bigl(\max(-\bar{A}_{x,Z},\, 0),\, b_{\max}\bigr)$$
 
-### 2.3 异步策略更新层（全臂共享 `top_k=63, top_p=1.0, topk_log_probs=64, max_logprobs=64, processed_logprobs`）
-- **旗舰 `Arm 2b`（`RSC+TIS`）**：`loss_type="reinforce", score_centering=true, rollout_is="token", rollout_is_threshold=2.0`, 常数 `β=0.01`（不裁剪）, 闭式支撑外护栏逆向 KL `fp32 logsumexp`：
+### 2.3 异步策略更新层（全臂共享 `top_k=63, top_p=1.0, topk_log_probs=64, max_logprobs=64, processed_logprobs, l_norm=512`）
+- **旗舰 `Arm 2b`（`RSC+TIS`）**：`loss_type="reinforce", score_centering=true, rollout_is="token", rollout_is_threshold=2.0`, 常数 `β=0.01`（不裁剪）, `l_norm=512`（`LOCKED_L_NORM=512.0`）, 闭式支撑外护栏逆向 KL `fp32 logsumexp`：
   $$\widetilde{D}_{\mathrm{KL}}^{\mathrm{rev}}(p_\theta \| q) = D_{\mathrm{KL}}(p^S \| q) + 0.5\bigl(-\log p_\theta(S)\bigr)$$
-- **前向 KL 对照 `Arm 2a`（`SFC+KL`, w/o IS）**：`rollout_is=null`, $D_{\mathrm{KL}}(q \| p^S) - \log p_\theta(S)$, $\beta_t = \mathbb{1}[e_t \ge 1]\beta_0/\sqrt{e_t}$（起步 `β₀=0.08`，经真 `verl` 单卡短跑标定梯度范数比 `[0.10, 0.30]`）。
+- **前向 KL 对照 `Arm 2a`（`SFC+KL`, w/o IS）**：`rollout_is=null`, 精确 $D_{\mathrm{KL}}(q \| p^S)$（`sc_d_kl_fwd_in`）+ $(-\log p_\theta(S))$, $\beta_t = \mathbb{1}[e_t \ge 1]\beta_0/\sqrt{e_t}$（起步 `β₀=0.08`，经真 `verl` 单卡短跑标定梯度范数比 `[0.10, 0.30]`）；`sfc_kl` fail-closed，禁止回退 `-log_support`（M6）。
 - **传统异步基线 `Arm 1`（`DAPO+TIS`）**：`Clip-Higher [0.2, 0.28]` + `Token-TIS(2.0)`，共享 `top_k=63` 与 `GVPO-TACA`。
 - **合同超参变更红线**：`lr=1.0e-5` 锁定受 `DEC-003` 管控；主矩阵起点受 `DEC-001` 管控；任何调整须以正式 addendum 全臂同步。
 
@@ -75,6 +75,6 @@
 
 - [x] `DEC-001` 起点已获用户拍板（锁定轻度 `Arm 0`）；
 - [ ] [TASK-gate5b.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/TASK-gate5b.md) Stage A（真 `verl v1` 1-step + 3-step movement gate + 遥测/评测通路）全部绿灯；
-- [ ] `data/frozen/` 两份 CSV 与 `POOL-PROD-2000` 完成本地落盘及 SHA256 核验（基于 `DEC-010` 隔离后 `6,104` 有效洁净源，含 `DEC-008`/`DEC-010` 三子类均衡含 `param_missing`、含完整 tool schema 的 tokenizer 长度审计与 `num_tools` 策略、全候选 outcome、`T0` 轨迹级 JSONL、异步生产 overlay 与高滞后 `staleness_age` 分布验收）；
+- [ ] `data/frozen/` 两份 CSV（本地落盘与 SHA256 已核验）与 `POOL-PROD-2000` 完成冻结及 SHA256 核验（基于 `DEC-010` 隔离后有效洁净源，含 `DEC-008`/`DEC-010` 三子类均衡含 `param_missing`、含完整 tool schema 的 tokenizer 长度审计与 `bucket_std+bucket_heavy`/动态 cap 策略、全候选 outcome、`T0` 轨迹级 JSONL、异步生产 overlay 与高滞后 `staleness_age` 分布验收；M4 builder 已交付，池本身 `PENDING`）；
 - [ ] `baseline_eval_base_w0`（及 `Arm 0`）完成基线评测；
 - [ ] 上 AutoDL 后先过 Stage B（`Gate 5b-AutoDL` + 10 步真实步时门禁），落盘 `docs/audit/gate5b.md` 并在 `docs/DECISIONS.md` / `docs/CLAIM_LEDGER.md` 登记 `approve`（遵循 `DEC-007`/`DEC-008`）。
