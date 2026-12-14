@@ -623,3 +623,25 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 - `M5_sha`: `4118f057d5d834f70e490154128c2b27864b2979`
 - `M6_sha`: `36afd84969ec93a12c240d78bb9474ad783f28a4`
 
+## 15. Tiny Pre-Upload Hotfix — Nested Ancestor Folders & Optional Parent Folder (2026-12-15, TASK-G5B-M8a)
+
+**M8a changes**:
+1. `scripts/drive_upload_bundle.py::build_plan()`: expand every ancestor prefix for each nested relpath (`docs`, `docs/audit`, `src`, `src/gate5b`, `tests`, `tests/ds_audit`, ...), sorted top-down by `(s.count("/"), s)` so every parent directory precedes all children; fixes live `DriveUploadError: missing parent docs for docs/audit` after the immutable folder was created.
+2. `scripts/drive_upload_bundle.py`: added optional `--parent-folder <name_or_id>` (default `None` = Drive `root`, backward compatible). Existing root name resolves to its existing ID (or creates the named root folder if absent); ID-like token is used directly without duplicate creation; `local_to_colab` is ensured inside that parent folder. Records `"drive_parent_folder"` in `upload_manifest.json` and `upload_receipt.json` (receipt includes `files` with all per-file `drive_file_id`s) and reflects the parent in `bundle_id` / `colab_apply_snippet.sh`.
+3. `scripts/drive_upload_bundle.py`: `_ensure_drive_root` and parent resolution now use paginated `_list_folder` (instead of single-page `--limit 50`), so Drive root entries beyond 50 items (e.g. `AsyncMCP-RL` or existing `local_to_colab`) are never missed or duplicated.
+4. `tests/ds_audit/gate5b_smoke.py`: new `test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload` covering ancestor order, paginated root >50 items, full 32-file `gate5b` mocked `execute_live_upload()` for default root and `--parent-folder AsyncMCP-RL`, every `mkdir` parent-before-child, all 32 files + `MANIFEST.sha256` + `upload_manifest.json` uploaded to exact subfolder IDs, 32 non-null `drive_file_id`s in `upload_manifest.json` + `upload_receipt.json`, and CLI dry-run snippet reflection.
+
+**Updated file SHA256（M8a）**:
+
+| Path | SHA256 |
+|---|---|
+| `scripts/drive_upload_bundle.py` | `9b122725ffcc42b3e13f76801a1d78a9d2e95244b4f64fcf61915c54fe41a295` |
+| `tests/ds_audit/gate5b_smoke.py` | `7227e29d41526a54e79f28c1131dd6f27b952fee0fcfc0a627816d6b1f2c82cd` |
+
+**Verification (verbatim)**:
+- `python -m py_compile scripts/drive_upload_bundle.py tests/ds_audit/gate5b_smoke.py` -> exit 0
+- `python -m pytest tests/ds_audit/ -v` -> `79 passed in 120.35s (0:02:00)`
+- `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_bundle_check_m8a"` -> exit 0; `num_files=32`; `max_observed_file_bytes=169163 <= 583680`; `drive_parent_folder=null`
+- `python scripts/drive_upload_bundle.py --bundle step4_data --dry-run --out-dir "$env:TEMP\step4_bundle_check_m8a"` -> exit 0; `num_files=18`; `max_observed_file_bytes=54540 <= 583680`; `drive_parent_folder=null`
+- `git status --short -- data/frozen` -> 空 (exit 0); zero live `orca drive` upload / zero GPU-h.
+

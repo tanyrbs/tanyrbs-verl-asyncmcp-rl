@@ -239,10 +239,13 @@ def build_plan(
             }
         )
     entries.sort(key=lambda e: e["relpath"])
-    folders = sorted(
-        {str(Path(e["relpath"]).parent).replace("\\", "/") for e in entries if "/" in e["relpath"]},
-        key=lambda s: (s.count("/"), s),
-    )
+    folder_set: set[str] = set()
+    for entry in entries:
+        rel = str(entry["relpath"]).replace("\\", "/")
+        parts = [part for part in rel.split("/")[:-1] if part and part != "."]
+        for depth in range(1, len(parts) + 1):
+            folder_set.add("/".join(parts[:depth]))
+    folders = sorted(folder_set, key=lambda s: (s.count("/"), s))
     return entries, folders, bundle, tag
 
 
@@ -253,10 +256,14 @@ def write_manifest_file(out_dir: Path, entries: list[dict[str, Any]]) -> Path:
     return manifest_path
 
 
-def colab_snippet(folder_name: str, manifest_sha256: str) -> str:
+def colab_snippet(
+    folder_name: str, manifest_sha256: str, parent_folder: str | None = None
+) -> str:
     safe_leaf = folder_name.split("/")[-1]
+    parent_line = f"# Drive parent folder: {parent_folder}\n" if parent_folder else ""
     return (
         f"# DEC-009 Colab apply snippet for bundle {folder_name}\n"
+        f"{parent_line}"
         f"# 1) Sync the Drive folder {safe_leaf} locally (e.g. /content/uploaded_bundle)\n"
         "cd /content/uploaded_bundle\n"
         "sha256sum -c MANIFEST.sha256\n"
@@ -338,29 +345,95 @@ def _list_folder(orca_bin: str, folder: str, *, account: str | None) -> list[dic
         if page_token:
             args += ["--page", page_token]
         res = _drive_json(orca_bin, args, account=account)
-        batch = res.get("files", []) if isinstance(res, dict) else []
-        files.extend(batch)
-        page_token = res.get("nextPageToken") or res.get("next_page_token") if isinstance(res, dict) else None
+        if not isinstance(res, dict):
+            break
+        batch = res.get("files", []) or []
+        if isinstance(batch, list):
+            files.extend(batch)
+        page_token = res.get("nextPageToken") or res.get("next_page_token")
         if not page_token:
             break
     return files
 
 
-def _ensure_drive_root(orca_bin: str, *, account: str | None, folder_name: str) -> str:
-    root_existing = _drive_json(orca_bin, ["list", "root", "--limit", "50"], account=account)
-    files = root_existing.get("files", []) if isinstance(root_existing, dict) else []
+def _is_folder_entry(entry: Any) -> bool:
+    return isinstance(entry, dict) and str(entry.get("mimeType", "")).endswith("folder")
+
+
+def _normalize_parent_folder(parent_folder: str | None) -> str | None:
+    if parent_folder is None:
+        return None
+    value = str(parent_folder).strip()
+    if not value:
+        raise DriveUploadError("--parent-folder must be a non-empty folder name or Drive folder id")
+    if "/" in value or "\\" in value:
+        raise DriveUploadError(
+            f"--parent-folder must be a single folder name or Drive folder id, not a path: {value!r}"
+        )
+    return value
+
+
+def _looks_like_drive_folder_id(value: str) -> bool:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        return False
+    if value.startswith("1") and len(value) >= 10:
+        return True
+    return len(value) >= 12
+
+
+def _find_child_folder(
+    entries: list[dict[str, Any]], folder_name: str, scope: str
+) -> str | None:
     matches = [
-        f
-        for f in files
-        if f.get("name") == folder_name
-        and str(f.get("mimeType", "")).endswith("folder")
+        f for f in entries if _is_folder_entry(f) and f.get("name") == folder_name
     ]
     if len(matches) > 1:
-        raise DriveUploadError(f"multiple '{folder_name}' folders in Drive root; resolve ambiguity first")
+        raise DriveUploadError(
+            f"multiple '{folder_name}' folders in {scope}; resolve ambiguity first"
+        )
     if matches:
         return str(matches[0]["id"])
-    created = _drive_json(orca_bin, ["mkdir", folder_name], account=account)
-    return _extract_id(created)
+    return None
+
+
+def _mkdir_drive_folder(
+    orca_bin: str, *, account: str | None, folder_name: str, parent: str = "root"
+) -> str:
+    args = ["mkdir", folder_name]
+    if parent and parent != "root":
+        args += ["--in", parent]
+    return _extract_id(_drive_json(orca_bin, args, account=account))
+
+
+def _ensure_drive_root(
+    orca_bin: str, *, account: str | None, folder_name: str, parent: str = "root"
+) -> str:
+    scope = "Drive root" if parent == "root" else f"Drive folder {parent!r}"
+    entries = _list_folder(orca_bin, parent, account=account)
+    existing = _find_child_folder(entries, folder_name, scope)
+    if existing is not None:
+        return existing
+    return _mkdir_drive_folder(
+        orca_bin, account=account, folder_name=folder_name, parent=parent
+    )
+
+
+def _resolve_drive_parent_folder_id(
+    orca_bin: str, *, account: str | None, parent_folder: str
+) -> str:
+    value = _normalize_parent_folder(parent_folder)
+    assert value is not None
+    if value.lower() == "root":
+        return "root"
+    entries = _list_folder(orca_bin, "root", account=account)
+    existing = _find_child_folder(entries, value, "Drive root")
+    if existing is not None:
+        return existing
+    if _looks_like_drive_folder_id(value):
+        return value
+    return _mkdir_drive_folder(
+        orca_bin, account=account, folder_name=value, parent="root"
+    )
 
 
 def execute_live_upload(
@@ -375,8 +448,21 @@ def execute_live_upload(
     upload_manifest: dict[str, Any],
     orca_bin: str,
     account: str | None,
+    parent_folder: str | None = None,
 ) -> dict[str, Any]:
-    root_id = _ensure_drive_root(orca_bin, account=account, folder_name=DRIVE_ROOT_FOLDER)
+    drive_parent_folder = _normalize_parent_folder(parent_folder)
+    if drive_parent_folder is None:
+        root_id = _ensure_drive_root(orca_bin, account=account, folder_name=DRIVE_ROOT_FOLDER)
+    else:
+        parent_id = _resolve_drive_parent_folder_id(
+            orca_bin, account=account, parent_folder=drive_parent_folder
+        )
+        root_id = _ensure_drive_root(
+            orca_bin,
+            account=account,
+            folder_name=DRIVE_ROOT_FOLDER,
+            parent=parent_id,
+        )
     existing = _list_folder(orca_bin, root_id, account=account)
     if any(f.get("name") == leaf_name for f in existing):
         raise DriveUploadError(
@@ -412,6 +498,7 @@ def execute_live_upload(
     manifest_res = _drive_json(
         orca_bin, ["upload", str(manifest_path), "--folder", target_id], account=account
     )
+    upload_manifest["drive_parent_folder"] = drive_parent_folder
     upload_manifest["manifest_drive_file_id"] = _extract_id(manifest_res)
     upload_manifest["files"] = [
         {k: v for k, v in entry.items() if k != "source_path"} for entry in entries
@@ -430,10 +517,12 @@ def execute_live_upload(
         json.dumps(
             {
                 "bundle_id": bundle_id,
+                "drive_parent_folder": drive_parent_folder,
                 "destination_folder_id": target_id,
                 "manifest_drive_file_id": upload_manifest["manifest_drive_file_id"],
                 "upload_manifest_drive_file_id": upload_manifest["upload_manifest_drive_file_id"],
                 "manifest_sha256": manifest_sha256,
+                "files": upload_manifest["files"],
             },
             ensure_ascii=False,
             indent=2,
@@ -446,6 +535,7 @@ def execute_live_upload(
         "ok": True,
         "dry_run": False,
         "bundle_id": bundle_id,
+        "drive_parent_folder": drive_parent_folder,
         "destination_folder_id": target_id,
         "manifest_drive_file_id": upload_manifest["manifest_drive_file_id"],
         "upload_manifest_drive_file_id": upload_manifest["upload_manifest_drive_file_id"],
@@ -460,6 +550,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--files", nargs="+", default=None, help="Override bundle with explicit file paths")
     ap.add_argument("--tag", default=None)
     ap.add_argument("--out-dir", default=None, help="Local artifact directory (must be outside git repo unless default)")
+    ap.add_argument(
+        "--parent-folder",
+        default=None,
+        help="Optional Drive parent folder name or folder ID under Drive root (default: Drive root; local_to_colab is ensured inside it)",
+    )
     ap.add_argument("--account", default=None, help="Google account for orca drive --account pass-through")
     ap.add_argument(
         "--orca-bin",
@@ -481,18 +576,24 @@ def main(argv: list[str] | None = None) -> int:
             files = gate5b_bundle_files()
         tag_arg = _sanitize_tag(args.tag if args.tag is not None else args.bundle)
         entries, folders, bundle, tag = build_plan(files=files, bundle=args.bundle, tag=tag_arg)
+        drive_parent_folder = _normalize_parent_folder(args.parent_folder)
         git = git_info()
         now = _dt.datetime.now(_dt.timezone.utc)
         stamp = now.strftime("%Y-%m-%d_%H%M")
         leaf = f"{stamp}_{git['git_short_sha']}_{_sanitize_tag(tag)}"
-        bundle_id = f"{DRIVE_ROOT_FOLDER}/{leaf}"
+        bundle_prefix = (
+            f"{drive_parent_folder}/{DRIVE_ROOT_FOLDER}"
+            if drive_parent_folder
+            else DRIVE_ROOT_FOLDER
+        )
+        bundle_id = f"{bundle_prefix}/{leaf}"
         out_dir = Path(args.out_dir).resolve() if args.out_dir else _default_out_dir(bundle_id)
         _check_out_dir_safe(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
         manifest_path = write_manifest_file(out_dir, entries)
         manifest_sha256 = sha256_file(manifest_path)
-        snippet = colab_snippet(bundle_id, manifest_sha256)
+        snippet = colab_snippet(bundle_id, manifest_sha256, parent_folder=drive_parent_folder)
         snippet_path = out_dir / "colab_apply_snippet.sh"
         snippet_path.write_text(snippet, encoding="utf-8", newline="\n")
 
@@ -506,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
             "destination_folder": bundle_id,
             "leaf_folder": leaf,
             "drive_root_folder": DRIVE_ROOT_FOLDER,
+            "drive_parent_folder": drive_parent_folder,
             "git_head": git["git_head"],
             "git_short_sha": git["git_short_sha"],
             "git_dirty": git["git_dirty"],
@@ -541,6 +643,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ok": True,
                 "dry_run": True,
                 "bundle_id": bundle_id,
+                "drive_parent_folder": drive_parent_folder,
                 "out_dir": str(out_dir),
                 "manifest_path": str(manifest_path),
                 "upload_manifest_path": str(upload_manifest_path),
@@ -564,6 +667,7 @@ def main(argv: list[str] | None = None) -> int:
             upload_manifest=upload_manifest,
             orca_bin=args.orca_bin,
             account=args.account,
+            parent_folder=drive_parent_folder,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0

@@ -68,6 +68,7 @@ from gate5b.telemetry import (  # noqa: E402
     write_manifest,
     write_t0_trajectory_jsonl,
 )
+import drive_upload_bundle as drive_bundle  # noqa: E402
 import gate5b_autodl_run as autodl_run  # noqa: E402
 import verl_gate5b_1step as step1  # noqa: E402
 import verl_movement_gate_3step as movement  # noqa: E402
@@ -1545,6 +1546,326 @@ def test_drive_upload_bundle_dry_run_and_oversize_fail_closed(tmp_path: Path) ->
     assert good.returncode == 0, good.stderr
     override_manifest = json.loads((ok_out / "upload_manifest.json").read_text(encoding="utf-8"))
     assert [f["relpath"] for f in override_manifest["files"]] == ["small.txt"]
+
+
+def test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = drive_bundle.gate5b_bundle_files()
+    assert len(files) == 32
+    entries, folders, bundle, tag = drive_bundle.build_plan(
+        files=files, bundle="gate5b", tag="gate5b"
+    )
+    assert len(entries) == 32 and bundle == "gate5b" and tag == "gate5b"
+
+    required_ancestors = {"docs", "docs/audit", "src", "src/gate5b", "tests", "tests/ds_audit"}
+    assert required_ancestors <= set(folders)
+    folder_index = {name: idx for idx, name in enumerate(folders)}
+    for name in folders:
+        parts = name.split("/")
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            assert parent in folder_index, f"missing ancestor {parent} for {name}"
+            assert folder_index[parent] < folder_index[name], (parent, name)
+    assert folders == sorted(folders, key=lambda s: (s.count("/"), s))
+    assert [name for name in folders if name in required_ancestors] == [
+        "docs",
+        "src",
+        "tests",
+        "docs/audit",
+        "src/gate5b",
+        "tests/ds_audit",
+    ]
+
+    def _run_live_case(parent_folder: str | None, case_name: str) -> None:
+        out_dir = tmp_path / case_name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        case_entries = copy.deepcopy(entries)
+        manifest_path = drive_bundle.write_manifest_file(out_dir, case_entries)
+        manifest_sha256 = drive_bundle.sha256_file(manifest_path)
+        leaf = f"2026-12-15_0500_f11cad0_{case_name}"
+        parent = parent_folder.strip() if parent_folder else None
+        prefix = (
+            f"{parent}/{drive_bundle.DRIVE_ROOT_FOLDER}"
+            if parent
+            else drive_bundle.DRIVE_ROOT_FOLDER
+        )
+        bundle_id = f"{prefix}/{leaf}"
+        snippet = drive_bundle.colab_snippet(bundle_id, manifest_sha256, parent_folder=parent)
+        upload_manifest: dict[str, Any] = {
+            "schema_version": "gate5b_drive_upload_v1",
+            "dec_decision": "DEC-009",
+            "bundle": bundle,
+            "tag": tag,
+            "bundle_id": bundle_id,
+            "folder_name": bundle_id,
+            "destination_folder": bundle_id,
+            "leaf_folder": leaf,
+            "drive_root_folder": drive_bundle.DRIVE_ROOT_FOLDER,
+            "drive_parent_folder": parent,
+            "manifest_sha256": manifest_sha256,
+            "manifest_local_path": str(manifest_path),
+            "colab_snippet": snippet,
+            "folders_required": folders,
+            "num_files": len(case_entries),
+            "files": [
+                {
+                    "relpath": e["relpath"],
+                    "bytes": e["bytes"],
+                    "sha256": e["sha256"],
+                    "drive_file_id": None,
+                }
+                for e in case_entries
+            ],
+        }
+
+        folder_mime = "application/vnd.google-apps.folder"
+        seed_local_id = "1LocalToColabRootFolder000000000001"
+        seed_async_id = "1AsyncMCPRLParentFolder00000000001"
+        root_entries = [
+            {
+                "id": f"decoy_root_{i:02d}",
+                "name": f"decoy_root_{i:02d}",
+                "mimeType": folder_mime,
+            }
+            for i in range(55)
+        ]
+        root_entries.extend(
+            [
+                {"id": seed_local_id, "name": "local_to_colab", "mimeType": folder_mime},
+                {"id": seed_async_id, "name": "AsyncMCP-RL", "mimeType": folder_mime},
+            ]
+        )
+        nodes: dict[str, dict[str, Any]] = {
+            entry["id"]: {
+                "name": entry["name"],
+                "parent_id": "root",
+                "mimeType": folder_mime,
+            }
+            for entry in root_entries
+        }
+        children: dict[str, list[dict[str, Any]]] = {"root": list(root_entries)}
+        mkdir_calls: list[dict[str, Any]] = []
+        upload_calls: list[dict[str, Any]] = []
+        list_calls: list[list[str]] = []
+        next_folder_seq = 0
+        next_file_seq = 0
+
+        def _new_folder_id() -> str:
+            nonlocal next_folder_seq
+            next_folder_seq += 1
+            return f"1MockFolder{next_folder_seq:02d}" + "0" * 20
+
+        def _new_file_id() -> str:
+            nonlocal next_file_seq
+            next_file_seq += 1
+            return f"1MockFile{next_file_seq:03d}" + "0" * 20
+
+        def _fake_drive_json(
+            orca_bin: str, args: list[str], *, account: str | None = None
+        ) -> Any:
+            list_calls.append(list(args))
+            if args[0] == "list":
+                folder_id = args[1]
+                page_token = args[args.index("--page") + 1] if "--page" in args else None
+                items = list(children.get(folder_id, []))
+                if folder_id == "root":
+                    if page_token is None:
+                        payload: dict[str, Any] = {"files": items[:50]}
+                        if len(items) > 50:
+                            payload["nextPageToken"] = "root-page-2"
+                        return payload
+                    assert page_token == "root-page-2"
+                    return {"files": items[50:]}
+                return {"files": items}
+            if args[0] == "mkdir":
+                name = args[1]
+                parent_id = args[args.index("--in") + 1] if "--in" in args else "root"
+                assert parent_id == "root" or parent_id in nodes, (
+                    f"mkdir {name} references unknown parent {parent_id}"
+                )
+                assert all(
+                    not (
+                        existing.get("name") == name
+                        and str(existing.get("mimeType", "")).endswith("folder")
+                    )
+                    for existing in children.get(parent_id, [])
+                ), f"duplicate mkdir {name!r} under {parent_id!r}"
+                parent_existed = parent_id == "root" or parent_id in nodes
+                folder_id = _new_folder_id()
+                nodes[folder_id] = {
+                    "name": name,
+                    "parent_id": parent_id,
+                    "mimeType": folder_mime,
+                }
+                children.setdefault(parent_id, []).append(
+                    {"id": folder_id, "name": name, "mimeType": folder_mime}
+                )
+                mkdir_calls.append(
+                    {
+                        "name": name,
+                        "parent_id": parent_id,
+                        "id": folder_id,
+                        "parent_existed": parent_existed,
+                    }
+                )
+                return {"folder": {"id": folder_id}}
+            if args[0] == "upload":
+                source_path = args[1]
+                folder_id = args[args.index("--folder") + 1]
+                assert folder_id in nodes, f"upload {source_path} references unknown folder {folder_id}"
+                file_id = _new_file_id()
+                upload_calls.append(
+                    {"source": source_path, "folder_id": folder_id, "id": file_id}
+                )
+                return {"file": {"id": file_id}}
+            raise AssertionError(f"unexpected orca drive args: {args}")
+
+        monkeypatch.setattr(drive_bundle, "_drive_json", _fake_drive_json)
+        result = drive_bundle.execute_live_upload(
+            entries=case_entries,
+            folders=folders,
+            bundle_id=bundle_id,
+            leaf_name=leaf,
+            out_dir=out_dir,
+            manifest_path=manifest_path,
+            manifest_sha256=manifest_sha256,
+            upload_manifest=upload_manifest,
+            orca_bin="orca",
+            account=None,
+            parent_folder=parent_folder,
+        )
+        assert result["ok"] is True and result["files_uploaded"] == 32
+        assert result["drive_parent_folder"] == parent
+        assert any(
+            args[0] == "list" and args[1] == "root" and "--page" in args
+            for args in list_calls
+        ), "Drive root listing must paginate beyond the first 50 items"
+
+        def _path_of(node_id: str) -> str:
+            parts: list[str] = []
+            cur = node_id
+            while cur != "root":
+                node = nodes[cur]
+                parts.append(node["name"])
+                cur = node["parent_id"]
+            return "/".join(reversed(parts))
+
+        id_to_path = {node_id: _path_of(node_id) for node_id in nodes}
+        path_to_id = {path: node_id for node_id, path in id_to_path.items()}
+        leaf_id = result["destination_folder_id"]
+        leaf_path = id_to_path[leaf_id]
+        if parent is None:
+            assert leaf_path == f"local_to_colab/{leaf}"
+            assert all(
+                not (call["name"] == "local_to_colab" and call["parent_id"] == "root")
+                for call in mkdir_calls
+            )
+        else:
+            assert parent == "AsyncMCP-RL"
+            assert leaf_path == f"AsyncMCP-RL/local_to_colab/{leaf}"
+            assert [call for call in mkdir_calls if call["name"] == "AsyncMCP-RL"] == []
+            local_calls = [
+                call
+                for call in mkdir_calls
+                if call["name"] == "local_to_colab" and call["parent_id"] == seed_async_id
+            ]
+            assert len(local_calls) == 1
+            assert result["bundle_id"] == f"AsyncMCP-RL/local_to_colab/{leaf}"
+            assert "AsyncMCP-RL" in snippet
+
+        assert all(call["parent_existed"] for call in mkdir_calls)
+        assert all(call["parent_id"] != call["id"] for call in mkdir_calls)
+        subfolder_mkdirs = [
+            call for call in mkdir_calls if id_to_path[call["id"]].startswith(f"{leaf_path}/")
+        ]
+        assert [id_to_path[call["id"]] for call in subfolder_mkdirs] == [
+            f"{leaf_path}/{rel_dir}" for rel_dir in folders
+        ]
+        for rel_dir in folders:
+            assert f"{leaf_path}/{rel_dir}" in path_to_id, rel_dir
+
+        assert len(upload_calls) == 34
+        entry_by_source = {
+            str(Path(entry["source_path"]).resolve()): entry for entry in case_entries
+        }
+        upload_by_rel: dict[str, dict[str, Any]] = {}
+        for call in upload_calls:
+            src = str(Path(call["source"]).resolve())
+            if Path(src) == manifest_path.resolve():
+                rel = "MANIFEST.sha256"
+                expected_dir = leaf_path
+            elif Path(src) == (out_dir / "upload_manifest.json").resolve():
+                rel = "upload_manifest.json"
+                expected_dir = leaf_path
+            else:
+                entry = entry_by_source.get(src)
+                assert entry is not None, call
+                rel = entry["relpath"]
+                rel_parent = str(Path(rel).parent).replace("\\", "/")
+                expected_dir = leaf_path if rel_parent == "." else f"{leaf_path}/{rel_parent}"
+            assert call["folder_id"] == path_to_id[expected_dir], (rel, expected_dir)
+            assert call["folder_id"] in nodes
+            upload_by_rel[rel] = call
+        expected_relpaths = {entry["relpath"] for entry in case_entries} | {
+            "MANIFEST.sha256",
+            "upload_manifest.json",
+        }
+        assert set(upload_by_rel) == expected_relpaths
+
+        local_manifest = json.loads(
+            (out_dir / "upload_manifest.json").read_text(encoding="utf-8")
+        )
+        receipt = json.loads((out_dir / "upload_receipt.json").read_text(encoding="utf-8"))
+        assert len(local_manifest["files"]) == 32
+        assert len(receipt["files"]) == 32
+        manifest_ids = {f["relpath"]: f["drive_file_id"] for f in local_manifest["files"]}
+        receipt_ids = {f["relpath"]: f["drive_file_id"] for f in receipt["files"]}
+        assert set(manifest_ids) == {entry["relpath"] for entry in case_entries}
+        assert manifest_ids == receipt_ids
+        assert all(isinstance(fid, str) and fid for fid in manifest_ids.values())
+        assert all(isinstance(fid, str) and fid for fid in receipt_ids.values())
+        for rel, file_id in manifest_ids.items():
+            assert upload_by_rel[rel]["id"] == file_id
+        assert local_manifest["drive_parent_folder"] == parent
+        assert receipt["drive_parent_folder"] == parent
+        assert local_manifest["manifest_drive_file_id"] == upload_by_rel["MANIFEST.sha256"]["id"]
+        assert receipt["manifest_drive_file_id"] == upload_by_rel["MANIFEST.sha256"]["id"]
+        assert (
+            receipt["upload_manifest_drive_file_id"]
+            == upload_by_rel["upload_manifest.json"]["id"]
+        )
+        assert receipt["destination_folder_id"] == leaf_id
+        assert local_manifest["folders_required"] == folders
+        assert local_manifest["files"] == receipt["files"]
+
+    _run_live_case(None, "nested_default_root")
+    _run_live_case("AsyncMCP-RL", "nested_parent_async")
+
+    # CLI dry-run reflects --parent-folder in upload_manifest.json and colab_apply_snippet.sh.
+    dry_out = tmp_path / "parent_cli_dry_run"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "drive_upload_bundle.py"),
+            "--bundle",
+            "gate5b",
+            "--dry-run",
+            "--parent-folder",
+            "AsyncMCP-RL",
+            "--out-dir",
+            str(dry_out),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    dry_manifest = json.loads((dry_out / "upload_manifest.json").read_text(encoding="utf-8"))
+    assert dry_manifest["drive_parent_folder"] == "AsyncMCP-RL"
+    assert dry_manifest["bundle_id"].startswith("AsyncMCP-RL/local_to_colab/")
+    assert "AsyncMCP-RL" in dry_manifest["colab_snippet"]
+    assert "AsyncMCP-RL" in (dry_out / "colab_apply_snippet.sh").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
