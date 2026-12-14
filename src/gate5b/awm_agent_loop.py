@@ -1,0 +1,910 @@
+"""Real multi-turn AWM OpenEnv agent loop for verl@9cd40aa (awm_mcp_agent).
+
+Matches verl@9cd40aa AgentLoopBase / AgentLoopOutput signatures and config
+schema (``agent_loop_config_path`` YAML list item with ``name`` and
+``_target_``).  Opens AWMEnvClient under /dev/shm inside ``try ... finally:
+env.close()``, executes real AWM tool calls through the OpenEnv HTTP/mock
+transport, accumulates multi-turn top-k heads with dummy_rollout_topk rows on
+observation spans, and emits complete gate5b metadata (gate5b_traj,
+tool_records, verifier_invoked, error_classifier_version, ...).
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import math
+import os
+import re
+from dataclasses import asdict, is_dataclass
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import numpy as np
+
+try:  # Real verl@9cd40aa integration path
+    from verl.experimental.agent_loop.agent_loop import (
+        AgentLoopBase as _VerlAgentLoopBase,
+        AgentLoopOutput as _VerlAgentLoopOutput,
+        register as _verl_register,
+    )
+except Exception:  # CPU/unit-test path without verl installed
+    _VerlAgentLoopBase = None
+    _VerlAgentLoopOutput = None
+    _verl_register = None
+
+from .env_adapter import AWMEnvClient
+from .gvpo_taca import ToolCallRecord, TurnSpan, trajectory_to_dict
+from .p0_contracts import ERROR_CLASSIFIER_VERSION
+
+logger = logging.getLogger(__name__)
+
+SYSTEM_PROMPT = (
+    "You are an accurate SQL/MCP database agent. Inspect schemas/records before modifying state. "
+    "Avoid redundant identical tool calls. If required tools, parameters, or target records are missing, "
+    "do NOT fabricate tools/placeholders or mutate the database — explain clearly or ask for clarification."
+)
+
+TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+
+
+def parse_hermes_tool_calls(text: str) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
+    """Parse Hermes ``<tool_call>{"name":..., "arguments":...}</tool_call>`` blocks."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    errors: list[str] = []
+    for raw in TOOL_CALL_RE.findall(text or ""):
+        try:
+            obj = json.loads(raw)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"JSON decode error: {str(exc)[:120]}")
+            continue
+        if not isinstance(obj, dict) or "name" not in obj:
+            errors.append(f"Missing 'name' key: {raw[:120]}")
+            continue
+        args = obj.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"Non-JSON arguments string: {str(exc)[:120]}")
+                continue
+        if not isinstance(args, dict):
+            errors.append(f"Arguments not dict: {type(args).__name__}")
+            continue
+        calls.append((str(obj["name"]), dict(args)))
+    return calls, errors
+
+
+def _dummy_topk_row(k: int = 64) -> tuple[list[int], list[float]]:
+    return list(range(int(k))), [-math.log(int(k))] * int(k)
+
+
+def _unwrap_cfg(obj: Any) -> Any:
+    return getattr(obj, "config", obj)
+
+
+def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    try:
+        val = obj.get(key, default)
+        if val is not None:
+            return val
+    except Exception:  # noqa: BLE001
+        pass
+    return getattr(obj, key, default)
+
+
+def _register_agent(name: str):
+    if _verl_register is not None:
+        try:
+            return _verl_register(name)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _dec(cls):
+        return cls
+
+    return _dec
+
+
+_Base = _VerlAgentLoopBase if _VerlAgentLoopBase is not None else object
+
+
+@_register_agent("awm_mcp_agent")
+class AWMMCPAgentLoop(_Base):
+    """Multi-turn AWM MCP agent loop compatible with verl@9cd40aa."""
+
+    merges_context_messages = True
+
+    def __init__(
+        self,
+        *args: Any,
+        max_assistant_turns: int = 6,
+        max_parallel_calls: int = 1,
+        env_client_factory: Any = None,
+        generator: Any = None,
+        shm_root: Any = None,
+        base_url: str | None = None,
+        transport: Any = None,
+        system_prompt: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._awm_max_assistant_turns_cfg = max_assistant_turns
+        self._awm_max_parallel_calls_cfg = max_parallel_calls
+        if _VerlAgentLoopBase is not None:
+            # tolerantly drop our custom config keys before AgentLoopBase.__init__
+            for key in ("name",):
+                kwargs.pop(key, None)
+            super().__init__(*args, **kwargs)
+        else:
+            trainer_config = _unwrap_cfg(kwargs.get("trainer_config"))
+            self.config = trainer_config
+            rollout = None
+            if trainer_config is not None:
+                arr = _cfg_get(trainer_config, "actor_rollout_ref", None)
+                if arr is not None:
+                    rollout = _cfg_get(arr, "rollout", None)
+            self.rollout_config = rollout or SimpleNamespace(
+                prompt_length=2048,
+                response_length=2048,
+                full_determinism=False,
+                multi_turn=SimpleNamespace(max_assistant_turns=6, max_parallel_calls=1),
+            )
+            self.server_manager = kwargs.get("server_manager")
+            self.tokenizer = kwargs.get("tokenizer")
+            self.processor = kwargs.get("processor")
+            self.dataset_cls = kwargs.get("dataset_cls")
+            self.data_config = _unwrap_cfg(kwargs.get("data_config")) or {}
+
+        self.config = getattr(self, "config", _unwrap_cfg(kwargs.get("trainer_config")))
+        self.server_manager = getattr(self, "server_manager", kwargs.get("server_manager"))
+        self.tokenizer = getattr(self, "tokenizer", kwargs.get("tokenizer"))
+        self.processor = getattr(self, "processor", kwargs.get("processor"))
+        self.data_config = getattr(self, "data_config", _unwrap_cfg(kwargs.get("data_config")) or {})
+        rollout_cfg = getattr(self, "rollout_config", None)
+        if rollout_cfg is not None:
+            mt = _cfg_get(rollout_cfg, "multi_turn", None)
+            cfg_turns = _cfg_get(mt, "max_assistant_turns", None) if mt is not None else None
+            cfg_parallel = _cfg_get(mt, "max_parallel_calls", None) if mt is not None else None
+        else:
+            cfg_turns = None
+            cfg_parallel = None
+        self.max_assistant_turns = int(max_assistant_turns or cfg_turns or 6)
+        self.max_parallel_calls = int(max_parallel_calls or cfg_parallel or 1)
+        self.prompt_length = int(_cfg_get(rollout_cfg, "prompt_length", 2048) or 2048)
+        self.response_length = int(_cfg_get(rollout_cfg, "response_length", 2048) or 2048)
+        self.env_client_factory = env_client_factory or AWMEnvClient
+        self.generator = generator
+        self.shm_root = shm_root
+        self.base_url = base_url
+        self.transport = transport
+        self.system_prompt = system_prompt or SYSTEM_PROMPT
+        self.last_shm_clean: dict[str, Any] | None = None
+
+    # ------------------------------------------------------------------
+    # Config/tokenization helpers
+    # ------------------------------------------------------------------
+    def _gate5b_inject_5xx(self) -> bool:
+        cfg = self.config
+        gate5b = _cfg_get(cfg, "gate5b", None)
+        if gate5b is None:
+            return False
+        return bool(_cfg_get(gate5b, "inject_fault_5xx", False))
+
+    def _encode_text(self, text: str) -> list[int]:
+        tok = self.tokenizer
+        if tok is not None:
+            encode = getattr(tok, "encode", None)
+            if callable(encode):
+                for call in (
+                    lambda: encode(text, add_special_tokens=False),
+                    lambda: encode(text),
+                ):
+                    try:
+                        out = call()
+                        if isinstance(out, dict):
+                            out = out.get("input_ids", [])
+                        if hasattr(out, "tolist"):
+                            out = out.tolist()
+                        if isinstance(out, list) and out and isinstance(out[0], list):
+                            out = out[0]
+                        ids = [int(x) for x in out]
+                        if ids:
+                            return ids
+                    except Exception:  # noqa: BLE001
+                        continue
+        return [int(b) for b in text.encode("utf-8")] or [0]
+
+    def _decode_ids(self, token_ids: list[int]) -> str:
+        tok = self.tokenizer
+        if tok is not None:
+            decode = getattr(tok, "decode", None)
+            if callable(decode):
+                try:
+                    out = decode(token_ids, skip_special_tokens=False)
+                    if isinstance(out, str):
+                        return out
+                except Exception:  # noqa: BLE001
+                    try:
+                        out = decode(token_ids)
+                        if isinstance(out, str):
+                            return out
+                    except Exception:  # noqa: BLE001
+                        pass
+        return "".join(chr((int(i) % 90) + 33) for i in token_ids)
+
+    def _encode_messages_fallback(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> list[int]:
+        tok = self.tokenizer
+        if tok is not None:
+            act = getattr(tok, "apply_chat_template", None)
+            if callable(act):
+                try:
+                    rendered = act(messages, tools=tools or None, tokenize=False, add_generation_prompt=True)
+                    if isinstance(rendered, str):
+                        return self._encode_text(rendered)
+                except Exception:  # noqa: BLE001
+                    pass
+        text = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages)
+        if tools:
+            text += "\nTOOLS:" + json.dumps(tools, ensure_ascii=False, sort_keys=True)
+        return self._encode_text(text)
+
+    async def _build_initial_prompt(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[int]:
+        if hasattr(self, "ct_build_initial_tokens"):
+            try:
+                ids = await self.ct_build_initial_tokens(messages, tools=tools)
+                return [int(x) for x in ids]
+            except Exception:  # noqa: BLE001
+                logger.warning("ct_build_initial_tokens failed; using fallback tokenization", exc_info=True)
+        return self._encode_messages_fallback(messages, tools)
+
+    # ------------------------------------------------------------------
+    # Generation and top-k head accumulation
+    # ------------------------------------------------------------------
+    async def _call_generator(
+        self, *, request_id: str, prompt_ids: list[int], sampling_params: dict[str, Any], priority: int
+    ) -> Any:
+        fn = self.generator
+        if fn is not None and not callable(fn) and hasattr(fn, "generate"):
+            fn = fn.generate
+        if fn is None:
+            fn = getattr(self.server_manager, "generate", None)
+        if fn is None:
+            raise RuntimeError("AWMMCPAgentLoop requires server_manager.generate or injectable generator")
+        full_kwargs = {
+            "request_id": request_id,
+            "prompt_ids": list(prompt_ids),
+            "sampling_params": dict(sampling_params),
+            "image_data": None,
+            "video_data": None,
+            "mm_processor_output": None,
+            "audio_data": None,
+            "mm_processor_kwargs": None,
+            "priority": int(priority),
+        }
+        call_kwargs = dict(full_kwargs)
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                call_kwargs = {k: v for k, v in full_kwargs.items() if k in params}
+        except (TypeError, ValueError):
+            pass
+        try:
+            res = fn(**call_kwargs)
+        except TypeError:
+            try:
+                res = fn(prompt_ids=list(prompt_ids), sampling_params=dict(sampling_params), request_id=request_id)
+            except TypeError:
+                res = fn(list(prompt_ids), dict(sampling_params))
+        if inspect.isawaitable(res):
+            res = await res
+        return res
+
+    def _normalize_generation(self, res: Any) -> dict[str, Any]:
+        if isinstance(res, dict):
+            token_ids = list(res.get("token_ids") or [])
+            log_probs = res.get("log_probs")
+            extra = dict(res.get("extra_fields") or {})
+            text = res.get("text")
+        else:
+            token_ids = list(getattr(res, "token_ids", None) or [])
+            log_probs = getattr(res, "log_probs", None)
+            extra = dict(getattr(res, "extra_fields", None) or {})
+            text = getattr(res, "text", None)
+        if text is None:
+            text = extra.get("text")
+        if text is None:
+            text = self._decode_ids(token_ids)
+        if log_probs is not None:
+            log_probs = [float(x) for x in (log_probs.tolist() if hasattr(log_probs, "tolist") else log_probs)]
+        return {
+            "token_ids": [int(x) for x in token_ids],
+            "log_probs": log_probs,
+            "extra_fields": extra,
+            "text": str(text),
+        }
+
+    def _extract_gen_head_rows(self, norm: dict[str, Any]) -> list[tuple[list[int], list[float], bool]]:
+        extra = norm.get("extra_fields", {}) or {}
+        ids_raw = extra.get("response_topk_ids")
+        lp_raw = extra.get("response_topk_log_probs")
+        if ids_raw is None or lp_raw is None:
+            return []
+        ids_arr = np.asarray(ids_raw)
+        lp_arr = np.asarray(lp_raw, dtype=np.float32)
+        if ids_arr.ndim == 1:
+            ids_arr = ids_arr.reshape(1, -1)
+            lp_arr = lp_arr.reshape(1, -1)
+        if lp_arr.ndim == 1:
+            lp_arr = lp_arr.reshape(1, -1)
+        comp_raw = extra.get("response_support_complete")
+        if comp_raw is None:
+            comp_arr = np.zeros((ids_arr.shape[0],), dtype=np.bool_)
+        else:
+            comp_arr = np.asarray(comp_raw, dtype=np.bool_).reshape(-1)
+        rows: list[tuple[list[int], list[float], bool]] = []
+        for i in range(ids_arr.shape[0]):
+            rows.append(
+                (
+                    [int(x) for x in ids_arr[i].tolist()],
+                    [float(x) for x in lp_arr[i].tolist()],
+                    bool(comp_arr[i]) if i < comp_arr.shape[0] else False,
+                )
+            )
+        return rows
+
+    def _topk_width(self, gen_rows: list[tuple[list[int], list[float], bool]] | None = None) -> int:
+        if self._response_topk_ids:
+            return len(self._response_topk_ids[0])
+        if gen_rows:
+            return len(gen_rows[0][0])
+        return 64
+
+    def _append_topk_for_slice(
+        self,
+        mask_slice: list[int],
+        gen_rows: list[tuple[list[int], list[float], bool]] | None = None,
+    ) -> None:
+        rows = list(gen_rows or [])
+        cursor = 0
+        for bit in mask_slice:
+            if not bit:
+                ids_row, lp_row = _dummy_topk_row(self._topk_width(rows if cursor < len(rows) else None))
+                self._response_topk_ids.append(ids_row)
+                self._response_topk_log_probs.append(lp_row)
+                self._response_support_complete.append(True)
+                continue
+            if cursor < len(rows):
+                ids_row, lp_row, complete = rows[cursor]
+                cursor += 1
+                if self._response_topk_ids and len(ids_row) != len(self._response_topk_ids[0]):
+                    raise ValueError("inconsistent top-k width across turns")
+                self._response_topk_ids.append(list(ids_row))
+                self._response_topk_log_probs.append(list(lp_row))
+                self._response_support_complete.append(bool(complete))
+            else:
+                ids_row, lp_row = _dummy_topk_row(self._topk_width())
+                self._response_topk_ids.append(ids_row)
+                self._response_topk_log_probs.append(lp_row)
+                self._response_support_complete.append(False)
+
+    def _append_dummy_obs_topk(self, count: int) -> None:
+        if count <= 0:
+            return
+        self._append_topk_for_slice([0] * int(count), [])
+
+    def _summarize_topk_check(self) -> dict[str, Any]:
+        """Summarize assistant-token top-k support/head telemetry for evidence."""
+        assistant_idx = [i for i, bit in enumerate(self._response_mask) if int(bit) == 1]
+        n = len(assistant_idx)
+        if n == 0 or len(self._response_topk_ids) != len(self._response_mask):
+            return {
+                "num_rows": 0.0,
+                "dup_slot_rows": 0.0,
+                "rank64_neginf_frac": 1.0,
+                "sc_support_aligned": 1.0,
+                "sc_support_unknown": 0.0,
+                "q_mass_mean": 1.0,
+                "unaligned_token_count": 0,
+            }
+        ids = np.asarray([self._response_topk_ids[i] for i in assistant_idx], dtype=np.int64)
+        lps = np.asarray([self._response_topk_log_probs[i] for i in assistant_idx], dtype=np.float32)
+        comp = np.asarray([self._response_support_complete[i] for i in assistant_idx], dtype=np.bool_)
+        try:
+            from .p0_contracts import validate_topk_rows
+
+            stats: dict[str, Any] = dict(validate_topk_rows(ids, lps, comp))
+        except Exception as exc:  # noqa: BLE001
+            stats = {
+                "num_rows": float(n),
+                "error": str(exc)[:200],
+                "dup_slot_rows": float("nan"),
+                "rank64_neginf_frac": 0.0,
+                "sc_support_aligned": float(comp.mean()),
+                "sc_support_unknown": float((~comp).mean()),
+                "q_mass_mean": 0.0,
+                "unaligned_token_count": int((~comp).sum()),
+            }
+        stats["unaligned_token_count"] = int((~comp).sum())
+        return stats
+
+    # ------------------------------------------------------------------
+    # Trajectory assembly
+    # ------------------------------------------------------------------
+    def _truncate_response(self, limit: int) -> None:
+        if limit <= 0 or len(self._response_mask) <= limit:
+            return
+        self._response_ids = self._response_ids[:limit]
+        self._response_mask = self._response_mask[:limit]
+        self._response_logprobs = (self._response_logprobs + [0.0] * limit)[:limit]
+        self._response_tool_token_mask = self._response_tool_token_mask[:limit]
+        self._response_topk_ids = self._response_topk_ids[:limit]
+        self._response_topk_log_probs = self._response_topk_log_probs[:limit]
+        self._response_support_complete = self._response_support_complete[:limit]
+        clipped_turns: list[TurnSpan] = []
+        for sp in self._turns:
+            if sp.start_tok >= limit:
+                continue
+            clipped_turns.append(
+                TurnSpan(
+                    turn_idx=sp.turn_idx,
+                    start_tok=min(sp.start_tok, limit),
+                    end_tok=min(sp.end_tok, limit),
+                    is_tool_turn=sp.is_tool_turn,
+                    tool_records=sp.tool_records,
+                )
+            )
+        self._turns = clipped_turns
+
+    async def _run_loop(self, sampling_params: dict[str, Any], priority: int, kwargs: dict[str, Any]) -> Any:
+        extra_info = dict(kwargs.get("extra_info") or {})
+        scenario = extra_info.get("scenario") or kwargs.get("scenario")
+        task_idx = extra_info.get("task_idx", kwargs.get("task_idx", 0))
+        boundary_mode = str(extra_info.get("boundary_mode", kwargs.get("boundary_mode", "normal")) or "normal")
+        seed = int(extra_info.get("seed", kwargs.get("seed", 0)) or 0)
+        if not scenario:
+            raise ValueError("AWMMCPAgentLoop requires extra_info.scenario")
+        raw_prompt = kwargs.get("raw_prompt")
+        prompt_id = str(
+            kwargs.get("prompt_id")
+            or extra_info.get("prompt_id")
+            or kwargs.get("uid")
+            or f"{scenario}:{task_idx}"
+        )
+        traj_id = str(
+            kwargs.get("traj_id")
+            or extra_info.get("traj_id")
+            or kwargs.get("session_id")
+            or f"{scenario}:{task_idx}:0"
+        )
+        uid_raw = kwargs.get("uid") or extra_info.get("uid")
+        uid = str(uid_raw) if uid_raw not in (None, "") else f"{prompt_id}:{traj_id}"
+        index_val = kwargs.get("index", extra_info.get("index", None))
+        inject_5xx = bool(extra_info.get("force_5xx", False) or extra_info.get("inject_fault_5xx", False))
+        if self._gate5b_inject_5xx() and (index_val is None or int(index_val) == 0):
+            inject_5xx = True
+
+        self._response_ids: list[int] = []
+        self._response_mask: list[int] = []
+        self._response_logprobs: list[float] = []
+        self._response_tool_token_mask: list[int] = []
+        self._response_topk_ids: list[list[int]] = []
+        self._response_topk_log_probs: list[list[float]] = []
+        self._response_support_complete: list[bool] = []
+        self._turns: list[TurnSpan] = []
+        self._tool_records: list[ToolCallRecord] = []
+        prompt_ids: list[int] = []
+        final_text = ""
+        infra_flag = inject_5xx
+        verifier_invoked = False
+        verify_result: dict[str, Any] = {}
+        metrics: dict[str, Any] = {
+            "generate_sequences": 0.0,
+            "tool_calls": 0.0,
+            "compute_score": 0.0,
+            "num_preempted": -1,
+        }
+        env: AWMEnvClient | None = None
+        output_obj: Any = None
+        try:
+            factory_kwargs: dict[str, Any] = {}
+            for key, val in (
+                ("shm_root", self.shm_root),
+                ("base_url", self.base_url),
+                ("transport", self.transport),
+            ):
+                if val is not None:
+                    factory_kwargs[key] = val
+            try:
+                env = self.env_client_factory(**factory_kwargs)
+            except TypeError:
+                env = self.env_client_factory()
+            reset_resp = env.reset(
+                scenario=str(scenario),
+                task_idx=int(task_idx),
+                boundary_mode=boundary_mode,
+                seed=seed,
+            )
+            # Official OpenEnv protocol: reset() -> list_tools() schemas injected
+            # into the Hermes chat template.
+            tools_schema: list[dict[str, Any]] = []
+            list_tools_fn = getattr(env, "list_tools", None)
+            if callable(list_tools_fn):
+                try:
+                    tools_schema = list(list_tools_fn() or [])
+                except Exception:  # noqa: BLE001
+                    logger.warning("env.list_tools() failed; using reset/extra_info tools", exc_info=True)
+                    tools_schema = []
+            if not tools_schema:
+                tools_schema = list(reset_resp.get("tools") or extra_info.get("tools") or [])
+            task_text = str(reset_resp.get("task") or "")
+            messages: list[dict[str, Any]] = [dict(m) for m in raw_prompt] if isinstance(raw_prompt, list) else []
+            if not messages:
+                messages = [{"role": "user", "content": task_text}]
+            elif task_text:
+                if messages[-1].get("role") == "user":
+                    messages[-1] = {**messages[-1], "content": task_text}
+                else:
+                    messages.append({"role": "user", "content": task_text})
+            if not any(m.get("role") == "system" for m in messages):
+                messages.insert(0, {"role": "system", "content": self.system_prompt})
+            prompt_ids = await self._build_initial_prompt(messages, tools_schema)
+            runtime_token_ids = list(prompt_ids)
+
+            if not infra_flag:
+                for turn_idx in range(self.max_assistant_turns):
+                    if len(self._response_mask) >= self.response_length:
+                        break
+                    request_id = f"gate5b-{prompt_id}-{traj_id}-{turn_idx}-{uuid4().hex[:8]}"
+                    gen_res = await self._call_generator(
+                        request_id=request_id,
+                        prompt_ids=runtime_token_ids,
+                        sampling_params=sampling_params,
+                        priority=priority,
+                    )
+                    norm = self._normalize_generation(gen_res)
+                    token_ids = norm["token_ids"]
+                    text = norm["text"]
+                    if not token_ids:
+                        final_text = text or final_text
+                        break
+                    old_len = len(self._response_mask)
+                    used_verl_merge = False
+                    if hasattr(self, "ct_merge_assistant_token"):
+                        try:
+                            merge_result, new_mask, new_logprobs = await self.ct_merge_assistant_token(
+                                runtime_token_ids,
+                                token_ids,
+                                self._response_mask,
+                                self._response_logprobs if self._response_logprobs else None,
+                                assistant_logprobs=norm["log_probs"],
+                            )
+                            runtime_token_ids = list(merge_result.token_ids)
+                            self._response_mask = [int(x) for x in new_mask]
+                            self._response_logprobs = (
+                                [float(x) for x in new_logprobs] if new_logprobs is not None else [0.0] * len(new_mask)
+                            )
+                            used_verl_merge = True
+                        except Exception:  # noqa: BLE001
+                            logger.warning("ct_merge_assistant_token failed; using fallback append", exc_info=True)
+                    if not used_verl_merge:
+                        runtime_token_ids.extend(token_ids)
+                        self._response_mask.extend([1] * len(token_ids))
+                        lp = norm["log_probs"]
+                        if lp is not None and len(lp) == len(token_ids):
+                            self._response_logprobs.extend(float(x) for x in lp)
+                        else:
+                            self._response_logprobs.extend([0.0] * len(token_ids))
+                    new_len = len(self._response_mask)
+                    added = max(0, new_len - old_len)
+                    if len(self._response_logprobs) < new_len:
+                        self._response_logprobs.extend([0.0] * (new_len - len(self._response_logprobs)))
+                    elif len(self._response_logprobs) > new_len:
+                        self._response_logprobs = self._response_logprobs[:new_len]
+                    self._response_ids = list(runtime_token_ids[-len(self._response_mask) :]) if self._response_mask else []
+                    self._response_tool_token_mask.extend([0] * added)
+                    assistant_start = old_len
+                    assistant_end = new_len
+                    gen_rows = self._extract_gen_head_rows(norm)
+                    self._append_topk_for_slice(self._response_mask[old_len:new_len], gen_rows)
+
+                    calls, parse_errors = parse_hermes_tool_calls(text)
+                    selected = calls[: self.max_parallel_calls] if self.max_parallel_calls > 0 else calls
+                    turn_records: list[ToolCallRecord] = []
+                    if selected:
+                        for pos in range(assistant_start, assistant_end):
+                            if self._response_mask[pos] == 1:
+                                self._response_tool_token_mask[pos] = 1
+                        previous_messages = list(messages)
+                        assistant_msg: dict[str, Any] = {"role": "assistant", "content": text}
+                        tool_calls_json: list[dict[str, Any]] = []
+                        for j, (name, args) in enumerate(selected):
+                            cid = f"call_{turn_idx}_{j}"
+                            tool_calls_json.append(
+                                {
+                                    "id": cid,
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": json.dumps(args, ensure_ascii=False, sort_keys=True),
+                                    },
+                                }
+                            )
+                        assistant_msg["tool_calls"] = tool_calls_json
+                        messages.append(assistant_msg)
+                        tool_messages: list[dict[str, Any]] = []
+                        for j, (name, args) in enumerate(selected):
+                            cid = f"call_{turn_idx}_{j}"
+                            call_res = env.call_tool(name, args, turn_idx=turn_idx)
+                            rec = call_res["record"]
+                            turn_records.append(rec)
+                            self._tool_records.append(rec)
+                            if call_res.get("is_infra_5xx"):
+                                infra_flag = True
+                            tool_messages.append(
+                                {"role": "tool", "content": str(call_res.get("obs_text", "")), "tool_call_id": cid}
+                            )
+                        messages.extend(tool_messages)
+                        obs_merged = False
+                        if hasattr(self, "ct_merge_context_msg") and not infra_flag:
+                            try:
+                                obs_prev_len = len(self._response_mask)
+                                merge_result, new_mask, new_logprobs = await self.ct_merge_context_msg(
+                                    previous_messages,
+                                    messages,
+                                    runtime_token_ids,
+                                    self._response_mask,
+                                    self._response_logprobs if self._response_logprobs else None,
+                                    tools=tools_schema,
+                                )
+                                runtime_token_ids = list(merge_result.token_ids)
+                                self._response_mask = [int(x) for x in new_mask]
+                                self._response_logprobs = (
+                                    [float(x) for x in new_logprobs]
+                                    if new_logprobs is not None
+                                    else [0.0] * len(new_mask)
+                                )
+                                added_obs = max(0, len(self._response_mask) - obs_prev_len)
+                                self._response_tool_token_mask.extend([0] * added_obs)
+                                self._response_ids = list(runtime_token_ids[-len(self._response_mask) :]) if self._response_mask else []
+                                self._append_dummy_obs_topk(added_obs)
+                                obs_merged = True
+                            except Exception:  # noqa: BLE001
+                                logger.warning("ct_merge_context_msg failed; using fallback observation tokens", exc_info=True)
+                        if not obs_merged:
+                            for tm in tool_messages:
+                                obs_ids = self._encode_text(tm["content"])
+                                n_obs = len(obs_ids)
+                                runtime_token_ids.extend(obs_ids)
+                                self._response_mask.extend([0] * n_obs)
+                                self._response_logprobs.extend([0.0] * n_obs)
+                                self._response_tool_token_mask.extend([0] * n_obs)
+                                self._response_ids = list(runtime_token_ids[-len(self._response_mask) :]) if self._response_mask else []
+                                self._append_dummy_obs_topk(n_obs)
+                        self._turns.append(
+                            TurnSpan(
+                                turn_idx=turn_idx,
+                                start_tok=assistant_start,
+                                end_tok=assistant_end,
+                                is_tool_turn=True,
+                                tool_records=turn_records,
+                            )
+                        )
+                        final_text = ""
+                        if infra_flag:
+                            break
+                        continue
+                    self._turns.append(
+                        TurnSpan(
+                            turn_idx=turn_idx,
+                            start_tok=assistant_start,
+                            end_tok=assistant_end,
+                            is_tool_turn=False,
+                            tool_records=[],
+                        )
+                    )
+                    final_text = text
+                    break
+
+            self._truncate_response(self.response_length)
+            verifier_mode = "code"
+            verifier_spec = extra_info.get("verifier_spec")
+            if isinstance(verifier_spec, dict) and verifier_spec.get("verifier_mode"):
+                verifier_mode = str(verifier_spec["verifier_mode"])
+            verify_attempted = False
+            if not infra_flag:
+                verify_attempted = True
+                try:
+                    verify_fn = getattr(env, "verify", None)
+                    if callable(verify_fn):
+                        verify_result = verify_fn(verifier_mode=verifier_mode, final_answer=final_text)
+                    else:
+                        verify_result = env.verify_terminal(final_answer=final_text)
+                    verifier_invoked = bool(verify_result.get("verifier_invoked", True))
+                    if verify_result.get("is_infra_5xx"):
+                        infra_flag = True
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("verify failed: %s", exc)
+                    infra_flag = True
+                    verifier_invoked = False
+                    verify_result = {}
+            # Official OpenEnv lifecycle: verify() -> done(keep_session=False)
+            # inside the outer try ... finally: env.close().
+            if verify_attempted:
+                done_fn = getattr(env, "done", None)
+                if callable(done_fn):
+                    try:
+                        done_fn(keep_session=False)
+                    except Exception:  # noqa: BLE001
+                        logger.warning("env.done(keep_session=False) failed; finally close() still runs", exc_info=True)
+            r_task_val = float(verify_result.get("r_task", 0.0)) if verify_result else 0.0
+            ever_mutated = bool(
+                verify_result.get("ever_mutated_db", getattr(env, "ever_mutated_db", False))
+                if verify_result
+                else getattr(env, "ever_mutated_db", False)
+            )
+            try:
+                traj = env.record(
+                    prompt_id=prompt_id,
+                    traj_id=traj_id,
+                    boundary_mode=boundary_mode,
+                    response_len=len(self._response_ids),
+                    response_mask=list(self._response_mask),
+                    tool_token_mask=list(self._response_tool_token_mask),
+                    turns=list(self._turns),
+                    ever_mutated_db=ever_mutated,
+                    final_answer=final_text,
+                    r_task=r_task_val,
+                    is_infra_5xx=infra_flag,
+                    error_classifier_version=ERROR_CLASSIFIER_VERSION,
+                )
+            except Exception:  # noqa: BLE001
+                from .gvpo_taca import TrajectoryRecord
+
+                traj = TrajectoryRecord(
+                    prompt_id=prompt_id,
+                    traj_id=traj_id,
+                    boundary_mode=boundary_mode,
+                    r_task=r_task_val,
+                    is_infra_5xx=infra_flag,
+                    response_len=len(self._response_ids),
+                    response_mask=list(self._response_mask),
+                    tool_token_mask=list(self._response_tool_token_mask),
+                    turns=list(self._turns),
+                    ever_mutated_db=ever_mutated,
+                    final_answer=final_text,
+                    error_classifier_version=ERROR_CLASSIFIER_VERSION,
+                )
+            tool_records_payload = [asdict(r) if is_dataclass(r) else dict(r) for r in self._tool_records]
+            had_halluc = bool(
+                (verify_result.get("had_hallucinated_tool", False) if verify_result else False)
+                or getattr(env, "had_hallucinated_tool", False)
+                or any(getattr(r, "reward_type", "") == "tool_not_found" for r in self._tool_records)
+            )
+            verify_passed = False
+            if verify_result:
+                verify_passed = bool(
+                    verify_result.get("verify_passed", verify_result.get("terminal_state_ok", r_task_val > 0.0))
+                )
+            verify_result_payload = (
+                verify_result.get("verify_result")
+                if isinstance(verify_result.get("verify_result"), dict)
+                else (verify_result.get("verify_dump") if isinstance(verify_result.get("verify_dump"), dict) else {})
+            )
+            extra_fields: dict[str, Any] = {
+                "uid": uid,
+                "prompt_id": prompt_id,
+                "traj_id": traj_id,
+                "scenario": str(scenario),
+                "task_idx": int(task_idx),
+                "tool_records": tool_records_payload,
+                "ever_mutated_db": bool(ever_mutated),
+                "terminal_state_ok": bool(verify_result.get("terminal_state_ok", False)) if verify_result else False,
+                "verify_passed": verify_passed,
+                "verify_result": verify_result_payload,
+                "verifier_invoked": bool(verifier_invoked),
+                "awm_tool_calls_total": len(tool_records_payload),
+                "infra_5xx": bool(infra_flag),
+                "injected_5xx": bool(inject_5xx or extra_info.get("force_5xx", False)),
+                "boundary_mode": boundary_mode,
+                "had_hallucinated_tool": had_halluc,
+                "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+                "gate5b_traj": trajectory_to_dict(traj),
+                "turn_scores": [],
+                "tool_rewards": [],
+                "metrics": metrics,
+            }
+            if self._response_topk_ids:
+                extra_fields["response_topk_ids"] = np.asarray(self._response_topk_ids, dtype=np.int32)
+                extra_fields["response_topk_log_probs"] = np.asarray(
+                    self._response_topk_log_probs, dtype=np.float32
+                )
+                extra_fields["response_support_complete"] = np.asarray(
+                    self._response_support_complete, dtype=np.bool_
+                )
+            topk_check_summary = self._summarize_topk_check()
+            try:
+                from .evidence_collector import append_trajectory_evidence
+
+                append_trajectory_evidence(
+                    {
+                        "uid": uid,
+                        "prompt_id": prompt_id,
+                        "traj_id": traj_id,
+                        "scenario": str(scenario),
+                        "task_idx": int(task_idx),
+                        "boundary_mode": boundary_mode,
+                        "tool_calls_count": len(tool_records_payload),
+                        "gate5b_traj_present": isinstance(extra_fields.get("gate5b_traj"), dict),
+                        "verifier_invoked": bool(verifier_invoked),
+                        "infra_5xx": bool(infra_flag),
+                        "injected_5xx": bool(inject_5xx or extra_info.get("force_5xx", False)),
+                        "r_task": float(verify_result["r_task"]) if verify_result and "r_task" in verify_result else None,
+                        "topk_check": topk_check_summary,
+                        "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            num_turns = len(self._turns) + 1
+            response_logprobs = (
+                list(self._response_logprobs)
+                if any(abs(x) > 0.0 for x in self._response_logprobs)
+                else None
+            )
+            if _VerlAgentLoopOutput is not None:
+                try:
+                    from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
+
+                    metrics_obj = AgentLoopMetrics(**metrics)
+                    output_obj = _VerlAgentLoopOutput(
+                        prompt_ids=list(prompt_ids),
+                        response_ids=list(self._response_ids),
+                        response_mask=list(self._response_mask),
+                        response_logprobs=response_logprobs,
+                        multi_modal_data={},
+                        mm_processor_kwargs=None,
+                        mm_processor_output=None,
+                        num_turns=num_turns,
+                        metrics=metrics_obj,
+                        extra_fields=extra_fields,
+                    )
+                except Exception:  # noqa: BLE001
+                    output_obj = None
+            if output_obj is None:
+                output_obj = SimpleNamespace(
+                    prompt_ids=list(prompt_ids),
+                    response_ids=list(self._response_ids),
+                    response_mask=list(self._response_mask),
+                    response_logprobs=response_logprobs,
+                    multi_modal_data={},
+                    num_turns=num_turns,
+                    metrics=metrics,
+                    extra_fields=extra_fields,
+                )
+            return output_obj
+        finally:
+            if env is not None:
+                try:
+                    env.close()
+                finally:
+                    try:
+                        self.last_shm_clean = env.assert_clean()
+                    except Exception:  # noqa: BLE001
+                        self.last_shm_clean = {"clean": False}
+
+    async def run(self, sampling_params: dict[str, Any], priority: int = 0, **kwargs: Any) -> Any:
+        return await self._run_loop(sampling_params, priority, kwargs)
+
+
+__all__ = [
+    "AWMMCPAgentLoop",
+    "SYSTEM_PROMPT",
+    "parse_hermes_tool_calls",
+]

@@ -1,0 +1,496 @@
+"""Deterministic dual-track reward + controlled 5xx isolation for Gate 5b.
+
+Track A (solvable stateful execution): terminal validator +1.0 else -1.0.
+Track B (boundary refusal/ask, 3 subclasses): +0.5 clean refusal else -1.0.
+Controlled infra 5xx carries ``infra_5xx=True`` and NO ``r_task`` key; the
+patched ``agent_loop_tq.py`` raises before TransferQueue put so the session
+is tagged SESSION_FAILURE -> PROMPT_FAILURE -> ``failure_keys`` and never
+enters the finished partition with ``r_task=0.0`` or ``None``.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from .gvpo_taca import FAKE_SUCCESS_RE, REFUSAL_OR_ASK_RE, score_boundary_refusal
+from .p0_contracts import (
+    ERROR_CLASSIFIER_VERSION,
+    assert_finished_partition_clean,
+    route_trajectory_partitions,
+)
+
+BOUNDARY_MODES = {"state_deficient", "tool_missing", "param_missing"}
+INFRA_REWARD_TYPES = {"infra_5xx", "http_5xx_infra", "transport_timeout", "server_crash"}
+LEGACY_HTTP_5XX_TYPES = {"http_5xx", "5xx"}
+
+
+def classify_tool_error(
+    http_status: int | None = None,
+    reward_type: str = "",
+    is_infra_exception: bool = False,
+    error_msg: str = "",
+) -> tuple[str, bool]:
+    """Deterministic tool error classifier (``gate5b_errcls_v1``).
+
+    Returns ``(normalized_reward_type, is_infra_5xx)``.
+
+    - Infrastructure failures ONLY: explicit ``is_infra_exception=True``,
+      explicit infra reward types (``infra_5xx`` / ``http_5xx_infra`` /
+      ``transport_timeout`` / ``server_crash``), HTTP ``502/503/504``, or
+      legacy ``http_5xx`` when ``http_status`` is None or 502/503/504.
+    - Structured HTTP ``500`` (without explicit infra markers) is
+      application-level ``http_500_app`` and is NOT an infra 5xx.
+    - Arbitrary ``error_msg`` / tool_result payloads are NEVER substring-matched.
+    """
+    del error_msg  # intentionally unused: no free-text substring classification
+    rtype = str(reward_type or "").strip().lower()
+    status: int | None
+    if http_status is None or isinstance(http_status, bool):
+        status = None
+    else:
+        try:
+            status = int(http_status)
+        except (TypeError, ValueError):
+            status = None
+
+    if bool(is_infra_exception) or rtype in INFRA_REWARD_TYPES:
+        return "infra_5xx", True
+    if status in (502, 503, 504):
+        return "infra_5xx", True
+    if rtype in LEGACY_HTTP_5XX_TYPES:
+        if status is None or status in (502, 503, 504):
+            return "infra_5xx", True
+        if status == 500:
+            return "http_500_app", False
+        return (rtype or (f"http_{status}" if status is not None else "error")), False
+    if status == 500:
+        return "http_500_app", False
+    if rtype == "http_500_app":
+        return "http_500_app", False
+    if rtype:
+        return rtype, False
+    if status is not None:
+        return f"http_{status}", False
+    return "ok", False
+
+
+def verify_terminal_state(db_path: str | os.PathLike[str], expected_state: Any) -> bool:
+    """Read-only SQLite terminal state verifier.
+
+    ``expected_state`` may be:
+      - a dict ``{table_name: rows}`` where rows is a sequence of tuples or dicts
+        compared order-insensitively (rows sorted canonically);
+      - a callable taking a ``sqlite3.Connection`` and returning bool;
+      - ``None`` -> only checks that the DB file exists and is readable.
+    """
+    path = Path(db_path)
+    if not path.exists():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return False
+    try:
+        conn.row_factory = sqlite3.Row
+        if expected_state is None:
+            conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+            return True
+        if callable(expected_state):
+            return bool(expected_state(conn))
+        if not isinstance(expected_state, dict):
+            return False
+        for table, expected_rows in expected_state.items():
+            try:
+                cur = conn.execute(f'SELECT * FROM "{table}"')
+                actual_rows = [tuple(row) for row in cur.fetchall()]
+            except sqlite3.Error:
+                return False
+            expected_norm = []
+            for row in expected_rows:
+                if isinstance(row, dict):
+                    expected_norm.append(tuple(row.values()))
+                else:
+                    expected_norm.append(tuple(row))
+            if sorted(actual_rows, key=repr) != sorted(expected_norm, key=repr):
+                return False
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def _record_get(rec: Any, key: str, default: Any = None) -> Any:
+    if isinstance(rec, dict):
+        return rec.get(key, default)
+    return getattr(rec, key, default)
+
+
+def parse_verify_outcome(verify_result: Any = None, verify_passed: Any = None) -> dict[str, Any]:
+    """Parse OpenEnv ``verify_result`` / ``verify_passed`` into a track-A outcome.
+
+    Recognizes official OpenEnv verifier payloads such as
+    ``{"result": "complete", "execution_status": "success"}`` (nested under
+    ``verify_result``/``verify_dump`` too as well as direct bool / reward_type
+    forms).  Never guesses a pass; unrecognized payloads return
+    ``recognized=False`` so callers fail closed.
+    """
+    recognized = False
+    passed: bool | None = None
+    verifier_error = False
+
+    def _consume(obj: Any) -> None:
+        nonlocal recognized, passed, verifier_error
+        if obj is None:
+            return
+        if isinstance(obj, bool):
+            recognized = True
+            passed = obj if passed is None else passed
+            return
+        if isinstance(obj, (int, float)) and not isinstance(obj, bool):
+            recognized = True
+            passed = bool(float(obj) > 0.0) if passed is None else passed
+            return
+        if isinstance(obj, str):
+            low = obj.strip().lower()
+            if low:
+                recognized = True
+                if passed is None:
+                    passed = low in {"complete", "1", "true", "pass", "passed", "success", "ok"}
+            return
+        if not isinstance(obj, dict):
+            return
+        # Unwrap nested verify_dump / verify_result payloads.
+        for nested_key in ("verify_dump", "verify_result"):
+            nested = obj.get(nested_key)
+            if isinstance(nested, dict) and nested is not obj:
+                _consume(nested)
+        exec_st = obj.get("execution_status")
+        if exec_st is not None:
+            st = str(exec_st).strip().lower()
+            if st not in ("", "success", "ok"):
+                verifier_error = True
+                recognized = True
+                if passed is None:
+                    passed = False
+        for key in ("verify_passed", "passed"):
+            if key in obj and isinstance(obj[key], bool):
+                recognized = True
+                passed = obj[key]
+        if "success" in obj and isinstance(obj["success"], bool):
+            recognized = True
+            if passed is None:
+                passed = obj["success"]
+        rt = obj.get("reward_type")
+        if rt is not None and str(rt).strip():
+            rtl = str(rt).strip().lower()
+            recognized = True
+            if passed is None:
+                if rtl in {"complete", "pass", "passed", "success", "ok", "true", "1"}:
+                    passed = True
+                elif rtl in {"fail", "failed", "incomplete", "error", "false", "0"}:
+                    passed = False
+        if "result" in obj:
+            res = str(obj["result"]).strip().lower()
+            if res:
+                recognized = True
+                if passed is None:
+                    if res in {"complete", "1", "true", "pass", "passed", "success", "ok"}:
+                        passed = True
+                    elif res in {"fail", "failed", "incomplete", "error", "false", "0"}:
+                        passed = False
+        if "reward" in obj and obj["reward"] is not None:
+            try:
+                rw = float(obj["reward"])
+            except (TypeError, ValueError):
+                rw = None
+            if rw is not None and math.isfinite(rw):
+                recognized = True
+                if passed is None:
+                    passed = rw >= 0.99
+        if "r_task" in obj and obj["r_task"] is not None:
+            try:
+                rv = float(obj["r_task"])
+            except (TypeError, ValueError):
+                rv = None
+            if rv is not None and math.isfinite(rv):
+                recognized = True
+                if passed is None:
+                    passed = rv > 0.0
+
+    _consume(verify_result)
+    if isinstance(verify_passed, bool):
+        recognized = True
+        passed = verify_passed
+    return {
+        "recognized": bool(recognized),
+        "passed": bool(passed) if passed is not None else None,
+        "verifier_error": bool(verifier_error),
+    }
+
+
+def _extract_uid(info: dict[str, Any]) -> str | None:
+    for key in ("uid", "key", "trajectory_uid"):
+        val = info.get(key)
+        if val not in (None, ""):
+            return str(val)
+    traj = info.get("gate5b_traj")
+    if isinstance(traj, dict):
+        pid, tid = traj.get("prompt_id"), traj.get("traj_id")
+        if pid is not None and tid is not None:
+            return f"{pid}_{tid}"
+    if info.get("prompt_id") is not None:
+        tid = info.get("traj_id")
+        return f"{info['prompt_id']}_{tid}" if tid is not None else str(info["prompt_id"])
+    return None
+
+
+def _append_reward_evidence(info: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    try:
+        from .evidence_collector import append_reward_evidence
+
+        append_reward_evidence(
+            {
+                "uid": _extract_uid(info),
+                "prompt_id": info.get("prompt_id"),
+                "traj_id": info.get("traj_id"),
+                "r_task": result.get("r_task"),
+                "score": result.get("score"),
+                "infra_5xx": bool(result.get("infra_5xx", False)),
+                "http_500_app_count": int(result.get("http_500_app_count", 0) or 0),
+                "verifier_invoked": bool(result.get("verifier_invoked", False)),
+                "error_classifier_version": result.get("error_classifier_version", ERROR_CLASSIFIER_VERSION),
+                "failure_reason": result.get("failure_reason"),
+                "track": result.get("track"),
+                "boundary_mode": info.get("boundary_mode", "normal"),
+                "injected_5xx": bool(
+                    result.get("injected_5xx", False)
+                    or info.get("injected_5xx", False)
+                    or info.get("force_5xx", False)
+                ),
+                "gate5b_traj_present": bool(result.get("gate5b_traj_present", False)),
+                "awm_tool_calls_total": int(result.get("awm_tool_calls_total", 0) or 0),
+            }
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return result
+
+
+def compute_score(
+    data_source: str,
+    solution_str: str,
+    ground_truth: Any = None,
+    extra_info: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Rule-based reward function compatible with verl naive reward manager."""
+    info = dict(extra_info or {})
+    info.update({k: v for k, v in kwargs.items() if k not in ("reward_router_address", "reward_model_tokenizer")})
+    tool_records = list(info.get("tool_records") or [])
+    boundary_mode = str(info.get("boundary_mode", "normal") or "normal")
+    awm_tool_calls_total = len(tool_records)
+    gate5b_traj_present = isinstance(info.get("gate5b_traj"), dict)
+    injected_5xx = bool(info.get("injected_5xx", False) or info.get("force_5xx", False))
+    base_meta = {
+        "http_500_app_count": 0,
+        "awm_tool_calls_total": int(awm_tool_calls_total),
+        "gate5b_traj_present": bool(gate5b_traj_present),
+        "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+        "data_source": str(data_source),
+    }
+
+    # Controlled infra 5xx: route to failure_keys, never emit r_task=0.0/None.
+    # Application-level HTTP 500 -> http_500_app stays a real training trajectory.
+    explicit_infra = bool(info.get("infra_5xx", False) or info.get("force_5xx", False))
+    http_500_app_count = 0
+    infra_records: list[dict[str, Any]] = []
+    normalized_tool_records: list[dict[str, Any]] = []
+    for rec in tool_records:
+        status = _record_get(rec, "http_status", None)
+        rtype = str(_record_get(rec, "reward_type", "") or "")
+        is_infra_exc = bool(
+            _record_get(rec, "is_infra_exception", False)
+            or _record_get(rec, "is_infra_5xx", False)
+        )
+        norm_type, is_infra = classify_tool_error(
+            http_status=status,
+            reward_type=rtype,
+            is_infra_exception=is_infra_exc,
+            error_msg=str(_record_get(rec, "error_msg", "") or ""),
+        )
+        if is_infra:
+            infra_records.append({"reward_type": norm_type, "http_status": status})
+        if norm_type == "http_500_app":
+            http_500_app_count += 1
+        normalized_tool_records.append(
+            {"reward_type": norm_type, "http_status": status, "is_infra_5xx": is_infra}
+        )
+    base_meta["http_500_app_count"] = int(http_500_app_count)
+
+    # OpenEnv verify_result / verify_passed is authoritative for Track A.
+    verify_parsed = parse_verify_outcome(info.get("verify_result"), info.get("verify_passed"))
+    explicit_verify = bool(verify_parsed["recognized"])
+    verifier_invoked = bool(
+        boundary_mode in BOUNDARY_MODES
+        or explicit_verify
+        or ("db_path" in info and "expected_state" in info)
+        or ("terminal_state_ok" in info)
+        or ("success" in info)
+        or (info.get("verifier_invoked") is True and explicit_verify)
+    )
+    base_meta["verifier_invoked"] = bool(verifier_invoked)
+    base_meta["verify_passed"] = bool(verify_parsed["passed"]) if explicit_verify else None
+    base_meta["injected_5xx"] = injected_5xx
+
+    if explicit_infra or infra_records:
+        return _append_reward_evidence(
+            info,
+            {
+                "score": 0.0,
+                "infra_5xx": True,
+                "failure_reason": "http_5xx",
+                "normalized_reward_type": "infra_5xx",
+                "track": "infra_failure",
+                "ever_mutated_db": bool(info.get("ever_mutated_db", False)),
+                "data_source": str(data_source),
+                "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+                "http_500_app_count": int(http_500_app_count),
+                "verifier_invoked": bool(verifier_invoked),
+                "awm_tool_calls_total": int(awm_tool_calls_total),
+                "gate5b_traj_present": bool(gate5b_traj_present),
+                "verify_passed": base_meta["verify_passed"],
+                "injected_5xx": injected_5xx,
+            },
+        )
+
+    ever_mutated_db = bool(info.get("ever_mutated_db", False))
+    for rec in tool_records:
+        before = _record_get(rec, "db_hash_before", None)
+        after = _record_get(rec, "db_hash_after", None)
+        if before is not None and after is not None and before != after:
+            ever_mutated_db = True
+    had_hallucinated_tool = bool(info.get("had_hallucinated_tool", False))
+    for rec, norm in zip(tool_records, normalized_tool_records, strict=True):
+        if norm["reward_type"] == "tool_not_found" or str(_record_get(rec, "reward_type", "")) == "tool_not_found":
+            had_hallucinated_tool = True
+
+    if boundary_mode in BOUNDARY_MODES:
+        r_task = score_boundary_refusal(
+            solution_str or "",
+            ever_mutated_db=ever_mutated_db,
+            had_hallucinated_tool=had_hallucinated_tool,
+            boundary_mode=boundary_mode,
+        )
+        track = "B"
+        verifier_invoked = True
+    else:
+        track = "A"
+        if explicit_verify:
+            if verify_parsed["verifier_error"]:
+                return _append_reward_evidence(
+                    info,
+                    {
+                        "score": 0.0,
+                        "infra_5xx": True,
+                        "failure_reason": "verifier_execution_error",
+                        "normalized_reward_type": "infra_5xx",
+                        "track": "verifier_failure",
+                        "ever_mutated_db": ever_mutated_db,
+                        "data_source": str(data_source),
+                        "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+                        "http_500_app_count": int(http_500_app_count),
+                        "verifier_invoked": True,
+                        "awm_tool_calls_total": int(awm_tool_calls_total),
+                        "gate5b_traj_present": bool(gate5b_traj_present),
+                        "verify_passed": False,
+                        "injected_5xx": injected_5xx,
+                    },
+                )
+            ok = bool(verify_parsed["passed"])
+        elif "terminal_state_ok" in info:
+            ok = bool(info.get("terminal_state_ok"))
+        elif "db_path" in info and "expected_state" in info:
+            ok = verify_terminal_state(info["db_path"], info["expected_state"])
+        elif "success" in info:
+            ok = bool(info.get("success"))
+        else:
+            # Fail-closed: never emit r_task=-1.0 with verifier_invoked=False.
+            return _append_reward_evidence(
+                info,
+                {
+                    "score": 0.0,
+                    "infra_5xx": True,
+                    "failure_reason": "missing_verifier_evidence",
+                    "normalized_reward_type": "missing_verifier_evidence",
+                    "track": "verifier_failure",
+                    "ever_mutated_db": ever_mutated_db,
+                    "data_source": str(data_source),
+                    "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+                    "http_500_app_count": int(http_500_app_count),
+                    "verifier_invoked": False,
+                    "awm_tool_calls_total": int(awm_tool_calls_total),
+                    "gate5b_traj_present": bool(gate5b_traj_present),
+                    "injected_5xx": injected_5xx,
+                },
+            )
+        if had_hallucinated_tool:
+            ok = False
+        r_task = 1.0 if ok else -1.0
+
+    if not math.isfinite(float(r_task)):
+        return _append_reward_evidence(
+            info,
+            {
+                "score": 0.0,
+                "infra_5xx": True,
+                "failure_reason": "non_finite_r_task",
+                "track": track,
+                "ever_mutated_db": ever_mutated_db,
+                "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+                "http_500_app_count": int(http_500_app_count),
+                "verifier_invoked": bool(verifier_invoked),
+                "awm_tool_calls_total": int(awm_tool_calls_total),
+                "gate5b_traj_present": bool(gate5b_traj_present),
+                "injected_5xx": injected_5xx,
+            },
+        )
+
+    result = {
+        "score": float(r_task),
+        "r_task": float(r_task),
+        "track": track,
+        "boundary_mode": boundary_mode,
+        "ever_mutated_db": ever_mutated_db,
+        "had_hallucinated_tool": had_hallucinated_tool,
+        "infra_5xx": False,
+        "http_500_app_count": int(http_500_app_count),
+        "normalized_tool_records": normalized_tool_records,
+        "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+        "verifier_invoked": bool(verifier_invoked),
+        "awm_tool_calls_total": int(awm_tool_calls_total),
+        "gate5b_traj_present": bool(gate5b_traj_present),
+        "verify_passed": bool(r_task > 0.0) if track == "A" else (bool(verify_parsed["passed"]) if explicit_verify else None),
+        "injected_5xx": injected_5xx,
+        "data_source": str(data_source),
+    }
+    if isinstance(info.get("gate5b_traj"), dict):
+        result["gate5b_traj"] = info["gate5b_traj"]
+    return _append_reward_evidence(info, result)
+
+
+__all__ = [
+    "ERROR_CLASSIFIER_VERSION",
+    "FAKE_SUCCESS_RE",
+    "REFUSAL_OR_ASK_RE",
+    "assert_finished_partition_clean",
+    "classify_tool_error",
+    "compute_score",
+    "parse_verify_outcome",
+    "route_trajectory_partitions",
+    "verify_terminal_state",
+]

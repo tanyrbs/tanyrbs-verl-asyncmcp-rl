@@ -119,6 +119,38 @@ def strict_create_database(db_path: str, db_schema: dict, sample_data: Any) -> d
     }
 
 
+MIN_TASK_TEXT_CHARS = 20
+
+
+def _task_text_map(tasks: Any) -> dict[int, str]:
+    """Align task texts by explicit task_idx (fallback positional index)."""
+    mapping: dict[int, str] = {}
+    for pos, entry in enumerate(tasks or []):
+        if isinstance(entry, dict):
+            raw_idx = entry.get("task_idx", entry.get("id", pos))
+            try:
+                idx = int(raw_idx)
+            except (TypeError, ValueError):
+                idx = pos
+            text = entry.get("task", entry.get("task_text", entry.get("instruction", entry.get("description", ""))))
+            mapping[idx] = str(text or "")
+        else:
+            mapping[pos] = str(entry or "")
+    return mapping
+
+
+def _verifier_code(v_entry: dict) -> tuple[str, str]:
+    ver_obj = v_entry.get("verification") if isinstance(v_entry.get("verification"), dict) else {}
+    v_code = ver_obj.get("code") or v_entry.get("code") or v_entry.get("verifier_code") or ""
+    m_fn = re.search(r"def\s+(verify\w*)\s*\(", v_code)
+    fn_name = (
+        v_entry.get("function_name")
+        or v_entry.get("func_name")
+        or (m_fn.group(1) if m_fn else "verify_task_completion")
+    )
+    return str(v_code), str(fn_name)
+
+
 def check_one_scenario(args: tuple) -> dict:
     sc_name, db_schema, sample_data, env_code, tasks, verifiers, runner_path, tmp_root, run_stage2 = args
     work_dir = tempfile.mkdtemp(prefix=f"awm_clean_{sc_name}_", dir=tmp_root)
@@ -156,24 +188,61 @@ def check_one_scenario(args: tuple) -> dict:
             "null_action_fp_tasks": [],
             "verifier_error_tasks": [],
             "clean_tasks": [],
+            "malformed_short_task_tasks": [],
+            "duplicate_verifiers_ignored": [],
         }
 
         if not stage1_pass or not run_stage2 or not runner_path:
             return result
 
-        # Stage 2: Null-Action Check on untouched S^(0) (initial_db == final_db)
-        shutil.copy2(db_path, init_path)
+        # Stage 2: Null-Action Check on untouched S^(0) (initial_db == final_db).
+        # Align/deduplicate verifiers by task_idx first (fix duplicate-verifier counting),
+        # then filter malformed short task texts and partition each task exactly once.
+        task_text_by_idx = _task_text_map(tasks)
+        ver_by_idx: dict[int, dict] = {}
         for tidx, v_entry in enumerate(verifiers):
-            actual_idx = v_entry.get("task_idx", tidx)
-            ver_obj = v_entry.get("verification") if isinstance(v_entry.get("verification"), dict) else {}
-            v_code = ver_obj.get("code") or v_entry.get("code") or v_entry.get("verifier_code") or ""
-            m_fn = re.search(r"def\s+(verify\w*)\s*\(", v_code)
-            fn_name = (
-                v_entry.get("function_name")
-                or v_entry.get("func_name")
-                or (m_fn.group(1) if m_fn else "verify_task_completion")
-            )
+            if not isinstance(v_entry, dict):
+                continue
+            raw_idx = v_entry.get("task_idx", tidx)
+            try:
+                actual_idx = int(raw_idx)
+            except (TypeError, ValueError):
+                actual_idx = tidx
+            if actual_idx in ver_by_idx:
+                result["duplicate_verifiers_ignored"].append(actual_idx)
+                old_code, _ = _verifier_code(ver_by_idx[actual_idx])
+                new_code, _ = _verifier_code(v_entry)
+                if not old_code and new_code:
+                    ver_by_idx[actual_idx] = v_entry
+                continue
+            ver_by_idx[actual_idx] = v_entry
+
+        if task_text_by_idx:
+            task_indices = list(task_text_by_idx.keys())
+        else:
+            task_indices = sorted(ver_by_idx.keys())
+
+        fp_set: set[int] = set()
+        err_set: set[int] = set()
+        malformed_set: set[int] = set()
+        clean_candidates: list[int] = []
+
+        shutil.copy2(db_path, init_path)
+        for actual_idx in task_indices:
+            if task_text_by_idx:
+                task_text = task_text_by_idx.get(actual_idx, "")
+                if len(str(task_text).strip()) < MIN_TASK_TEXT_CHARS:
+                    malformed_set.add(actual_idx)
+                    result["malformed_short_task_tasks"].append(actual_idx)
+                    continue
+            v_entry = ver_by_idx.get(actual_idx)
+            if v_entry is None:
+                err_set.add(actual_idx)
+                result["verifier_error_tasks"].append(actual_idx)
+                continue
+            v_code, fn_name = _verifier_code(v_entry)
             if not v_code:
+                err_set.add(actual_idx)
                 result["verifier_error_tasks"].append(actual_idx)
                 continue
             payload = {
@@ -200,11 +269,20 @@ def check_one_scenario(args: tuple) -> dict:
             status = out.get("execution_status")
             verdict = str(out.get("result", "")).lower()
             if status == "error":
+                err_set.add(actual_idx)
                 result["verifier_error_tasks"].append(actual_idx)
             elif verdict in {"complete", "1", "true", "pass"} or out.get("passed") is True:
+                fp_set.add(actual_idx)
                 result["null_action_fp_tasks"].append(actual_idx)
             else:
-                result["clean_tasks"].append(actual_idx)
+                clean_candidates.append(actual_idx)
+
+        # Strictly disjoint partition: subtract fp/verifier_error/malformed from clean.
+        excluded = fp_set | err_set | malformed_set
+        result["null_action_fp_tasks"] = sorted(fp_set)
+        result["verifier_error_tasks"] = sorted(err_set)
+        result["malformed_short_task_tasks"] = sorted(malformed_set)
+        result["clean_tasks"] = [idx for idx in clean_candidates if idx not in excluded]
         return result
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -270,6 +348,7 @@ def main() -> None:
     total_fp = sum(len(r["null_action_fp_tasks"]) for r in stage1_ok)
     total_ver_err = sum(len(r["verifier_error_tasks"]) for r in stage1_ok)
     total_clean = sum(len(r["clean_tasks"]) for r in stage1_ok)
+    total_malformed = sum(len(r.get("malformed_short_task_tasks", [])) for r in stage1_ok)
 
     summary = {
         "total_scenarios_checked": total_sc,
@@ -286,6 +365,7 @@ def main() -> None:
         "stage2_null_action_fp": total_fp,
         "stage2_null_action_fp_rate": round(total_fp / max(1, total_checked_tasks), 4),
         "stage2_verifier_errors": total_ver_err,
+        "stage2_malformed_short_task_texts": total_malformed,
         "stage2_clean_tasks": total_clean,
         "elapsed_sec": round(time.time() - t0, 1),
     }

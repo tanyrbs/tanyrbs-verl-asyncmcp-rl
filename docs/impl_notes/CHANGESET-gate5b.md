@@ -1,0 +1,378 @@
+# CHANGESET-gate5b
+
+> 由 DS 填写；Stage 2 Deliverables 2–7 + PLAN §7 裁决落盘。≤2 页、关键 hunk ≤200 行。
+
+## 0. 一句话
+
+交付真 `verl@9cd40aa v1 + Ray + TQ` Gate 5b 代码骨架：双 YAML 硬件差异锁定、`src/gate5b/` 插件与损失/奖励/P0 契约、4 文件最小补丁（已对精确 commit 通过 `git apply --check`）、3 个 runner + 补丁校验器、0 GPU-h 本地单测，以及 PLAN §7 的 5 项 anti 裁决/回滚。
+
+## 1. 任务契约
+
+- TASK: `docs/tasks/TASK-gate5b.md`（Deliverables 2–7；Stage 1 PLAN 已 approve + 5 rulings）
+- 验收标准：
+  - [x] 双 YAML 仅硬件/批量/输出路径差异，其余 contract 键逐值相同（单测断言）
+  - [x] `src/gate5b/` 提供 `@register_adv_est("gvpo_turn_drgrpo")`、RSC+TIS 闭式护栏 KL、双轨奖励与 P0 契约 helper
+  - [x] `patches/verl_9cd40aa_gate5b.patch` 4 文件最小补丁（`PATCH_APPLY_CHECK: PASS_VERL_9CD40AA`）
+  - [x] `scripts/` 3 个 runner + `validate_verl_patch.py`；复用既有 movement probes 未改其接口
+  - [x] `tests/ds_audit/gate5b_smoke.py` 0 GPU-h 单测全绿；既有 `test_bf16_merge_ulp.py` 保持 7 passed
+  - [x] `PLAN-gate5b-verl.md` §7 记录 5 项裁决、残余风险、无分支切换回滚
+  - [ ] 真实 GPU Stage A/B 运行（`verl_gate5b_1step` / `verl_movement_gate_3step` / `Gate 5b-AutoDL`）留待 anti 执行
+
+## 2. 改动清单（完整）
+
+| Path | Status | +/- | Purpose | Risk | SHA256 (prefix 16) |
+|---|---|---|---:|---|---|
+| `docs/impl_notes/PLAN-gate5b-verl.md` | modified | +17/-33 | §7 落盘 5 rulings/残余风险/回滚，去分支切换 | low | `6f2c4d7b200ec362` |
+| `configs/gate5b_colab.yaml` | added | +208 | Stage A overlay（1 GPU, fsdp=1, 2×2 runner override） | low | `9c92d54584929f89` |
+| `configs/gate5b_autodl.yaml` | added | +208 | Stage B overlay（4 GPU, fsdp=4, 16×8 bench） | low | `f7301bfbc59f8fb7` |
+| `src/gate5b/__init__.py` | added | +27 | 包入口与常量导出 | low | `5170580e014b28f9` |
+| `src/gate5b/p0_contracts.py` | added | +481 | P0：多轮 dummy topk / sampling guard / flat base64 64-slot / lora_alpha / 5xx 分区 / shm | med | `401f86255cb63ec8` |
+| `src/gate5b/gvpo_taca.py` | added | +448 | GVPO-TACA（γ=1、无 std、B_exec 默认 False、TACA 非负投影、5xx 剔除） | med | `679c8adb9b12acc8` |
+| `src/gate5b/rsc_tis.py` | added | +383 | Weight-then-Center + TIS + 闭式支撑外 KL（fp32 logsumexp）；dapo_tis 全词表 clip+TIS | med | `4a965a1012d15a74` |
+| `src/gate5b/reward.py` | added | +169 | 确定性双轨奖励 + 受控 5xx（无 `r_task`）+ SQLite 终态校验 | low | `48e6e4ee781d6af0` |
+| `src/gate5b/env_adapter.py` | added | +167 | AWM `/dev/shm` 会话 `try...finally: close()` + frozen SHA 校验/JSONL prep | low | `be848967a6e4fe3c` |
+| `src/gate5b/register.py` | added | +158 | env-guarded 插件注册 + v1 advantage hook（读 `extra_fields`/`reward_extra_info`） | med | `033e4587a83bc9ef` |
+| `src/gate5b/runner.py` | added | +228 | config 合成/runtime_env/prompt JSONL/patch 校验 | low | `65c1d686d5049ab1` |
+| `src/gate5b/telemetry.py` | added | +80 | JSONL writer + SHA256 manifest | low | `2f89ec3350dfaf96` |
+| `patches/verl_9cd40aa_gate5b.patch` | added | +331 | 4 文件最小补丁（agent_loop / score_centering / trainer_base / agent_loop_tq） | high | `e819feb2aebdbb2b` |
+| `scripts/validate_verl_patch.py` | added | +180 | pre-image SHA256 + `git apply --check --whitespace=error`；缺 verl-dir fail-closed | low | `f95bc6d437def7fb` |
+| `scripts/verl_gate5b_1step.py` | added | +210 | Stage A 单卡 1-step（2×2、受控 5xx、P0 证据评估器） | med | `eb078a55e27a88f5` |
+| `scripts/verl_movement_gate_3step.py` | added | +327 | 严格 3 步 @1e-5 + 10×/100× 对照 + DEC-003 verdict；复用 probes | med | `0b86ebe988598a92` |
+| `scripts/gate5b_autodl_run.py` | added | +208 | Stage B 4×4090 1-step + 10 步步时门禁（≤10 步，禁 80 步） | med | `9e7a8467284a7eca` |
+| `tests/ds_audit/gate5b_smoke.py` | added | +957 | 28 项 0 GPU-h 单测（含 config/SHA/GVPO/RSC/P0/5xx/shm/gates/patch） | low | `5d932237913b29c8` |
+
+> 未改动/越界检查：anti lane（`docs/tasks`、`docs/audit`、`docs/reviews`、`docs/experiments`、四张总表、`AGENTS.md`/`HANDOFF.md`/`OWNERS.md`/`environment.lock`）= **未触碰**；`data/frozen/` = **未触碰（仅只读校验）**；既有 probes/`test_bf16_merge_ulp.py`/`configs/c1_prompts.jsonl` = **未触碰**；仓库内无 `verl/`、无 `sitecustomize.py`、无 `orchestrator_l4.py`/`orchestrator_v2.py` 依赖；`git status --short` 仅见允许路径（含 `src/`、`patches/` 新目录整体）。
+
+## 3. 关键 diff（节选，总计 <200 行）
+
+```diff
+# ① agent_loop.py:168 多轮放行 + 观测段 dummy_rollout_topk 填充（经 pad_rollout_topk_with_support）
+-            if self.num_turns > 2:
+-                raise ValueError("rollout.topk_log_probs supports the single-turn agent loop only.")
++            # GATE5B: multi-turn topk heads are supported; observation spans (response_mask == 0)
++            # are padded with valid uniform dummy_rollout_topk rows and marked support_complete=True.
++            full_ids, full_log_probs, complete = pad_rollout_topk_with_support(
++                response_topk_ids, response_topk_log_probs, prompt_length=output["prompts"].size(0),
++                response_mask=output["response_mask"], response_support_complete=response_complete,
++            )
++            output["rollout_topk_ids"] = full_ids
++            output["rollout_topk_log_probs"] = full_log_probs
+             output["rollout_support_complete"] = complete
+
+# ③ score_centering.py: worker 侧 env-guarded 注册 + sc_d_kl_rev_in telemetry + 挂载闭式 KL
++if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
++    import gate5b.register  # noqa: F401
+...
++    loss, metrics = ppo_loss(config, model_output, data, dp_group)
++    if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1" and "sc_d_kl_rev_in" in model_output:
++        from gate5b.rsc_tis import mount_support_guarded_kl
++        loss, metrics = mount_support_guarded_kl(
++            config, model_output, data, loss, metrics,
++            beta=float(os.environ.get("GATE5B_BETA", "0.01")),
++            lambda_leak=float(os.environ.get("GATE5B_LAMBDA_LEAK", "0.5")),
++        )
++    return loss, metrics
+
+# ④ v1/agent_loop_tq.py:231 r_task 透传 + 5xx/缺 r_task 抛错 -> SESSION_FAILURE -> PROMPT_FAILURE -> failure_keys
++        reward_extra_info = final_output.extra_fields.get("reward_extra_info", None)
++        if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
++            if (
++                not isinstance(reward_extra_info, dict)
++                or reward_extra_info.get("infra_5xx", False)
++                or reward_extra_info.get("r_task", None) is None
++            ):
++                raise RuntimeError(
++                    f"gate5b: trajectory uid={uid} session={session_id} failed (infra_5xx/missing r_task); "
++                    "routing to failure_keys"
++                )
++        if final_output.reward_score is not None or reward_extra_info is not None:
++            for output in outputs[:-1]:
++                if final_output.reward_score is not None:
++                    output.reward_score = final_output.reward_score
++                if reward_extra_info is not None:
++                    output.extra_fields["reward_extra_info"] = reward_extra_info
+
+# ② v1/trainer_base.py: driver env-guarded 注册 + sampling 防覆写断言 + v1 advantage hook
++if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
++    import gate5b.register  # noqa: F401
++def _gate5b_assert_locked_sampling(config: Any) -> None:
++    expected = {"top_k": 63, "top_p": 1.0, "topk_log_probs": 64,
++                "max_logprobs": 64, "logprobs_mode": "processed_logprobs"}
++    ...  # fail-closed ValueError on any mismatch
++        if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
++            from gate5b.register import v1_advantage_hook
++            hook_out = v1_advantage_hook(data=data, batch_keys=batch.keys,
++                                         response_mask=hook_mask, config=self.config)
++            if hook_out is not None:
++                data.batch["advantages"], data.batch["returns"] = hook_out
+```
+
+## 4. 测试与证据
+
+- 命令 1：`python -m pytest tests/ds_audit/gate5b_smoke.py tests/ds_audit/test_bf16_merge_ulp.py -q`
+- 结果（verbatim）：`35 passed in 7.01s`
+- 命令 2（目录收集等价；pytest 默认不收集 `gate5b_smoke.py` 这类非 `test_*.py` 文件名，未额外新增 pytest 配置以守文件边界）：`python -m pytest tests/ds_audit/ -q -o "python_files=test_*.py gate5b_smoke.py"` → `35 passed in 7.14s`
+- 命令 3：`python -m pytest tests/ds_audit/ -q` → `....... [100%]` / `7 passed in 6.16s`（现有回归绿；gate5b 需按命令 1/2 显式收集）
+- 命令 4：`python -m py_compile <src/gate5b/*.py + 4 新 scripts + tests/ds_audit/gate5b_smoke.py>` → exit 0
+- 命令 5（精确 9cd40aa 临时只读 checkout；位于仓库外 `%TEMP%\verl-9cd40aa-readonly`，未入库）：
+  - `python scripts/validate_verl_patch.py --verl-dir "$env:TEMP\verl-9cd40aa-readonly"` → `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA`（exit 0；4 文件 pre-image SHA256 与 `environment.lock` 一致；`git apply --check --whitespace=error` 通过）
+  - 实际 apply 后对 4 个 patched 文件 `py_compile` exit 0；随后 `git checkout -- .` 还原，`git -C <temp> status --short` 空，`rev-parse HEAD=9cd40aac10c2412ddb31fcc1728a14d0501e83a4`
+- 命令 6（三脚本 dry-run 基于真实 9cd40aa ppo_trainer.yaml hydra compose + prompt JSONL 生成）：`verl_gate5b_1step.py --dry-run` / `verl_movement_gate_3step.py --dry-run` / `gate5b_autodl_run.py --dry-run` 均 exit 0；合成配置含 `top_k=63, topk_log_probs=64, engine_kwargs.vllm.max_logprobs=64, gate5b.beta=0.01` 与 `runtime_env.env_vars={PYTHONPATH,GATE5B_ENABLE_PLUGIN=1,...}`。
+- 覆盖边界：YAML 红线/结构化等价、frozen SHA256 篡改失败、GVPO-TACA 三分类/`B_exec` 开关/硬轮≤0/观测=0/5xx 剔除/去重、RSC+TIS 恒 advantage 漂移 `<1e-5`、fp32 logsumexp 误差 `<1e-6`、闭式 KL 公式、TIS=2.0 clip frac、三 mode 反传、flat base64 64 槽零重复+rank64 `-inf`+JSON 键拒绝、lora_alpha==32 fail-closed、多轮观测段 dummy、5xx 绝不入 finished、`/dev/shm` 零泄漏、movement BF16 suppressed verdict、AutoDL 10 步/0.30 GPU-h/步/18.5 GiB 门禁、patch fail-closed。
+- 产物：`patches/verl_9cd40aa_gate5b.patch` SHA256 `e819feb2aebdbb2be32d173ca14cb5524f215e652202b5562ed181c229ab99c3`；其余文件 SHA256 见 §2 表。
+
+## 5. 未改动 / 越界检查
+
+- 未改动目录：`docs/tasks/`、`docs/audit/`、`docs/reviews/`、`docs/experiments/`、`docs/plan/`、`docs/reference/`、`docs/archive/`、`data/frozen/`、`archive/`、既有 `scripts/*`（除新增 4 文件）、`configs/c1_prompts.jsonl`、`tests/ds_audit/test_bf16_merge_ulp.py`。
+- 是否触碰 anti lane：no；是否触碰 frozen data：no；是否改动 `environment.lock` 锁定项：no；是否切分支/worktree：no；仓库内是否新增 `verl/`/`sitecustomize.py`：no。
+
+## 6. 风险与回滚
+
+- 已知风险：① 真实 4 文件补丁未在 GPU 拉起（1-step/3-step/AutoDL 待 anti 执行）；② `tool_agent_loop.py` 多轮 `extra_fields` 仅保留首轮 `response_topk_*`（既有上游行为），4 文件补丁不覆盖后续轮 topk 头累积，真实多轮 AWM 若走 tool_agent 且需完整各轮 heads，应经 anti 批准追加最小 hunk；③ `data/frozen/*.csv` 由 runner 在输出目录转换为 `gate5b_prompts.jsonl` 并记录源 SHA256；④ `v1_advantage_hook` 在真实 TQ 中的 `extra_fields["reward_extra_info"]["gate5b_traj"]` 对齐路径需在 1-step GPU 实测确认；⑤ `pytest tests/ds_audit/` 默认不收集 `gate5b_smoke.py`，需显式文件或 `-o python_files`（本阶段严格未越界新增 pytest 配置）。
+- 未覆盖：真实 verl 启动后的 topk/support/lora_alpha/5xx/shm 运行时证据（Stage 3 GPU 执行）；movement probe 模型级前向。
+- 回滚步骤：`verl` 侧 `git apply -R patches/verl_9cd40aa_gate5b.patch`；本仓 `git checkout -- docs/impl_notes/PLAN-gate5b-verl.md` 并删除 §2 新增文件（先 `git stash -u` 留档）；永不删 `docs/audit/`、`docs/impl_notes/runs/*/evidence/`、`data/frozen/`。
+
+## 7. 待决问题
+
+- 是否批准后续追加 `tool_agent_loop.py` 最小 hunk 累积多轮 `response_topk_ids/log_probs` 并按 `response_mask` 对齐观测行（当前严格遵守 4 文件补丁 + Ruling 3 不新增第 5 hunk）。
+- 是否允许在 Stage 3 前按需增加最小 `pytest.ini` 使 `python -m pytest tests/ds_audit/` 默认收集 `gate5b_smoke.py`（当前未越界创建）。
+
+## 8. 复现步骤
+
+1. `python -m pytest tests/ds_audit/gate5b_smoke.py tests/ds_audit/test_bf16_merge_ulp.py -v`
+2. `python -m py_compile src/gate5b/*.py scripts/verl_gate5b_1step.py scripts/verl_movement_gate_3step.py scripts/gate5b_autodl_run.py scripts/validate_verl_patch.py tests/ds_audit/gate5b_smoke.py`
+3. `python scripts/validate_verl_patch.py --verl-dir "$env:TEMP\verl-9cd40aa-readonly"`（或 `--check-structure`；无 `--verl-dir` 时 exit 2 fail-closed）
+4. `python scripts/verl_gate5b_1step.py --verl-dir "$env:TEMP\verl-9cd40aa-readonly" --out-dir "$env:TEMP\gate5b_dryrun\1step" --dry-run`
+
+## 9. Audit Hardening Addendum (2026-12-15, DEC-008)
+
+针对 anti 法证审计（`DEC-008`）的 4 项最小修复（仅触碰允许文件；未碰 anti docs / Base Eval / patches / configs / frozen / probes）：
+
+1. **DEC-006 修复**：`gvpo_taca.py` 中 `exec` 轮仅在 `b_exec_enabled=True` 时进入 `bad_tok_m` 并受 `<=0` clamp；`False` 时与 good 轮完全一致（winning exec 轮保持严格正优势与 TACA 投影零扭曲），`exec_turn_toks` 遥测仍计数；hard 轮不变。
+2. **错误分类契约**：`ERROR_CLASSIFIER_VERSION = "gate5b_errcls_v1"`（p0/reward/__init__ 导出，写入 `compute_score` 输出、`TrajectoryRecord` 默认字段/序列化与 T0 JSONL）；`reward.classify_tool_error` 将结构化 `http_status=500` 归为 `http_500_app`（`infra_5xx=False`，保留 finished 轨迹并输出 `http_500_app_count`），仅显式 infra 异常/`infra_5xx|http_5xx_infra|transport_timeout|server_crash`/`502|503|504`（及 legacy `http_5xx` 且 status 为 None 或 502/503/504）判 `infra_5xx`；不对 `tool_result`/`error_msg` 做 400/404/422 子串匹配。
+3. **遥测/标定/熔断/池校验**：
+   - `gvpo_taca` metrics 增加 `total_groups_normal/kept_groups_normal`、`total_groups_boundary/kept_groups_boundary` 及 `{tool_missing,state_deficient,param_missing}` 的 total/kept 计数，保留原 `total_groups/kept_groups` 并断言守恒。
+   - `rsc_tis.compute_rsc_tis_loss` stats 增加 `k3_kl_p95`、`k3_kl_max`、`ratio_max`（valid token mask）。
+   - `p0_contracts` 新增（并在 `telemetry` re-export）：`summarize_kl0_calibration`（`kl_0` 严格 median + `kl_0_population`）、`evaluate_training_circuit_breaker`（Tier1 `step>=1`: NaN/Inf、`k3_kl_raw>1.0`、`sc_train_head_mass<0.80`；Tier2 `step>=10`: `k3_kl_adj>0.25`、`d_kl_ps_q>0.20`、`tis_clip_rate>0.35`）、`validate_prod_pool_composition`（3 个 Track B 子类覆盖、unseen 零重叠、`all_pass+all_fail+mixed+dropped_5xx==total_candidates`）、`validate_staleness_distribution`、`write_t0_trajectory_jsonl`（紧凑字段 + SHA256）。
+4. **回归测试**：`tests/ds_audit/gate5b_smoke.py` 新增 `test_dec006_disabled_exec_turn_positive_and_enabled_behavior`、`test_error_classifier_separates_http_500_app_from_infra_5xx`、`test_per_mode_kept_groups_exact_and_non_mixing`、`test_tail_k3_ratio_telemetry_kl0_median_and_two_tier_breaker`、`test_prod_pool_staleness_and_t0_jsonl`。
+
+**更新后文件 SHA256（覆盖 §2 旧值）**：
+
+| Path | SHA256 |
+|---|---|
+| `src/gate5b/gvpo_taca.py` | `fa63c9e40bbf0c0972aeb8fe2a54d84ab3a4e5f98b1818f1c8529a784b169518` |
+| `src/gate5b/reward.py` | `f8d2f3467f7ca9d9a7f80b27f2809970efb4a7bb7199a53ed62b61c969389f16` |
+| `src/gate5b/rsc_tis.py` | `bff4ba23eda965b7823f4bf878658bd03fc3b97961bdc51d6d81a20edde2aa0b` |
+| `src/gate5b/p0_contracts.py` | `566d280c6e439ebc5ffc8965796c2c6d8c851d870c1f028ee7a5d79f76a49a56` |
+| `src/gate5b/telemetry.py` | `5492a89dc4f935aa56793f32be3f651d67e24e36b325117ec4d73a30107a00d7` |
+| `src/gate5b/__init__.py` | `7ad9639357eff9bf34f1f6cea4aa4844492ca3bb58b7ee1ae9e3140d7ee634f0` |
+| `tests/ds_audit/gate5b_smoke.py` | `7797eea624b6a786651e19e30f9cca57b59c3d5ec6ccda3611f24444c8a168b2` |
+
+**验证证据（verbatim）**：
+
+- `python -m pytest tests/ds_audit/gate5b_smoke.py tests/ds_audit/test_bf16_merge_ulp.py -v` → `40 passed in 7.82s`（33 gate5b + 7 existing）
+- `python -m py_compile src/gate5b/gvpo_taca.py src/gate5b/reward.py src/gate5b/rsc_tis.py src/gate5b/p0_contracts.py src/gate5b/telemetry.py src/gate5b/__init__.py tests/ds_audit/gate5b_smoke.py` → exit 0
+- `git status --short`：本 lane 仅改允许文件；可见 anti 并发修改的 `docs/*`、`docs/tasks/*`、`docs/experiments/BASELINE/*`、`HANDOFF.md` 未由本 worker 触碰；未切分支/未提交。
+
+## 10. DEC-009 & Severe Audit Fixes Addendum (2026-12-15)
+
+针对 `问题2.md` 审计与 `DEC-009`（Plan A: Stage A `orca drive` 双向单通道）的 4 项严重修复 + 上传 wrapper：
+
+1. **movement gate 噪声底修复**（`scripts/verl_movement_gate_3step.py`）：`bf16_noise_floor` 与 `fp32_noise_floor` 分离，仅取同 dtype 零 delta 重复性；`bf16_logp_threshold` / `fp32_logp_threshold` 分别判定；`mean_abs_logp_fp32_vs_bf16` 只记 `cross_dtype_fp32_vs_bf16_diag` 诊断字段，不再进入阈值；保留向后兼容 `thresholds["noise_floor"]`/`["logp_shift_threshold"]`。
+2. **1-step FP32 容差与反别名守卫**（`scripts/verl_gate5b_1step.py`）：`sc_support_aligned`/`sc_support_unknown` 容差 `1e-6`；`unaligned_token_count` 存在时强制为 0；`q_mass_mean` 与 `sc_support_aligned` 同时偏离 1 且相等（`<=1e-9`）时以 `sc_support_aligned appears aliased to q_mass_mean` 失败。
+3. **生产池组合加固**（`src/gate5b/p0_contracts.py`）：`validate_prod_pool_composition` 新增 `expected_k=4` 与 `pool_meta`；mixed prompt 携带 `pass_count/k_rollouts`（或 `k4_*`/`screen_*`）时强制 `0 < pass < total` 与 `total == expected_k`；`pool_meta` 校验 `source_csv_sha256` 非空 hex、`zero_unseen_overlap_verified is True`、`k_rollouts == expected_k`；保持旧调用兼容。
+4. **双分母错误率锁定**：新增 `summarize_error_rates_dual_denominator(trajs, *, n_steps_covered=None)`（`p0_contracts` + `telemetry` + `__init__` 导出），明确分离 `per_call` (`denominator_kind="tool_calls"`) 与 `per_traj` (`denominator_kind="valid_trajs"`，每轨迹至多一次)，输出 `error_classifier_version`、`n_steps_covered`、`denominators` 与扁平兼容别名。
+5. **DEC-009 Drive 上传 wrapper**（`scripts/drive_upload_bundle.py`）：`MAX_FILE_BYTES = 570*1024` fail-closed（超限报错引用 `DEC-009 GitHub addendum`）；`--bundle gate5b` 固定 Stage A 20 文件清单；目标不可变目录 `local_to_colab/<YYYY-MM-DD_HHMM>_<short_git_sha>_<tag>`，按相对子目录 `orca drive mkdir` 镜像（禁止同名文件冲突，支持 Colab `sha256sum -c MANIFEST.sha256`）；`upload_manifest.json` 记录 `git_head`/`git_dirty`/`git_status_porcelain`/`bundle_id`/`max_file_bytes`/每文件 `relpath,bytes,sha256,drive_file_id`；拒绝复用已存在目录；`--dry-run` 零 `orca drive` 调用，写本地 `MANIFEST.sha256` + `upload_manifest.json` + `colab_apply_snippet.sh`；`--out-dir` 默认系统 temp 且拒绝写入 repo 内；支持 `--files`/`--tag`/`--account`/`--orca-bin`。
+6. **回归测试**：新增 `test_movement_gate_cross_dtype_diag_never_inflates_noise_floor`、`test_1step_fp32_tolerance_and_antialiasing_guard`、`test_prod_pool_hardening_pseudo_mixed_k_drift_and_provenance`、`test_error_rates_dual_denominator_separation`、`test_drive_upload_bundle_dry_run_and_oversize_fail_closed`。
+
+**更新后文件 SHA256（覆盖 §9 旧值）**：
+
+| Path | SHA256 |
+|---|---|
+| `scripts/verl_movement_gate_3step.py` | `74b29e75415d4333ecbfee0c1f88e88b0ecbd8b2b696776f424a601c0427c326` |
+| `scripts/verl_gate5b_1step.py` | `7954140cf9f9a5ea93862371a37590b40b23659e678aa867f9c616f0de3c2f9c` |
+| `scripts/drive_upload_bundle.py` | `97cfebdc6d7a9f6112db3e28ab3a5a7c5d2fc6744e4d0a69aef900d8d2103d40` |
+| `src/gate5b/p0_contracts.py` | `3da38f5bb4836e6d7aab7b7055bb4816e84dfc6de5ddc5e30b98f7b9fb0916b2` |
+| `src/gate5b/telemetry.py` | `cd1649208d747c238be633709c4ab5199a83b7a28f6789186e54f1f3273d4042` |
+| `src/gate5b/__init__.py` | `a51b31793706173ba0b3a32aa92a44eadb8179b673b31cae58f1b99ac15c8b06` |
+| `tests/ds_audit/gate5b_smoke.py` | `618cdca8b7bb1d9d9258ec57c543fdfa211fda4ddb61d4c4e4cf6c9854711ef1` |
+
+**验证证据（verbatim）**：
+
+- `python -m pytest tests/ds_audit/gate5b_smoke.py tests/ds_audit/test_bf16_merge_ulp.py -v` → `45 passed in 10.15s`（38 gate5b + 7 existing）
+- `python -m py_compile scripts/verl_movement_gate_3step.py scripts/verl_gate5b_1step.py scripts/drive_upload_bundle.py src/gate5b/p0_contracts.py src/gate5b/telemetry.py tests/ds_audit/gate5b_smoke.py` → exit 0
+- `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_upload_dryrun"` → exit 0；20 files；`max_file_bytes=583680`；`max_observed_file_bytes=73818`；零 repo 内文件创建；未执行任何 live `orca drive` 写操作。
+
+## 11. Step 1.5 AWM Wiring & Anti-False-Green Addendum (2026-12-15)
+
+Step 1.5 闭包（真 AWM OpenEnv loop + 反假绿 + 安全默认值 + pytest 默认发现 + Colab bootstrap）：
+
+1. **真实 `AWMEnvClient`**（`src/gate5b/env_adapter.py`）：移除 `NotImplementedError`；支持 live AWM HTTP `/reset`、`/call_tool`、`/verify_and_close`（兼容 `/verify`，best-effort `/close`）及可注入 `transport(endpoint, payload)` 0-GPU mock；SQLite 会话严格位于 `shm_root` 下；每次工具调用本地计算 SQLite 全表 SHA256 `db_hash_before/after`；接入 `classify_tool_error`（`gate5b_errcls_v1`）区分 `http_500_app` vs `infra_5xx`；重复 `(tool_name,args_hash)` 且 DB 未变判 `is_dup_noop`；`verify_terminal()` fail-closed（响应缺 `r_task` 即报错，禁止默认 `-1.0`）；`record()` 返回完整 `TrajectoryRecord`。
+2. **真实多轮 `AWMMCPAgentLoop`**（`src/gate5b/awm_agent_loop.py` + `configs/gate5b_agent_loop.yaml`）：按 `verl@9cd40aa` `agent_loop_config_path` YAML list schema 注册 `awm_mcp_agent`（`_target_: gate5b.awm_agent_loop.AWMMCPAgentLoop`, `max_assistant_turns: 6`）；支持真实 `AgentLoopBase`/`AgentLoopOutput` 与无 verl 本地测试兼容；`try...finally: env.close()`；解析 Hermes `<tool_call>`，真实调用 AWM 工具，记录 `TurnSpan(turn_idx,start_tok,end_tok,is_tool_turn,tool_records)`、`response_mask`/`tool_token_mask`；跨轮累积 assistant `response_topk_ids/log_probs/support_complete` 并在观测段填 `dummy_rollout_topk`（`support_complete=True`）；输出 `tool_records`、`ever_mutated_db`、`terminal_state_ok`、`verifier_invoked`、`awm_tool_calls_total`、`infra_5xx`、`boundary_mode`、`error_classifier_version`、`gate5b_traj`；支持 `gate5b.inject_fault_5xx` 指定样本/`force_5xx` 注入并路由 `failure_keys`。
+3. **Fail-closed `v1_advantage_hook`**（`src/gate5b/register.py`）：`GATE5B_ENABLE_PLUGIN=1` 且 `adv_estimator=="gvpo_turn_drgrpo"`（或 `strict=True`）时缺失 `gate5b_traj`/TQ 读取失败直接抛 `RuntimeError("gate5b fail-closed: gvpo_turn_drgrpo requires gate5b_traj in extra_fields; refusing silent fallback to vanilla verl advantage")`；新增 `get_advantage_hook_stats()` / `reset_advantage_hook_stats()`（`call_count`、`gvpo_taca_invoked`、`last_metrics`、`failure_count` 等）；`allow_fallback=True` 仅对非 gvpo 或显式单元测试生效。
+4. **反假绿 reward/evaluator**：`reward.compute_score()` 输出 `verifier_invoked`（仅显式 verifier/Boundary/Track A 证据为 True）、`awm_tool_calls_total`、`gate5b_traj_present`；`verl_gate5b_1step.evaluate_1step_evidence()` 新增 5 项硬检查：`awm_tool_calls_positive`、`gate5b_traj_present_all`、`gvpo_taca_invoked`、`awm_verifier_invoked`、`r_task_not_unverified_all_minus_one`（真实 all-fail 需 `all_minus_one_verified_by_real_tool_calls` + 正工具调用数 + verifier）。
+5. **安全默认值与 P1 加固**：双 YAML 默认 `trainer.total_training_steps=1` / `optim.total_training_steps=1`，`default_agent_loop: awm_mcp_agent`，`agent_loop_config_path: configs/gate5b_agent_loop.yaml`（硬件差异仍严格白名单）；`runner.resolve_model_path()` + runner 记录 `model_path_resolved` 并传 `compose_verl_config`；movement verdict 标记 `prompt_kind: synthetic_weight_movement_probe_not_awm_eval`；`prepare_gate5b_prompt_jsonl()` 补全 `scenario/task_idx/boundary_mode/tools/awm_env_spec/verifier_spec/frozen_source/frozen_sha256/schema_sig/agent_name`；新增根 `pytest.ini`（默认收集 `gate5b_smoke.py` + `test_*.py`）与 `scripts/colab_bootstrap_verl.sh`（Python 3.12/vllm 0.35.0/ray/hydra/omegaconf/`/dev/shm` 检查、pinned verl/OpenEnv clone/detach、`sha256sum -c MANIFEST.sha256`、patch validate/apply、模型检查与下一步命令）；`drive_upload_bundle.py --bundle gate5b` 纳入 `awm_agent_loop.py`/`gate5b_agent_loop.yaml`/`colab_bootstrap_verl.sh`/`pytest.ini`。
+
+**更新后文件 SHA256（覆盖 §10 对应项）**：
+
+| Path | SHA256 |
+|---|---|
+| `src/gate5b/env_adapter.py` | `c69119da2f53939eead322fafab79331d22ba8acf196100e19080268884a5f60` |
+| `src/gate5b/awm_agent_loop.py` | `92f0a0c0c069baa145a2cc912059fb82c6e2bdf3a247b43f90e5e6914119f276` |
+| `src/gate5b/register.py` | `828123a42a165fadc3c25f3d6bc88bc6dc6b2664b1bef6a9d17523732133545b` |
+| `src/gate5b/reward.py` | `e6d035bea2efb38a4ffbba5a949513601d8c59664c60c5a149c8c0473dde5196` |
+| `src/gate5b/runner.py` | `0953079b48eb7203c561923392baebd98181ba369d26050479d8e5b6e6ae3514` |
+| `configs/gate5b_colab.yaml` | `44c7fba8663c1609a899655f0149f58918d7c87b78ef7f1f6676bbe78cd175d8` |
+| `configs/gate5b_autodl.yaml` | `c56bbd691f690a23d0825177ec660f7a8e2aeb3a95b7efd790c16f49f6918708` |
+| `configs/gate5b_agent_loop.yaml` | `8f44abb8bd9db5e0b0fb238160186ab3f5ad4f270c30d4c8e6db0461b2fac00f` |
+| `scripts/verl_gate5b_1step.py` | `85867537f3718c8c9cfc2847513d735ad232410a4fff412115af0b43d0bd4b31` |
+| `scripts/verl_movement_gate_3step.py` | `1ef479ef7b9f2fc0cc436c38b503a7e695d4762fe3fc8894d3d4b74aa935696a` |
+| `scripts/gate5b_autodl_run.py` | `a6590a5f9f022f243d2a8ef8d76147b5ad283db184026f54f824e22c33882f48` |
+| `scripts/drive_upload_bundle.py` | `ed7be67eb8514e62a3d2867aef3b2f3dd6fbb1201b38469ddaea6c57f074fe2c` |
+| `scripts/colab_bootstrap_verl.sh` | `5aa7fdb599f3b9bd9757fb558452fd745a51f09b9c8f39b262a533cbeef7b62f` |
+| `pytest.ini` | `6148e88bc12977a1d07bee0da16f4fce6809cbbcb811b6f316750bf3a1faacbf` |
+| `tests/ds_audit/README.md` | `1d74adc35782a1ca716219e21c2e5d1f54f3eb4e3ea6df1e4374400fcbb1a91f` |
+| `tests/ds_audit/gate5b_smoke.py` | `daf431589696bb93e334f262e1110405b1e5f3c00664a688fa92e92bdd25f70b` |
+
+**验证证据（verbatim）**：
+
+- `python -m pytest tests/ds_audit/ -v` → `50 passed in 17.28s`（43 gate5b + 7 existing；根 `pytest.ini` 默认收集生效）
+- `python -m py_compile src/gate5b/*.py scripts/verl_gate5b_1step.py scripts/verl_movement_gate_3step.py scripts/gate5b_autodl_run.py scripts/drive_upload_bundle.py scripts/validate_verl_patch.py tests/ds_audit/gate5b_smoke.py` → exit 0
+- `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_upload_dryrun_s15"` → exit 0；24 files；max file bytes `100455` ≤ `583680`；新增 4 个 Stage A 文件已纳入；零 repo 内文件创建；零 live Drive 上传
+- `python scripts/validate_verl_patch.py --verl-dir "$env:TEMP\verl-9cd40aa-readonly"` → `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA`（exit 0）
+- `python scripts/verl_gate5b_1step.py --verl-dir "$env:TEMP\verl-9cd40aa-readonly" --out-dir "$env:TEMP\gate5b_dryrun_s15\1step" --dry-run` → exit 0；`model_path_resolved` 已记录
+- `git status --short`：仅允许的 DS 文件变更 + anti/baseline-worker 并发改动（未触碰）；未提交、未切分支、未 live upload。
+
+
+### 11.1 DEC-010 + Issue-5 Addendum Final Closure (2026-12-15)
+
+**Scope delivered (on top of §11 Step 1.5)**:
+
+1. **DEC-010 frozen-source hygiene & run defaults**:
+   - Dual overlays (`configs/gate5b_colab.yaml`, `configs/gate5b_autodl.yaml`) lock `data.seed: 2026`, `actor_rollout_ref.rollout.seed: 2026`, `data.max_prompt_length: 4096`, `data.return_raw_chat: true` (hardware whitelist diff unchanged).
+   - `env_adapter.py` exports immutable `QUARANTINED_TRAIN_TASKS` + `MIN_TASK_TEXT_CHARS=20` + `filter_quarantined_train_rows()`; on frozen CSV `6107 -> 6104 clean + 3 quarantined` without modifying `data/frozen/*`.
+   - `runner.compose_verl_config()` resolves `custom_reward_function.path` (top-level + reward.*) and `agent_loop_config_path` to existing absolute paths and injects `GATE5B_EVIDENCE_DIR=<out_dir>/_runtime_evidence` into Ray `runtime_env`.
+   - `runner.prepare_gate5b_prompt_jsonl()` applies quarantine filtering, optional `max_num_tools=42` smoke safety (recorded in meta), and round-robin distinct-scenario selection (`limit=16 -> 16 distinct scenarios`, zero quarantined).
+   - `scripts/clean_awm_stage12.py` deduplicates/aligns verifiers by `task_idx`, makes clean/fp/verifier_error strictly disjoint, filters short task texts (`<20 chars`), and reports `stage2_malformed_short_task_texts`.
+
+2. **Addendum #2 P0-1/Critical closure (real producers, zero missing-file exits)**:
+   - New process/thread-safe `src/gate5b/evidence_collector.py` (env `GATE5B_EVIDENCE_DIR`; advisory file lock + single `os.write`) with per-trajectory `trajectories.jsonl` (from `AWMMCPAgentLoop`), `rewards.jsonl` (from `reward.compute_score`), `adv_hook.jsonl` (from `register.v1_advantage_hook`), and `actor_metrics.jsonl` (from `rsc_tis.mount_support_guarded_kl`).
+   - `verl_gate5b_1step.py::assemble_1step_evidence()` writes `out_dir/evidence.json` from runtime streams + composed config + shm check + LoRA metadata; `main()` invokes it right after `main_ppo` exits 0 before `evaluate_1step_evidence()`.
+   - `gate5b_autodl_run.py::assemble_autodl_report()` writes `out_dir/autodl_report.json` from composed config + wall time/peak VRAM/KV blocks + actor telemetry; `main()` invokes it right after successful `main_ppo` before `check_autodl_gates()`.
+   - `verl_movement_gate_3step.py::ensure_peft_adapter_exported()` validates existing `**/adapter_config.json` (`lora_alpha==32`) or invokes verl@9cd40aa official `python -m verl.model_merger merge --backend fsdp --local_dir ... --target_dir ... --trust-remote-code` and validates exported `lora_alpha==32` fail-closed before `merge_movement_probe.py`.
+
+3. **Addendum #2 P0-2 OpenEnv protocol + reward authority**:
+   - `AWMEnvClient` and `AWMMCPAgentLoop` implement official sequence `reset -> list_tools -> call_tool -> verify(verifier_mode, final_answer) -> done(keep_session=False)` inside `try...finally: env.close()`, supporting HTTP endpoints, optional official in-process env adapter, and injectable mock transport.
+   - `reward.compute_score()` consumes OpenEnv `verify_result` / `verify_passed` as authoritative Track A outcome, falls back to `verify_terminal_state(db_path, expected_state)` only when explicit expected_state is passed, and fails closed (`infra_5xx=True`, no `r_task`) for missing verifier evidence or verifier execution errors instead of returning `-1.0` with `verifier_invoked=False`.
+
+4. **Addendum #2 P1-1/P1-2 multi-arm KL + CPU pyproject**:
+   - `mount_support_guarded_kl()` resolves `loss_mode` arg -> `config.gate5b.loss_mode` -> `GATE5B_LOSS_MODE` -> `rsc_tis`; dispatches `rsc_tis` (Arm 2b reverse KL), `sfc_kl` (Arm 2a forward KL using `sc_d_kl_fwd_in` or explicit `-log_support` fallback tagged `actor/gate5b_loss_mode="sfc_kl"`), and `dapo_tis` (Arm 1 zero extra reverse KL with forced-KL assertion); `compute_rsc_tis_loss()` logs `stats["l_norm"]`.
+   - New minimal CPU dev `pyproject.toml` (`src` layout, dev extras `pytest`/`pyyaml`/`omegaconf`, `[tool.pytest.ini_options]` `python_files=["test_*.py","gate5b_smoke.py"]`, `testpaths=["tests/ds_audit"]`, zero CUDA/vllm/verl runtime deps); included in `drive_upload_bundle.py --bundle gate5b`.
+
+**Final file SHA256（覆盖 §11 对应项并新增 Addendum 文件）**：
+
+| Path | SHA256 |
+|---|---|
+| `src/gate5b/env_adapter.py` | `d0bd804d348574fa098aca31f217d19d670ccd559e5a6c0d120c531e15fa597a` |
+| `src/gate5b/awm_agent_loop.py` | `7598f33fe2354821cc0f8ca8522964ad465fc3a965bcdcb47317e27e4ef45143` |
+| `src/gate5b/evidence_collector.py` | `825ad641fb64f5ff436b7bf53bbbcf3253ede262d6d99d3cba5df667adea856d` |
+| `src/gate5b/register.py` | `ec1847217a565453cbd1ca8012af2ee55d9b885159cb053acc460fbfae50225a` |
+| `src/gate5b/reward.py` | `283a1347506fda0bfbd64abe74cb06811ad3e03925502e65b2dc3f2d7a28301c` |
+| `src/gate5b/rsc_tis.py` | `7c4fdfd33ce43268186385df67db26efa91b16a63304854968fede8f48228719` |
+| `src/gate5b/runner.py` | `61d1180ed71548ed6497349a44c5a00b09363f9d4270b3f5594335f81b417263` |
+| `src/gate5b/__init__.py` | `91aced8ce9b2ae3e094035ef22c1c6efdb06b89a0de527b34e86f91387a4e378` |
+| `configs/gate5b_colab.yaml` | `0d290f9754e1a3f12b8c81a1589efdc6a17e0f71c70bfa5290ce7629a456b715` |
+| `configs/gate5b_autodl.yaml` | `be4aa4a4e1024293f9cfa3241faa0723a12c772c3c57640d362958c2e4000981` |
+| `configs/gate5b_agent_loop.yaml` | `8f44abb8bd9db5e0b0fb238160186ab3f5ad4f270c30d4c8e6db0461b2fac00f` |
+| `scripts/verl_gate5b_1step.py` | `7782f0a0ade7762431236f41fa8f9f3b8bf9a4698d055af7fca73783aa9fc93a` |
+| `scripts/verl_movement_gate_3step.py` | `7284cf09f399c96f40a680a168563a77e0ca554f626f64f087398009d8145bf4` |
+| `scripts/gate5b_autodl_run.py` | `16d772228beb9c8e66206f78a2e68c63e953067fe50ecc7e0bac4d72a058f426` |
+| `scripts/drive_upload_bundle.py` | `7fb7c5fb8732d5608144defd5a9aa1db77d277c86681d7f9185c99bb9ef32493` |
+| `scripts/colab_bootstrap_verl.sh` | `3acde5d7d7ca14436b13e12ef008c936fd87a3bf2c2bf65f5808531a1f153a3f` |
+| `scripts/clean_awm_stage12.py` | `8df923b4470720a85d84b43b2eb01075f9724d4ac1053a98cc4575a06fefa988` |
+| `pytest.ini` | `6148e88bc12977a1d07bee0da16f4fce6809cbbcb811b6f316750bf3a1faacbf` |
+| `pyproject.toml` | `fc9f45ed33bf592408b4b55e19d448b15f1fc534bbc9d6f64ccda845cd942e64` |
+| `tests/ds_audit/README.md` | `1d74adc35782a1ca716219e21c2e5d1f54f3eb4e3ea6df1e4374400fcbb1a91f` |
+| `tests/ds_audit/gate5b_smoke.py` | `d2d456d4b1234e28ca50f54c453b51067cdb84f727183d145ee2190e9a8d232c` |
+
+**验证证据（verbatim）**：
+
+- `python -m py_compile src/gate5b/*.py scripts/verl_gate5b_1step.py scripts/verl_movement_gate_3step.py scripts/gate5b_autodl_run.py scripts/drive_upload_bundle.py scripts/validate_verl_patch.py scripts/clean_awm_stage12.py tests/ds_audit/gate5b_smoke.py` -> exit 0
+- `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_upload_dryrun_s15"` -> exit 0；`26` files；max observed bytes `134152 <= 583680`；`src/gate5b/evidence_collector.py` / `pyproject.toml` 等已纳入；零 repo 内文件创建；零 live Drive 上传
+- `python scripts/validate_verl_patch.py --verl-dir "$env:TEMP\verl-9cd40aa-readonly"` -> `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA`（exit 0）
+- `python scripts/verl_gate5b_1step.py --verl-dir "$env:TEMP\verl-9cd40aa-readonly" --out-dir "$env:TEMP\gate5b_dryrun_s15_final\1step" --dry-run` -> exit 0；`status=dry_run`；`model_path_resolved=Qwen/Qwen3-4B-Instruct-2507`；composed config `seed=2026 / rollout.seed=2026 / max_prompt_length=4096 / return_raw_chat=True`；`custom_reward_function.path` 与 `agent_loop_config_path` 均为绝对路径
+- `python scripts/verl_movement_gate_3step.py --verl-dir "$env:TEMP\verl-9cd40aa-readonly" --out-dir "$env:TEMP\gate5b_dryrun_s15_addenda\movement" --dry-run` -> exit 0；`python scripts/gate5b_autodl_run.py --verl-dir "$env:TEMP\verl-9cd40aa-readonly" --out-dir "$env:TEMP\gate5b_dryrun_s15_addenda\autodl" --dry-run` -> exit 0
+- `python -m pytest tests/ds_audit/ -v` -> `58 passed in 21.38s`（51 gate5b smoke + 7 existing ULP）：
+
+```text
+============================= test session starts =============================
+platform win32 -- Python 3.13.5, pytest-8.3.4, pluggy-1.5.0 -- E:\05_wordcode_tool\anaconda\python.exe
+cachedir: .pytest_cache
+rootdir: D:\00_project\AsyncMCP-RL-v2
+configfile: pytest.ini
+plugins: anyio-4.14.1, hydra-core-1.3.2, typeguard-4.5.1
+collecting ... collected 58 items
+
+tests/ds_audit/gate5b_smoke.py::test_dual_config_structural_equivalence_and_hardware_only_diff PASSED [  1%]
+tests/ds_audit/gate5b_smoke.py::test_locked_contract_values[cfg_path0] PASSED [  3%]
+tests/ds_audit/gate5b_smoke.py::test_locked_contract_values[cfg_path1] PASSED [  5%]
+tests/ds_audit/gate5b_smoke.py::test_config_redline_validator_catches_bad_values PASSED [  6%]
+tests/ds_audit/gate5b_smoke.py::test_frozen_sha256_matches_expected_and_tamper_fails PASSED [  8%]
+tests/ds_audit/gate5b_smoke.py::test_gvpo_taca_disabled_exec_default_and_5xx_filter PASSED [ 10%]
+tests/ds_audit/gate5b_smoke.py::test_gvpo_taca_b_exec_enabled_and_dedup PASSED [ 12%]
+tests/ds_audit/gate5b_smoke.py::test_gvpo_taca_classification_and_boundary_refusal PASSED [ 13%]
+tests/ds_audit/gate5b_smoke.py::test_gate5b_adv_est_fallback_and_roundtrip PASSED [ 15%]
+tests/ds_audit/gate5b_smoke.py::test_rsc_tis_weight_then_center_zero_drift_constant_adv PASSED [ 17%]
+tests/ds_audit/gate5b_smoke.py::test_rsc_tis_fp32_logsumexp_and_closed_form_rev_kl PASSED [ 18%]
+tests/ds_audit/gate5b_smoke.py::test_rsc_tis_telemetry_and_tis_cap PASSED [ 20%]
+tests/ds_audit/gate5b_smoke.py::test_dapo_tis_uses_full_vocab_train_y_lp_single_ratio_clip_and_tis PASSED [ 22%]
+tests/ds_audit/gate5b_smoke.py::test_compute_score_tracks_boundary_and_5xx_never_emits_r_task PASSED [ 24%]
+tests/ds_audit/gate5b_smoke.py::test_route_failure_keys_excludes_5xx_and_none_from_finished PASSED [ 25%]
+tests/ds_audit/gate5b_smoke.py::test_verify_terminal_state_sqlite PASSED [ 27%]
+tests/ds_audit/gate5b_smoke.py::test_multiturn_topk_observation_span_dummy_padding PASSED [ 29%]
+tests/ds_audit/gate5b_smoke.py::test_topk_validator_64slot_uniqueness_rank64_and_support_metrics PASSED [ 31%]
+tests/ds_audit/gate5b_smoke.py::test_flat_base64_codec_and_validator PASSED [ 32%]
+tests/ds_audit/gate5b_smoke.py::test_lora_alpha_validator_fail_closed PASSED [ 34%]
+tests/ds_audit/gate5b_smoke.py::test_shm_hygiene_and_env_close_zero_leak PASSED [ 36%]
+tests/ds_audit/gate5b_smoke.py::test_movement_gate_verdicts PASSED       [ 37%]
+tests/ds_audit/gate5b_smoke.py::test_1step_evaluator_good_and_bad PASSED [ 39%]
+tests/ds_audit/gate5b_smoke.py::test_autodl_gate_evaluator PASSED        [ 41%]
+tests/ds_audit/gate5b_smoke.py::test_patch_structure_and_fail_closed_validation PASSED [ 43%]
+tests/ds_audit/gate5b_smoke.py::test_no_forbidden_orchestrator_dependencies_and_no_vendored_verl PASSED [ 44%]
+tests/ds_audit/gate5b_smoke.py::test_telemetry_manifest_and_jsonl PASSED [ 46%]
+tests/ds_audit/gate5b_smoke.py::test_locked_static_assets_and_repo_hygiene PASSED [ 48%]
+tests/ds_audit/gate5b_smoke.py::test_dec006_disabled_exec_turn_positive_and_enabled_behavior PASSED [ 50%]
+tests/ds_audit/gate5b_smoke.py::test_error_classifier_separates_http_500_app_from_infra_5xx PASSED [ 51%]
+tests/ds_audit/gate5b_smoke.py::test_per_mode_kept_groups_exact_and_non_mixing PASSED [ 53%]
+tests/ds_audit/gate5b_smoke.py::test_tail_k3_ratio_telemetry_kl0_median_and_two_tier_breaker PASSED [ 55%]
+tests/ds_audit/gate5b_smoke.py::test_prod_pool_staleness_and_t0_jsonl PASSED [ 56%]
+tests/ds_audit/gate5b_smoke.py::test_movement_gate_cross_dtype_diag_never_inflates_noise_floor PASSED [ 58%]
+tests/ds_audit/gate5b_smoke.py::test_1step_fp32_tolerance_and_antialiasing_guard PASSED [ 60%]
+tests/ds_audit/gate5b_smoke.py::test_prod_pool_hardening_pseudo_mixed_k_drift_and_provenance PASSED [ 62%]
+tests/ds_audit/gate5b_smoke.py::test_error_rates_dual_denominator_separation PASSED [ 63%]
+tests/ds_audit/gate5b_smoke.py::test_drive_upload_bundle_dry_run_and_oversize_fail_closed PASSED [ 65%]
+tests/ds_audit/gate5b_smoke.py::test_awm_agent_loop_full_mock_roundtrip_to_1step_pass PASSED [ 67%]
+tests/ds_audit/gate5b_smoke.py::test_1step_anti_false_green_rejections PASSED [ 68%]
+tests/ds_audit/gate5b_smoke.py::test_v1_advantage_hook_fails_closed_without_gate5b_traj PASSED [ 70%]
+tests/ds_audit/gate5b_smoke.py::test_step15_configs_model_path_bootstrap_and_pytest_discovery PASSED [ 72%]
+tests/ds_audit/gate5b_smoke.py::test_awm_env_client_hash_dup_error_classes_and_verify_fail_closed PASSED [ 74%]
+tests/ds_audit/gate5b_smoke.py::test_dec010_quarantine_round_robin_and_ray_abs_paths PASSED [ 75%]
+tests/ds_audit/gate5b_smoke.py::test_dec010_clean_awm_stage12_dedup_verifiers_and_short_task_filter PASSED [ 77%]
+tests/ds_audit/gate5b_smoke.py::test_p0_1_runtime_evidence_producers_and_assemble_1step_evidence PASSED [ 79%]
+tests/ds_audit/gate5b_smoke.py::test_p0_1_assemble_autodl_report_writes_file_and_passes_gate PASSED [ 81%]
+tests/ds_audit/gate5b_smoke.py::test_p1_1_mount_support_guarded_kl_multi_arm_dispatch_and_telemetry PASSED [ 82%]
+tests/ds_audit/gate5b_smoke.py::test_p0_2_openenv_protocol_list_tools_verify_done_and_reward_outcomes PASSED [ 84%]
+tests/ds_audit/gate5b_smoke.py::test_p0_1_movement_ensure_peft_adapter_exported PASSED [ 86%]
+tests/ds_audit/gate5b_smoke.py::test_p1_2_pyproject_and_bundle_include_new_files PASSED [ 87%]
+tests/ds_audit/test_bf16_merge_ulp.py::test_ulp_is_positive PASSED       [ 89%]
+tests/ds_audit/test_bf16_merge_ulp.py::test_small_delta_is_mostly_lost_in_bf16 PASSED [ 91%]
+tests/ds_audit/test_bf16_merge_ulp.py::test_fp32_merge_is_not_sufficient_at_2_4e_5 PASSED [ 93%]
+tests/ds_audit/test_bf16_merge_ulp.py::test_large_delta_is_visible PASSED [ 94%]
+tests/ds_audit/test_bf16_merge_ulp.py::test_positive_control_100x PASSED [ 96%]
+tests/ds_audit/test_bf16_merge_ulp.py::test_max_is_not_enough PASSED     [ 98%]
+tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
+
+============================= 58 passed in 21.38s =============================
+```
+
+- `git status --short`：仅允许的 DS 文件（含新增 `pyproject.toml` / `src/gate5b/evidence_collector.py`）及并发 anti/baseline-worker 改动；`git status --short -- data/frozen` 为空；未提交、未切分支、未 live upload。

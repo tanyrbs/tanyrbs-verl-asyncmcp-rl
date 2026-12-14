@@ -1,0 +1,386 @@
+"""Shared runner utilities for Gate 5b scripts (CPU-only; no GPU calls)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_PATCH = REPO_ROOT / "patches" / "verl_9cd40aa_gate5b.patch"
+VALIDATOR = REPO_ROOT / "scripts" / "validate_verl_patch.py"
+
+
+class RunnerError(RuntimeError):
+    pass
+
+
+def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in (overlay or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_yaml(path: str | os.PathLike[str]) -> dict[str, Any]:
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise RunnerError(f"YAML root must be a mapping: {path}")
+    return data
+
+
+def resolve_model_path(explicit: str | None = None) -> str:
+    """Resolve base model path: explicit -> GATE5B_MODEL_PATH -> local Colab cache -> HF id."""
+    if explicit:
+        return str(explicit)
+    env_path = os.environ.get("GATE5B_MODEL_PATH")
+    if env_path:
+        return env_path
+    local_default = Path("/content/hf_models/Qwen3-4B-Instruct-2507")
+    if local_default.exists():
+        return str(local_default)
+    return "Qwen/Qwen3-4B-Instruct-2507"
+
+
+def find_verl_dir(cli_value: str | None = None) -> Path | None:
+    candidate = cli_value or os.environ.get("GATE5B_VERL_DIR") or os.environ.get("VERL_DIR")
+    if not candidate:
+        return None
+    p = Path(candidate)
+    return p if p.exists() else None
+
+
+def run_patch_validation(verl_dir: Path | None, patch_path: Path = DEFAULT_PATCH) -> dict[str, Any]:
+    cmd = [sys.executable, str(VALIDATOR), "--patch", str(patch_path)]
+    if verl_dir is not None:
+        cmd += ["--verl-dir", str(verl_dir)]
+    else:
+        cmd += ["--check-structure"]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    out = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0:
+        raise RunnerError(f"patch validation failed (rc={proc.returncode}):\n{out}")
+    return {
+        "ok": True,
+        "mode": "apply_check" if verl_dir is not None else "structure_only",
+        "status": (
+            "PATCH_APPLY_CHECK: PASS_VERL_9CD40AA"
+            if verl_dir is not None
+            else "PATCH_APPLY_CHECK: PENDING_VERL_9CD40AA_TARGET_ENV"
+        ),
+        "output": out.strip(),
+    }
+
+
+def _apply_overrides_plain(cfg: dict[str, Any], overrides: dict[str, Any]) -> None:
+    for dotted, value in overrides.items():
+        parts = dotted.split(".")
+        node = cfg
+        for part in parts[:-1]:
+            if not isinstance(node.get(part), dict):
+                node[part] = {}
+            node = node[part]
+        node[parts[-1]] = value
+
+
+def build_runtime_env(verl_dir: Path | None, *, evidence_dir: str | os.PathLike[str] | None = None) -> dict[str, str]:
+    paths = [str(REPO_ROOT), str(REPO_ROOT / "src")]
+    if verl_dir is not None:
+        paths.append(str(verl_dir))
+    existing = os.environ.get("PYTHONPATH")
+    if existing:
+        paths.append(existing)
+    env = {
+        "PYTHONPATH": os.pathsep.join(dict.fromkeys(paths)),
+        "GATE5B_ENABLE_PLUGIN": "1",
+        "GATE5B_PLUGIN_MODULE": "gate5b.register",
+        "GATE5B_BETA": "0.01",
+        "GATE5B_LAMBDA_LEAK": "0.5",
+    }
+    if evidence_dir is not None:
+        env["GATE5B_EVIDENCE_DIR"] = str(Path(evidence_dir).resolve())
+    return env
+
+
+def _resolve_existing_repo_path(value: Any, key: str) -> str:
+    raw = str(value)
+    p = Path(raw)
+    if not p.is_absolute():
+        p = REPO_ROOT / p
+    resolved = p.resolve()
+    if not resolved.exists():
+        raise RunnerError(f"{key} path does not exist: {raw} -> {resolved}")
+    return str(resolved)
+
+
+def compose_verl_config(
+    verl_dir: Path,
+    overlay_path: str | os.PathLike[str],
+    out_dir: str | os.PathLike[str],
+    overrides: dict[str, Any] | None = None,
+    *,
+    config_name: str = "composed_config",
+    model_path: str | None = None,
+) -> Path:
+    """Compose verl ppo_trainer.yaml + Gate5b overlay + runtime_env into a standalone YAML.
+
+    ``model_path`` (if supplied) overrides ``actor_rollout_ref.model.path`` and
+    is recorded in the composed config so local Colab weights are used.
+    """
+    config_root = verl_dir / "verl" / "trainer" / "config"
+    if not (config_root / "ppo_trainer.yaml").exists():
+        raise RunnerError(f"verl config dir not found: {config_root}")
+    overlay = load_yaml(overlay_path)
+    try:
+        import hydra
+        from hydra import compose, initialize_config_dir
+        from omegaconf import OmegaConf
+    except Exception as exc:  # noqa: BLE001
+        raise RunnerError(f"hydra/omegaconf unavailable: {exc}") from exc
+    with initialize_config_dir(version_base=None, config_dir=str(config_root)):
+        cfg = compose(config_name="ppo_trainer", overrides=[])
+    plain = OmegaConf.to_container(cfg, resolve=True)
+    if not isinstance(plain, dict):
+        raise RunnerError("composed verl config is not a mapping")
+    merged = deep_merge(plain, overlay)
+    _apply_overrides_plain(merged, overrides or {})
+    if model_path:
+        _apply_overrides_plain(merged, {"actor_rollout_ref.model.path": str(model_path)})
+    # DEC-010: Ray workers may run with cwd != repo_root; force absolute paths
+    # for reward and agent loop config modules.
+    for dotted in (
+        "custom_reward_function.path",
+        "reward.custom_reward_function.path",
+        "actor_rollout_ref.rollout.agent.agent_loop_config_path",
+    ):
+        node: Any = merged
+        parts = dotted.split(".")
+        for part in parts[:-1]:
+            node = node.get(part) if isinstance(node, dict) else None
+        if isinstance(node, dict) and node.get(parts[-1]) not in (None, ""):
+            node[parts[-1]] = _resolve_existing_repo_path(node[parts[-1]], dotted)
+    evidence_dir = (Path(out_dir).resolve() / "_runtime_evidence")
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    env_vars = build_runtime_env(verl_dir, evidence_dir=evidence_dir)
+    ray_cfg = merged.setdefault("ray_kwargs", {}).setdefault("ray_init", {})
+    runtime_env = ray_cfg.setdefault("runtime_env", {})
+    existing_env = dict(runtime_env.get("env_vars", {}) or {})
+    existing_env.update(env_vars)
+    runtime_env["env_vars"] = existing_env
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{config_name}.yaml"
+    out_path.write_text(yaml.safe_dump(merged, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return out_path
+
+
+def prepare_gate5b_prompt_jsonl(
+    out_dir: str | os.PathLike[str],
+    *,
+    limit: int = 16,
+    source_csv: str | os.PathLike[str] | None = None,
+    inject_5xx: bool = False,
+    max_num_tools: int | None = 42,
+) -> dict[str, Any]:
+    """Build a verl-loadable JSONL prompt file from frozen AWM CSV (read-only source).
+
+    DEC-010: applies ``filter_quarantined_train_rows`` (immutable quarantine set
+    + short task-text filter), optional ``max_num_tools`` smoke safety filter,
+    and round-robin selection across distinct scenarios so the first N prompts
+    are not concentrated in only a couple of scenarios.
+    """
+    from .env_adapter import (
+        FROZEN_DIR,
+        assert_frozen_sha256,
+        filter_quarantined_train_rows,
+        sha256_file,
+    )
+    from .telemetry import sha256_file as telemetry_sha256
+
+    source = Path(source_csv) if source_csv else FROZEN_DIR / "awm_train_candidates.csv"
+    frozen_info = assert_frozen_sha256([source])
+    import csv
+    import json
+
+    frozen_sha = frozen_info[str(source)]["sha256"]
+    with open(source, newline="", encoding="utf-8") as f:
+        all_raw_rows = list(csv.DictReader(f))
+    clean_rows, quarantined_rows = filter_quarantined_train_rows(all_raw_rows)
+
+    candidates: list[dict[str, Any]] = []
+    num_tools_filtered_count = 0
+    for idx, row in enumerate(clean_rows):
+        scenario = str(row.get("scenario", ""))
+        try:
+            task_idx_int = int(row.get("task_idx", idx))
+        except (TypeError, ValueError):
+            task_idx_int = int(idx)
+        task = str(row.get("task", ""))
+        if not task:
+            continue
+        try:
+            num_tools_declared = int(row.get("num_tools") or 0)
+        except (TypeError, ValueError):
+            num_tools_declared = 0
+        if max_num_tools is not None and num_tools_declared > int(max_num_tools):
+            num_tools_filtered_count += 1
+            continue
+        schema_sig = str(row.get("schema_sig", ""))
+        awm_env_spec = {
+            "scenario": scenario,
+            "task_idx": task_idx_int,
+            "boundary_mode": "normal",
+            "seed": 0,
+            "server_url_env": "GATE5B_AWM_SERVER_URL",
+            "reset_endpoint": "/reset",
+            "call_tool_endpoint": "/call_tool",
+            "list_tools_action": "list_tools",
+            "verify_endpoint": "/verify_and_close",
+            "done_keep_session": False,
+            "sqlite_dir_policy": "/dev/shm",
+        }
+        verifier_spec = {
+            "verifier_mode": "code",
+            "verify_endpoint": "/verify_and_close",
+            "track": "A",
+            "deterministic": True,
+            "db_hash_tables": True,
+        }
+        metadata = {
+            "scenario": scenario,
+            "task_idx": task_idx_int,
+            "boundary_mode": "normal",
+            "tools": [],
+            "num_tools_declared": num_tools_declared,
+            "awm_env_spec": awm_env_spec,
+            "verifier_spec": verifier_spec,
+            "frozen_source": source.name,
+            "frozen_sha256": frozen_sha,
+            "schema_sig": schema_sig,
+            "agent_name": "awm_mcp_agent",
+        }
+        candidates.append(
+            {
+                "scenario": scenario,
+                "metadata": metadata,
+                "task": task,
+                "task_idx": task_idx_int,
+                "extra_info": dict(metadata),
+            }
+        )
+
+    # Round-robin across distinct scenarios (preserves first-appearance order).
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    scenario_order: list[str] = []
+    for cand in candidates:
+        sc = cand["scenario"]
+        if sc not in buckets:
+            buckets[sc] = []
+            scenario_order.append(sc)
+        buckets[sc].append(cand)
+    selected: list[dict[str, Any]] = []
+    target = max(0, int(limit))
+    while len(selected) < target:
+        progressed = False
+        for sc in scenario_order:
+            bucket = buckets.get(sc)
+            if bucket:
+                selected.append(bucket.pop(0))
+                progressed = True
+                if len(selected) >= target:
+                    break
+        if not progressed:
+            break
+
+    rows: list[dict[str, Any]] = []
+    for out_idx, cand in enumerate(selected):
+        metadata = dict(cand["metadata"])
+        extra_info = dict(metadata)
+        if inject_5xx and out_idx == 0:
+            extra_info["force_5xx"] = True
+            extra_info["injected_5xx"] = True
+        row_payload = {
+            "prompt": [{"role": "user", "content": cand["task"]}],
+            "data_source": "awm",
+            "agent_name": "awm_mcp_agent",
+            "reward_model": {
+                "ground_truth": {"scenario": cand["scenario"], "task_idx": cand["task_idx"]}
+            },
+            "extra_info": extra_info,
+            **metadata,
+        }
+        rows.append(row_payload)
+    if not rows:
+        raise RunnerError(f"no prompts extracted from frozen CSV: {source}")
+
+    quarantined_tasks = []
+    for q in quarantined_rows:
+        if isinstance(q, dict):
+            try:
+                q_idx = int(q.get("task_idx"))
+            except (TypeError, ValueError):
+                q_idx = q.get("task_idx")
+            quarantined_tasks.append([str(q.get("scenario", "")), q_idx])
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "gate5b_prompts.jsonl"
+    with open(out_path, "w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return {
+        "path": str(out_path),
+        "sha256": telemetry_sha256(out_path),
+        "num_prompts": len(rows),
+        "inject_5xx": bool(inject_5xx),
+        "injected_5xx_prompt_index": 0 if inject_5xx else None,
+        "source_csv": str(source),
+        "source_sha256": sha256_file(source),
+        "source_expected": frozen_info[str(source)]["expected"],
+        "source_total_rows": len(all_raw_rows),
+        "quarantined_count": len(quarantined_rows),
+        "quarantined_tasks": quarantined_tasks,
+        "num_tools_filtered_count": num_tools_filtered_count,
+        "max_num_tools": max_num_tools,
+        "round_robin": True,
+        "distinct_scenarios": len({r["scenario"] for r in rows}),
+    }
+
+
+def build_main_ppo_cmd(config_path: Path) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "verl.trainer.main_ppo",
+        "--config-path",
+        str(config_path.parent.resolve()),
+        "--config-name",
+        config_path.stem,
+    ]
+
+
+def subprocess_env(verl_dir: Path | None) -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(build_runtime_env(verl_dir))
+    return env
+
+
+def write_meta_and_manifest(out_dir: Path, meta: dict[str, Any], manifest_extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    from .telemetry import write_manifest
+
+    import json
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = out_dir / "meta.json"
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    manifest = write_manifest(out_dir, extra=manifest_extra or {})
+    return {"meta_path": str(meta_path), "manifest_path": str(manifest)}

@@ -1,0 +1,331 @@
+diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
+index 228be5d..27b2e66 100644
+--- a/verl/experimental/agent_loop/agent_loop.py
++++ b/verl/experimental/agent_loop/agent_loop.py
+@@ -163,20 +163,10 @@ class AgentLoopOutput(BaseModel):
+             extra_fields.pop("response_topk_log_probs", None),
+         )
+         if response_topk_ids is not None and response_topk_log_probs is not None:
+-            from verl.trainer.ppo.score_centering import pad_rollout_topk
++            from verl.trainer.ppo.score_centering import pad_rollout_topk_with_support
+ 
+-            if self.num_turns > 2:
+-                raise ValueError("rollout.topk_log_probs supports the single-turn agent loop only.")
+-            if len(response_topk_ids) != output["responses"].size(0):
+-                raise ValueError(
+-                    f"sampler top-k heads cover {len(response_topk_ids)} tokens, "
+-                    f"but the response has {output['responses'].size(0)}."
+-                )
+-            output["rollout_topk_ids"], output["rollout_topk_log_probs"] = pad_rollout_topk(
+-                response_topk_ids, response_topk_log_probs, prompt_length=output["prompts"].size(0)
+-            )
+-            # Same prediction-row layout as the heads. Dummy prompt/padding heads are complete
+-            # by construction; a legacy response without provider evidence remains unknown.
++            # GATE5B: multi-turn topk heads are supported; observation spans (response_mask == 0)
++            # are padded with valid uniform dummy_rollout_topk rows and marked support_complete=True.
+             response_complete = extra_fields.pop("response_support_complete", None)
+             if response_complete is None:
+                 response_complete = torch.zeros(len(response_topk_ids), dtype=torch.bool)
+@@ -184,9 +174,15 @@ class AgentLoopOutput(BaseModel):
+                 response_complete = torch.as_tensor(response_complete)
+                 if response_complete.dtype != torch.bool or response_complete.shape != (len(response_topk_ids),):
+                     raise ValueError("sampler support coverage must have one bool per response token")
+-            complete = torch.ones(output["rollout_topk_ids"].size(0), dtype=torch.bool)
+-            start = output["prompts"].size(0) - 1
+-            complete[start : start + len(response_topk_ids)] = response_complete
++            full_ids, full_log_probs, complete = pad_rollout_topk_with_support(
++                response_topk_ids,
++                response_topk_log_probs,
++                prompt_length=output["prompts"].size(0),
++                response_mask=output["response_mask"],
++                response_support_complete=response_complete,
++            )
++            output["rollout_topk_ids"] = full_ids
++            output["rollout_topk_log_probs"] = full_log_probs
+             output["rollout_support_complete"] = complete
+         return output
+ 
+diff --git a/verl/trainer/ppo/score_centering.py b/verl/trainer/ppo/score_centering.py
+index 64f7fdf..4f41ff2 100644
+--- a/verl/trainer/ppo/score_centering.py
++++ b/verl/trainer/ppo/score_centering.py
+@@ -21,10 +21,15 @@ predefined approximation; an incomplete head is never treated as the whole suppo
+ """
+ 
+ import math
++import os
+ from collections.abc import Callable
+ from typing import Optional
+ 
+ import torch
++
++if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
++    # GATE5B env-guarded plugin import hook (actor worker side; Ruling 2).
++    import gate5b.register  # noqa: F401
+ from tensordict import TensorDict
+ 
+ from verl.trainer.ppo.core_algos import ppo_clip_ratios
+@@ -85,6 +90,69 @@ def pad_rollout_topk(
+     return full_ids, full_log_probs
+ 
+ 
++def pad_rollout_topk_with_support(
++    response_topk_ids: torch.Tensor | list,
++    response_topk_log_probs: torch.Tensor | list,
++    prompt_length: int,
++    response_mask: torch.Tensor | list | None = None,
++    response_support_complete: torch.Tensor | list | None = None,
++):
++    """GATE5B multi-turn variant of ``pad_rollout_topk`` returning support completeness.
++
++    ``response_topk_*`` may cover all response tokens or only assistant tokens
++    (``response_mask == 1``). Observation spans (``response_mask == 0``) always
++    receive valid ``dummy_rollout_topk`` rows (unique ids 0..k-1, log_probs=-log(k))
++    and ``support_complete=True``.
++    """
++    ids = torch.as_tensor(response_topk_ids, dtype=torch.int32)
++    log_probs = torch.as_tensor(response_topk_log_probs, dtype=torch.float32)
++    if ids.ndim != 2 or ids.shape != log_probs.shape:
++        raise ValueError(f"sampler top-k ids/log-probs shape mismatch: {tuple(ids.shape)} vs {tuple(log_probs.shape)}")
++    if prompt_length <= 0:
++        raise ValueError(f"prompt_length must be positive, got {prompt_length}")
++    k = ids.shape[1]
++    if response_mask is None:
++        mask = torch.ones(ids.shape[0], dtype=torch.bool)
++        response_length = ids.shape[0]
++        assistant_only = False
++    else:
++        mask = torch.as_tensor(response_mask, dtype=torch.bool).flatten()
++        response_length = int(mask.numel())
++        assistant_count = int(mask.sum().item())
++        if ids.shape[0] == response_length:
++            assistant_only = False
++        elif ids.shape[0] == assistant_count:
++            assistant_only = True
++        else:
++            raise ValueError(
++                f"sampler top-k heads cover {ids.shape[0]} tokens, but response has "
++                f"{response_length} tokens ({assistant_count} assistant)."
++            )
++    if response_support_complete is None:
++        complete_in = torch.zeros(ids.shape[0], dtype=torch.bool)
++    else:
++        complete_in = torch.as_tensor(response_support_complete)
++        if complete_in.dtype != torch.bool or complete_in.shape != (ids.shape[0],):
++            raise ValueError("sampler support coverage must have one bool per response token")
++    full_ids, full_log_probs = dummy_rollout_topk(prompt_length + response_length, k)
++    complete = torch.ones(prompt_length + response_length, dtype=torch.bool)
++    start = prompt_length - 1
++    cursor = 0
++    for r in range(response_length):
++        row = start + r
++        if response_mask is not None and not bool(mask[r].item()):
++            full_ids[row], full_log_probs[row] = dummy_rollout_topk(1, k)
++            complete[row] = True
++            continue
++        src = cursor if assistant_only else r
++        if assistant_only:
++            cursor += 1
++        full_ids[row] = ids[src]
++        full_log_probs[row] = log_probs[src]
++        complete[row] = bool(complete_in[src].item())
++    return full_ids, full_log_probs, complete
++
++
+ def _vocab_start(vocab_size: int, process_group) -> int:
+     if process_group is None:
+         return 0
+@@ -535,6 +603,20 @@ def score_centering_logits_processor(
+     correction, log_support_mass, sampler_head_mass, train_head_mass = score_centering_auto_correction(
+         train_head_log_probs, topk_log_probs.squeeze(0), weight_fn, complete, advantages
+     )
++    # GATE5B: closed-form support-guarded reverse KL component (fp32 logsumexp, differentiable).
++    gate5b_sampler_lp = topk_log_probs.squeeze(0).float()
++    gate5b_in_support = gate5b_sampler_lp.isfinite()
++    gate5b_masked = train_head_log_probs.float().masked_fill(~gate5b_in_support, float("-inf"))
++    gate5b_log_support_mass = torch.logsumexp(gate5b_masked, dim=-1)
++    gate5b_log_p_s = (gate5b_masked - gate5b_log_support_mass.unsqueeze(-1)).masked_fill(~gate5b_in_support, 0.0)
++    gate5b_sampler_safe = gate5b_sampler_lp.masked_fill(~gate5b_in_support, 0.0)
++    gate5b_log_ratio = torch.where(
++        gate5b_in_support,
++        (gate5b_log_p_s - gate5b_sampler_safe).clamp(-20.0, 20.0),
++        torch.zeros_like(gate5b_log_p_s),
++    )
++    gate5b_p_s = torch.where(gate5b_in_support, gate5b_log_p_s.exp(), torch.zeros_like(gate5b_log_p_s))
++    gate5b_d_kl_rev_in = (gate5b_p_s * gate5b_log_ratio).sum(-1)
+     tail_mass = (1 - sampler_head_mass).clamp(min=0)
+     return {
+         "sc_correction": correction.unsqueeze(0),
+@@ -544,6 +626,7 @@ def score_centering_logits_processor(
+         "sc_support_aligned": complete.float().unsqueeze(0),
+         "sc_sampler_tail_mass": tail_mass.unsqueeze(0),
+         "sc_support_unknown": ((~complete) & (tail_mass <= 1e-6)).float().unsqueeze(0),
++        "sc_d_kl_rev_in": gate5b_d_kl_rev_in.unsqueeze(0),
+     }
+ 
+ 
+@@ -607,4 +690,17 @@ def score_centering_ppo_loss(
+         model_output["log_probs"] = torch.nested.nested_tensor_from_jagged(
+             log_probs.values() - log_support_mass.values(), log_probs.offsets()
+         )
+-    return ppo_loss(config, model_output, data, dp_group)
++    loss, metrics = ppo_loss(config, model_output, data, dp_group)
++    if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1" and "sc_d_kl_rev_in" in model_output:
++        from gate5b.rsc_tis import mount_support_guarded_kl
++
++        loss, metrics = mount_support_guarded_kl(
++            config,
++            model_output,
++            data,
++            loss,
++            metrics,
++            beta=float(os.environ.get("GATE5B_BETA", "0.01")),
++            lambda_leak=float(os.environ.get("GATE5B_LAMBDA_LEAK", "0.5")),
++        )
++    return loss, metrics
+diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_loop_tq.py
+index 47200c1..0e97721 100644
+--- a/verl/trainer/ppo/v1/agent_loop_tq.py
++++ b/verl/trainer/ppo/v1/agent_loop_tq.py
+@@ -216,6 +216,20 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+         await self._compute_score(outputs, kwargs=kwargs)
+ 
+         final_output = outputs[-1]
++        reward_extra_info = final_output.extra_fields.get("reward_extra_info", None)
++        if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
++            # GATE5B: controlled 5xx (or missing r_task) must route to failure_keys, never to the
++            # finished partition with r_task=0.0/None. Raising here tags SESSION_FAILURE ->
++            # PROMPT_FAILURE -> StreamingDataloader.failure_keys (closed inside this file).
++            if (
++                not isinstance(reward_extra_info, dict)
++                or reward_extra_info.get("infra_5xx", False)
++                or reward_extra_info.get("r_task", None) is None
++            ):
++                raise RuntimeError(
++                    f"gate5b: trajectory uid={uid} session={session_id} failed (infra_5xx/missing r_task); "
++                    "routing to failure_keys"
++                )
+         # TODO: Support output:list[AgentLoopOutput]
+         await self._compute_teacher_logprobs(
+             final_output,
+@@ -225,10 +239,12 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+             sample_kwargs=kwargs,
+         )
+ 
+-        if final_output.reward_score is not None:
++        if final_output.reward_score is not None or reward_extra_info is not None:
+             for output in outputs[:-1]:
+-                output.reward_score = final_output.reward_score
+-                output.extra_fields["reward_extra_info"] = final_output.extra_fields["reward_extra_info"]
++                if final_output.reward_score is not None:
++                    output.reward_score = final_output.reward_score
++                if reward_extra_info is not None:
++                    output.extra_fields["reward_extra_info"] = reward_extra_info
+ 
+         # NOTE: agent loop may has multiple outputs, put each output into TransferQueue.
+         keys, fields, tags = [], [], []
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+index b308a54..02fa4f6 100644
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -106,6 +106,40 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
+     params["temperature"] = 0
+ 
+ 
++if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
++    # GATE5B env-guarded plugin import hook (driver side; Ruling 2).
++    import gate5b.register  # noqa: F401
++
++
++def _gate5b_assert_locked_sampling(config: Any) -> None:
++    """Fail-closed runtime check that rollout sampling invariants were not overwritten."""
++    rollout = config.actor_rollout_ref.rollout
++    vllm_kwargs = (rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
++    actual = {
++        "top_k": rollout.get("top_k"),
++        "top_p": rollout.get("top_p"),
++        "topk_log_probs": rollout.get("topk_log_probs"),
++        "max_logprobs": vllm_kwargs.get("max_logprobs"),
++        "logprobs_mode": rollout.get("logprobs_mode"),
++    }
++    expected = {
++        "top_k": 63,
++        "top_p": 1.0,
++        "topk_log_probs": 64,
++        "max_logprobs": 64,
++        "logprobs_mode": "processed_logprobs",
++    }
++    for key, value in expected.items():
++        got = actual[key]
++        ok = (
++            isinstance(got, (int, float)) and abs(float(got) - float(value)) <= 1e-12
++            if isinstance(value, float)
++            else got == value
++        )
++        if not ok:
++            raise ValueError(f"gate5b locked rollout contract violated: {key}={got!r} != {value!r}")
++
++
+ logger = logging.getLogger(__name__)
+ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+ 
+@@ -119,6 +153,8 @@ class PPOTrainer(ABC):
+ 
+     def __init__(self, config: DictConfig):
+         self.config = config
++        if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
++            _gate5b_assert_locked_sampling(config)
+         self.checkpoint_callback = build_checkpoint_callback(config)
+         self.use_critic = need_critic(self.config)
+         self.use_reference_policy = need_reference_policy(self.config)
+@@ -1800,16 +1836,31 @@ class PPOTrainer(ABC):
+             metrics.update(is_metrics)
+ 
+         # 3. compute advantages
+-        data = compute_advantage_for_multi_trajectories(
+-            data,
+-            batch_keys=batch.keys,
+-            adv_estimator=self.config.algorithm.adv_estimator,
+-            gamma=self.config.algorithm.gamma,
+-            lam=self.config.algorithm.lam,
+-            num_repeat=self.config.actor_rollout_ref.rollout.n,
+-            norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
+-            config=self.config.algorithm,
+-        )
++        gate5b_handled = False
++        if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
++            from gate5b.register import v1_advantage_hook
++
++            hook_mask = data.batch["response_mask"] if "response_mask" in data.batch else response_mask.to_padded_tensor()
++            hook_out = v1_advantage_hook(
++                data=data,
++                batch_keys=batch.keys,
++                response_mask=hook_mask,
++                config=self.config,
++            )
++            if hook_out is not None:
++                data.batch["advantages"], data.batch["returns"] = hook_out
++                gate5b_handled = True
++        if not gate5b_handled:
++            data = compute_advantage_for_multi_trajectories(
++                data,
++                batch_keys=batch.keys,
++                adv_estimator=self.config.algorithm.adv_estimator,
++                gamma=self.config.algorithm.gamma,
++                lam=self.config.algorithm.lam,
++                num_repeat=self.config.actor_rollout_ref.rollout.n,
++                norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
++                config=self.config.algorithm,
++            )
+ 
+         # 4. write nested advantages and returns back to TransferQueue
+         fields = ["advantages", "returns"]
+@@ -1858,6 +1909,8 @@ class PPOTrainer(ABC):
+ 
+     def _update_actor(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
+         """Update the actor network."""
++        if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
++            _gate5b_assert_locked_sampling(self.config)
+         ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
+         ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
+         calculate_entropy = self.config.actor_rollout_ref.actor.calculate_entropy or (
