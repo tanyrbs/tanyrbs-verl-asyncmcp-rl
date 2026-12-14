@@ -578,5 +578,48 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 - `git status --short -- data/frozen` -> empty; temp `verl@9cd40aa` checkout status empty.
 
 **Commit SHA**:
-- `M5_sha`: recorded in §14.1 after commit.
+- `M5_sha`: `4118f057d5d834f70e490154128c2b27864b2979`
+
+### 14.1 Gate 5b Engineering Closure R3 — M6 Exact Forward KL (`sc_d_kl_fwd_in`) for `sfc_kl` & Unify `l_norm=512` (2026-12-15)
+
+**M6 changes**:
+1. **Patch `verl/trainer/ppo/score_centering.py` (4-file patch still)**:
+   - `score_centering_logits_processor` computes both exact in-support fp32 KL components: `p^S = torch.log_softmax(masked train_head_log_probs, dim=-1)` (masked fill outside support), `q = torch.log_softmax(rollout_topk_log_probs over support, dim=-1)` (exact normalized support distribution), `sc_d_kl_rev_in = D_KL(p^S || q)` (existing clamped log-ratio) and new differentiable `sc_d_kl_fwd_in = D_KL(q || p^S) = sum q * (log q - log p^S)`; both attached to `model_output` (same shape, `(1, N)`).
+   - `score_centering_ppo_loss` snapshots `gate5b_model_output = dict(model_output)` BEFORE `ppo_loss` pops `sc_log_support_mass` from its shifted copy, then passes the snapshot containing BOTH `sc_d_kl_rev_in` and `sc_d_kl_fwd_in` (plus `sc_train_head_mass` and `sc_log_support_mass`) to `mount_support_guarded_kl(...)` whenever plugin env is enabled and either KL key exists.
+   - New patch SHA256: `63b98293c60841fce0496e8a8809601b7f63c9c94e54a0f5a9c6ac169df26cb5` (17419 bytes, LF; applies cleanly to pinned `verl@9cd40aa`; all 4 patched files `py_compile` clean in isolated temp apply).
+2. **`src/gate5b/rsc_tis.py`**:
+   - Added `LOCKED_L_NORM: float = 512.0` (re-exported in `src/gate5b/__init__.py`); `compute_rsc_tis_loss(..., l_norm: float = LOCKED_L_NORM)` and `mount_support_guarded_kl(..., l_norm: float = LOCKED_L_NORM)` with fail-closed `_validate_l_norm()` (positive finite; bool/NaN/Inf/<=0 raise `ValueError`); removed dangerous `2048.0` default (zero `2048` literals left in `rsc_tis.py`).
+   - Added `support_kl_in()` exact fp32 in-support KL helper (normalized q over support + renormalized p^S via `torch.log_softmax`): returns `d_kl_fwd_in = D_KL(q || p^S)` and `d_kl_rev_in = D_KL(p^S || q)`. `compute_rsc_tis_loss` `sfc_kl` branch now uses exact `D_KL(q || p^S) + (-log p_theta(S))` (no cross-entropy fallback) and logs `d_kl_fwd_in`/`d_kl_fwd_total`/`l_norm`.
+   - Added Arm 2a schedule helpers `resolve_sfc_beta_0()` (`beta_0=0.08`; config `gate5b.sfc_beta_0` -> `GATE5B_SFC_BETA_0`), `resolve_effective_lag()` (arg -> config `gate5b.effective_lag` -> `GATE5B_EFFECTIVE_LAG` -> default 1.0), `sfc_effective_beta()` exact `beta_t = 1[e_t >= 1] * beta_0 / sqrt(e_t)`.
+   - `mount_support_guarded_kl()` fail-closed requirements: `sfc_kl` requires exact `sc_d_kl_fwd_in` (raises `ValueError("gate5b fail-closed: sfc_kl requires exact sc_d_kl_fwd_in in model_output; refusing silent fallback to -log_support")`; `-log_support` fallback branch/metric completely removed); `rsc_tis` requires `sc_d_kl_rev_in` fail-closed; both require `sc_log_support_mass`. `sfc_kl` computes `kl_tok = sc_d_kl_fwd_in + (-log_support)` and `loss = pg_loss + beta_t * kl_loss`, logging `actor/gate5b_d_kl_fwd_in`, `actor/gate5b_d_kl_fwd_total`, `actor/gate5b_sfc_beta_0`, `actor/gate5b_sfc_effective_lag`, `actor/gate5b_sfc_beta_t`, `actor/gate5b_l_norm`, `actor/gate5b_loss_mode="sfc_kl"`, and evidence row with `fallback=False`; `rsc_tis` logs `actor/gate5b_d_kl_rev_in`, `actor/gate5b_loss_mode="rsc_tis"`; `dapo_tis` unchanged zero extra KL + forced-KL assertion.
+   - `src/gate5b/p0_contracts.py`: locked config validator now imports `LOCKED_L_NORM` from `rsc_tis` (single source).
+3. **Tests**:
+   - `tests/ds_audit/test_r3_config_algo.py` added 4 M6 tests: exact math for `sc_d_kl_fwd_in` (`>=0`, zero iff `q==p^S`, exact direct fp32 sum, non-zero gradient w.r.t. train logits, exact Arm 2a total and `compute_rsc_tis_loss` sfc component), effective-lag schedule resolution/overrides, mount fail-closed negatives (sfc missing fwd, rsc missing rev, missing support mass, invalid l_norm), metrics/evidence assertions, `l_norm=512` signatures/AST/config invariants, patch hunk content + always-on compile check + optional full isolated temp apply/py_compile when `VERL_DIR`/`GATE5B_VERL_DIR` is set.
+   - `tests/ds_audit/gate5b_smoke.py`: updated old multi-arm dispatch test (removed old `-log_support` fallback expectation; now expects fail-closed `ValueError`; sfc_kl beta_t = 0.08 at e=1; evidence row count 3 with all `fallback=False`).
+   - All 4 overlays already lock `gate5b.l_norm: 512` (added in M5) and M6 test asserts this; `colab` vs `autodl` 6-key hardware-only diff stays green.
+
+**Updated file SHA256 (M6)**:
+
+| Path | SHA256 |
+|---|---|
+| `patches/verl_9cd40aa_gate5b.patch` | `63b98293c60841fce0496e8a8809601b7f63c9c94e54a0f5a9c6ac169df26cb5` |
+| `src/gate5b/rsc_tis.py` | `881a4b4b959ea2797d1d8a6d72ae90e4122e12bf639f92e741277c5e7700c2ab` |
+| `src/gate5b/p0_contracts.py` | `f2601bc40aaa657029828596207f27373417be24924162edaf885a1657d208e2` |
+| `src/gate5b/__init__.py` | `5b0f9eae0db07f9c9a7a171fe18c1bf0e7ad1bdbb0456d4b855c4f94db44a9ac` |
+| `tests/ds_audit/gate5b_smoke.py` | `13e9dbebe5da321b9e9713ab7953da12c0cb902496e23b8efe5709063c25f873` |
+| `tests/ds_audit/test_r3_config_algo.py` | `847d84f5666031c31e1b294960c79b21e6ca3576dcdb5438bc62757896df2eca` |
+
+**Verification (M6, verbatim)**:
+- `python -m pytest tests/ds_audit/ -v` -> `78 passed in 120.81s (0:02:00)`
+- `$env:VERL_DIR=<locked verl checkout>; python -m pytest tests/ds_audit/test_r3_config_algo.py::test_patch_score_centering_forward_kl_hunk_and_py_compile -v` -> `1 passed in 5.44s` (full isolated temp apply + `py_compile` branch)
+- Isolated temp apply (`git apply --whitespace=error`) of `patches/verl_9cd40aa_gate5b.patch` + `python -m py_compile` on all 4 patched files -> exit 0; patched `score_centering.py` contains `sc_d_kl_fwd_in`, `gate5b_model_output`, `torch.log_softmax`
+- `python scripts/validate_verl_patch.py --verl-dir "C:\Users\23899.THT\AppData\Local\Temp\verl-9cd40aa-readonly"` -> `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA` (exit 0; score_centering hunks=6 +108/-1)
+- `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_bundle_check_r3"` -> exit 0; `num_files=32`; `max_observed_file_bytes=154923 <= 583680`
+- `python scripts/drive_upload_bundle.py --bundle step4_data --dry-run --out-dir "$env:TEMP\step4_bundle_check_r3"` -> exit 0; `num_files=18`; `max_observed_file_bytes=54540 <= 583680`
+- `python scripts/bootstrap_repro_env.py --print-install-commands` -> exit 0 (`bootstrap_print_exit=0`; 5638 bytes)
+- `git status --short -- data/frozen` -> empty; temp `verl@9cd40aa` checkout `git status --short` empty, HEAD `9cd40aac10c2412ddb31fcc1728a14d0501e83a4`
+
+**Commit SHAs**:
+- `M5_sha`: `4118f057d5d834f70e490154128c2b27864b2979`
+- `M6_sha`: recorded in follow-up CHANGESET SHA-record commit.
 

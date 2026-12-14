@@ -25,6 +25,7 @@ from .env_adapter import (  # noqa: E402,F401
     QUARANTINED_TRAIN_TASKS,
     filter_quarantined_train_rows,
 )
+from .rsc_tis import LOCKED_L_NORM  # noqa: E402,F401
 from .reward import classify_tool_error  # noqa: E402,F401
 from .telemetry import (  # noqa: E402,F401
     collect_git_provenance,
@@ -51,6 +52,7 @@ __all__ = [
     "LOCKED_LORA_RANK",
     "LOCKED_LORA_ALPHA",
     "LOCKED_LR",
+    "LOCKED_L_NORM",
     "classify_tool_error",
     "summarize_error_rates_dual_denominator",
     "summarize_kl0_calibration",

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import ast
 import copy
+import inspect
 import json
+import math
 import os
 import subprocess
 import sys
 import tomllib
+import types
 from pathlib import Path
 from typing import Any
 
 import pytest
+import torch
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +25,16 @@ for extra_path in (ROOT / "src", ROOT / "scripts"):
         sys.path.insert(0, str(extra_path))
 
 from gate5b import p0_contracts, runner as gate5b_runner  # noqa: E402
+from gate5b import rsc_tis  # noqa: E402
+from gate5b.rsc_tis import (  # noqa: E402
+    LOCKED_L_NORM,
+    compute_rsc_tis_loss,
+    mount_support_guarded_kl,
+    resolve_effective_lag,
+    resolve_sfc_beta_0,
+    sfc_effective_beta,
+    support_kl_in,
+)
 from gate5b.env_adapter import sha256_file  # noqa: E402
 import bootstrap_repro_env as repro_env  # noqa: E402
 import drive_upload_bundle as drive_bundle  # noqa: E402
@@ -533,3 +548,481 @@ def test_bootstrap_repro_env_lock_refusal_install_commands_and_patch_validator(t
             for pattern in forbidden_patterns:
                 assert pattern.lower() not in text.lower(), f"hardcoded machine/temp path {pattern!r} in {path}"
     assert scanned > 10
+
+
+# ---------------------------------------------------------------------------
+# M6: exact forward KL (sc_d_kl_fwd_in) for sfc_kl & l_norm=512 unification
+# ---------------------------------------------------------------------------
+
+
+def _kl_fixture(n_rows: int = 3, V: int = 80, K: int = 64, seed: int = 17):
+    head_ids = torch.arange(K, dtype=torch.long)
+    gen = torch.Generator().manual_seed(seed)
+    q_logits = torch.randn(n_rows, K - 1, generator=gen)
+    q_support = torch.log_softmax(q_logits, dim=-1)
+    q_lp = torch.cat([q_support, torch.full((n_rows, 1), float("-inf"))], dim=-1)
+    return head_ids, q_lp
+
+
+def test_sfc_forward_kl_exact_math_and_effective_lag_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch.manual_seed(5)
+    n_rows, V, K = 3, 80, 64
+    head_ids, q_lp = _kl_fixture(n_rows=n_rows, V=V, K=K)
+    logits = torch.randn(n_rows, V, generator=torch.Generator().manual_seed(99), requires_grad=True)
+    full_lp = torch.log_softmax(logits.float(), dim=-1)
+    train_head_lp = full_lp.gather(-1, head_ids.unsqueeze(0).expand(n_rows, -1))
+
+    kl = support_kl_in(train_head_lp, q_lp)
+    in_support = q_lp.isfinite()
+    masked_train = train_head_lp.float().masked_fill(~in_support, float("-inf"))
+    direct_lsm = torch.logsumexp(masked_train, dim=-1)
+    direct_log_p_s = torch.log_softmax(masked_train, dim=-1)
+    direct_sampler = q_lp.float().masked_fill(~in_support, float("-inf"))
+    direct_log_q = torch.log_softmax(direct_sampler, dim=-1)
+    direct_q = torch.where(in_support, direct_log_q.exp(), torch.zeros_like(direct_log_q))
+    safe_log_q = torch.where(in_support, direct_log_q, torch.zeros_like(direct_log_q))
+    safe_log_p = torch.where(in_support, direct_log_p_s, torch.zeros_like(direct_log_p_s))
+    direct_d_kl_fwd = (direct_q * (safe_log_q - safe_log_p)).sum(dim=-1)
+    assert torch.allclose(kl["d_kl_fwd_in"], direct_d_kl_fwd, atol=1e-6)
+    assert torch.all(kl["d_kl_fwd_in"] >= -1e-6)
+    assert torch.all(kl["d_kl_rev_in"] >= -1e-6)
+    # Arm 2a exact total = D_KL(q || p^S) + (-log p(S)).
+    direct_total = direct_d_kl_fwd + (-direct_lsm)
+    assert torch.allclose(kl["d_kl_fwd_in"] + (-kl["log_support_mass"]), direct_total, atol=1e-6)
+    # Non-zero gradient w.r.t. train logits (differentiable w.r.t. theta).
+    d_fwd = kl["d_kl_fwd_in"].sum()
+    d_fwd.backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all() and logits.grad.abs().max() > 0
+
+    # Zero iff q == p^S (exact renormalized support distribution).
+    q_logits = torch.log_softmax(torch.randn(1, K - 1, generator=torch.Generator().manual_seed(23)), dim=-1)
+    q_match = torch.cat([q_logits, torch.tensor([[float("-inf")]])], dim=-1)
+    match_logits = torch.full((1, V), -60.0)
+    match_logits[0, : K - 1] = q_logits[0]
+    match_train_lp = torch.log_softmax(match_logits, dim=-1).gather(
+        -1, torch.arange(K).unsqueeze(0)
+    )
+    kl_match = support_kl_in(match_train_lp, q_match)
+    assert abs(float(kl_match["d_kl_fwd_in"].sum().item())) <= 1e-6
+    assert abs(float(kl_match["d_kl_rev_in"].sum().item())) <= 1e-6
+
+    # compute_rsc_tis_loss sfc_kl uses exact D_KL(q || p^S) - log p(S).
+    sampled_ids = torch.tensor([1, 4, 7], dtype=torch.long)
+    sampler_sampled_lp = torch.stack([q_lp[i, sampled_ids[i]] for i in range(n_rows)])
+    advantages = torch.tensor([1.0, -1.0, 0.5])
+    mask = torch.ones(n_rows, dtype=torch.bool)
+    beta = 0.08
+    logits2 = logits.detach().clone().requires_grad_(True)
+    (pg_comp, kl_comp), stats = compute_rsc_tis_loss(
+        logits2,
+        sampled_ids=sampled_ids,
+        sampler_sampled_lp=sampler_sampled_lp,
+        sampler_head_ids=head_ids.unsqueeze(0).expand(n_rows, -1),
+        sampler_head_lp=q_lp,
+        support_complete=torch.ones(n_rows, dtype=torch.bool),
+        response_mask=mask,
+        advantages=advantages,
+        mode="sfc_kl",
+        beta=beta,
+        l_norm=512.0,
+        return_components=True,
+    )
+    assert stats["l_norm"] == 512.0
+    assert stats["d_kl_fwd_in"] == pytest.approx(float(direct_d_kl_fwd.mean().item()), abs=1e-5)
+    assert stats["d_kl_fwd_total"] == pytest.approx(float(direct_total.mean().item()), abs=1e-5)
+    assert float((kl_comp * 512.0 / beta).item()) == pytest.approx(
+        float(direct_total.sum().item()), abs=1e-5
+    )
+    assert torch.isfinite(pg_comp) and torch.isfinite(kl_comp)
+
+    # Effective-lag schedule beta_t = 1[e_t >= 1] * beta_0 / sqrt(e_t).
+    assert sfc_effective_beta(0.0, 0.08) == 0.0
+    assert sfc_effective_beta(1.0, 0.08) == pytest.approx(0.08)
+    assert sfc_effective_beta(4.0, 0.08) == pytest.approx(0.04)
+    cfg = {"gate5b": {"sfc_beta_0": 0.16, "effective_lag": 4.0}}
+    assert resolve_sfc_beta_0(cfg) == pytest.approx(0.16)
+    assert resolve_effective_lag(cfg) == pytest.approx(4.0)
+    assert sfc_effective_beta(None, None, config=cfg) == pytest.approx(0.08)
+    monkeypatch.setenv("GATE5B_SFC_BETA_0", "0.32")
+    monkeypatch.setenv("GATE5B_EFFECTIVE_LAG", "16")
+    assert resolve_sfc_beta_0() == pytest.approx(0.32)
+    assert resolve_effective_lag() == pytest.approx(16.0)
+    assert sfc_effective_beta() == pytest.approx(0.32 / 4.0)
+    with pytest.raises(ValueError, match="sfc_beta_0"):
+        resolve_sfc_beta_0({"gate5b": {"sfc_beta_0": -0.1}})
+    with pytest.raises(ValueError, match="effective_lag"):
+        resolve_effective_lag({"gate5b": {"effective_lag": -1.0}})
+
+
+def _install_fake_verl_loss_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeAgg:
+        MEAN = "mean"
+        SUM = "sum"
+
+    class FakeMetric:
+        def __init__(self, value: Any = 0.0, aggregation: Any = None) -> None:
+            self.value = value
+            self.values = [value]
+            self.aggregation = aggregation
+
+        def init_list(self) -> "FakeMetric":
+            return FakeMetric(0.0, self.aggregation)
+
+        def append(self, value: Any) -> None:
+            if isinstance(value, FakeMetric):
+                self.value = value.value
+                self.values = [value.value]
+            else:
+                self.value = value
+                self.values = [value]
+
+        def extend(self, values: Any) -> None:
+            if isinstance(values, FakeMetric):
+                self.value = values.value
+
+        def aggregate(self) -> Any:
+            return self.value
+
+    def no_padding_2_padding(tensor: Any, data: Any) -> Any:
+        del data
+        return tensor
+
+    def agg_loss(loss_mat: torch.Tensor, loss_mask: torch.Tensor, loss_agg_mode: str, **kwargs: Any) -> torch.Tensor:
+        del loss_agg_mode, kwargs
+        mask = loss_mask.bool()
+        if mask.shape != loss_mat.shape:
+            loss_mat = loss_mat.expand_as(mask)
+        selected = loss_mat[mask]
+        if selected.numel() == 0:
+            return loss_mat.sum() * 0.0
+        return selected.mean()
+
+    mods: dict[str, Any] = {}
+    for name in (
+        "verl",
+        "verl.utils",
+        "verl.utils.tensor",
+        "verl.utils.tensor.padding",
+        "verl.trainer",
+        "verl.trainer.ppo",
+        "verl.trainer.ppo.core_algos",
+        "verl.utils.logger",
+        "verl.utils.logger.metric",
+    ):
+        mods[name] = types.ModuleType(name)
+    mods["verl.utils.tensor.padding"].no_padding_2_padding = no_padding_2_padding
+    mods["verl.trainer.ppo.core_algos"].agg_loss = agg_loss
+    mods["verl.utils.logger.metric"].AggregationType = FakeAgg
+    mods["verl.utils.logger.metric"].Metric = FakeMetric
+    mods["verl"].utils = mods["verl.utils"]
+    mods["verl"].trainer = mods["verl.trainer"]
+    mods["verl.utils"].tensor = mods["verl.utils.tensor"]
+    mods["verl.utils.tensor"].padding = mods["verl.utils.tensor.padding"]
+    mods["verl.utils"].logger = mods["verl.utils.logger"]
+    mods["verl.utils.logger"].metric = mods["verl.utils.logger.metric"]
+    mods["verl.trainer"].ppo = mods["verl.trainer.ppo"]
+    mods["verl.trainer.ppo"].core_algos = mods["verl.trainer.ppo.core_algos"]
+    for name, mod in mods.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+
+class _FakePaddedMask:
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self._tensor = tensor
+
+    def to(self, dtype: torch.dtype) -> torch.Tensor:
+        return self._tensor.to(dtype)
+
+
+class _FakeSelectedMask:
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self._tensor = tensor
+
+    def to_padded_tensor(self) -> dict[str, torch.Tensor]:
+        return {"response_mask": self._tensor}
+
+
+class _FakeLossData(dict):
+    def select(self, field: str) -> _FakeSelectedMask:
+        return _FakeSelectedMask(self[field])
+
+
+def test_mount_sfc_kl_exact_forward_kl_fail_closed_and_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_verl_loss_modules(monkeypatch)
+    ev_dir = tmp_path / "ev"
+    monkeypatch.setenv("GATE5B_EVIDENCE_DIR", str(ev_dir))
+    monkeypatch.delenv("GATE5B_LOSS_MODE", raising=False)
+    monkeypatch.delenv("GATE5B_SFC_BETA_0", raising=False)
+    monkeypatch.delenv("GATE5B_EFFECTIVE_LAG", raising=False)
+
+    mask = torch.tensor([[True, True, True], [True, False, False]])
+    data = _FakeLossData(
+        {
+            "response_mask": mask,
+            "dp_size": 1,
+            "batch_num_tokens": None,
+            "global_batch_size": None,
+        }
+    )
+    log_support = torch.tensor([[-0.2, -0.3, -0.4], [-0.1, -0.2, -0.5]], requires_grad=True)
+    d_kl_fwd = torch.tensor([[0.20, 0.25, 0.30], [0.10, 0.15, 0.20]])
+    model_out = {
+        "sc_d_kl_fwd_in": d_kl_fwd,
+        "sc_d_kl_rev_in": torch.tensor([[0.10, 0.20, 0.30], [0.05, 0.10, 0.20]]),
+        "sc_log_support_mass": log_support,
+        "sc_support_aligned": torch.tensor([1.0, 1.0]),
+        "sc_support_unknown": torch.tensor([0.0, 0.0]),
+        "sc_sampler_head_mass": torch.tensor([0.9, 0.8]),
+    }
+    cfg_sfc = {
+        "gate5b": {"loss_mode": "sfc_kl", "sfc_beta_0": 0.08, "effective_lag": 4.0},
+        "global_batch_info": {},
+        "loss_agg_mode": "seq-mean-token-sum-norm",
+        "loss_scale_factor": None,
+    }
+    pg_loss = torch.tensor(2.0, requires_grad=True)
+    loss, metrics = mount_support_guarded_kl(cfg_sfc, model_out, data, pg_loss, {})
+    fwd_total = d_kl_fwd - log_support
+    expected_kl_loss = fwd_total[mask].mean()
+    beta_t = 0.08 / 2.0
+    assert torch.allclose(loss, pg_loss + beta_t * expected_kl_loss, atol=1e-6)
+    assert metrics["actor/gate5b_loss_mode"].aggregate() == "sfc_kl"
+    assert torch.allclose(metrics["actor/gate5b_d_kl_fwd_in"].aggregate(), d_kl_fwd[mask].mean(), atol=1e-6)
+    assert torch.allclose(
+        metrics["actor/gate5b_d_kl_fwd_total"].aggregate(), expected_kl_loss, atol=1e-6
+    )
+    assert metrics["actor/gate5b_sfc_beta_t"].aggregate() == pytest.approx(beta_t)
+    assert metrics["actor/gate5b_sfc_effective_lag"].aggregate() == pytest.approx(4.0)
+    assert metrics["actor/gate5b_sfc_beta_0"].aggregate() == pytest.approx(0.08)
+    assert metrics["actor/gate5b_l_norm"].aggregate() == pytest.approx(512.0)
+    assert "actor/gate5b_sfc_kl_fallback" not in metrics
+
+    # Fail-closed: sfc_kl WITHOUT sc_d_kl_fwd_in raises (zero silent fallback).
+    model_no_fwd = {k: v for k, v in model_out.items() if k != "sc_d_kl_fwd_in"}
+    with pytest.raises(
+        ValueError,
+        match="gate5b fail-closed: sfc_kl requires exact sc_d_kl_fwd_in in model_output; refusing silent fallback to -log_support",
+    ):
+        mount_support_guarded_kl(cfg_sfc, model_no_fwd, data, pg_loss, {})
+    model_no_lsm = {k: v for k, v in model_out.items() if k != "sc_log_support_mass"}
+    with pytest.raises(ValueError, match="sfc_kl requires sc_log_support_mass"):
+        mount_support_guarded_kl(cfg_sfc, model_no_lsm, data, pg_loss, {})
+
+    # Fail-closed: rsc_tis WITHOUT sc_d_kl_rev_in raises; valid path logs rev KL + mode.
+    cfg_rsc = {
+        "gate5b": {"loss_mode": "rsc_tis"},
+        "global_batch_info": {},
+        "loss_agg_mode": "seq-mean-token-sum-norm",
+        "loss_scale_factor": None,
+    }
+    model_no_rev = {k: v for k, v in model_out.items() if k != "sc_d_kl_rev_in"}
+    with pytest.raises(ValueError, match="rsc_tis requires exact sc_d_kl_rev_in"):
+        mount_support_guarded_kl(cfg_rsc, model_no_rev, data, pg_loss, {})
+    loss_rsc, metrics_rsc = mount_support_guarded_kl(cfg_rsc, model_out, data, pg_loss, {})
+    rsc_kl = model_out["sc_d_kl_rev_in"] + 0.5 * (-log_support)
+    assert torch.allclose(loss_rsc, pg_loss + 0.01 * rsc_kl[mask].mean(), atol=1e-6)
+    assert metrics_rsc["actor/gate5b_loss_mode"].aggregate() == "rsc_tis"
+    assert torch.allclose(
+        metrics_rsc["actor/gate5b_d_kl_rev_in"].aggregate(),
+        model_out["sc_d_kl_rev_in"][mask].mean(),
+        atol=1e-6,
+    )
+
+    # dapo_tis unchanged: zero extra KL + forced-KL switch assertion.
+    cfg_dapo = dict(cfg_rsc, gate5b={"loss_mode": "dapo_tis"})
+    loss_dapo, metrics_dapo = mount_support_guarded_kl(cfg_dapo, {}, data, pg_loss, {})
+    assert torch.equal(loss_dapo, pg_loss)
+    assert metrics_dapo["actor/gate5b_kl_loss_zero"] == pytest.approx(1.0)
+    forced_cfg = {
+        "actor_rollout_ref": {"actor": {"use_kl_loss": True}},
+        "gate5b": {"loss_mode": "dapo_tis"},
+    }
+    with pytest.raises(RuntimeError, match="forced reverse-KL"):
+        mount_support_guarded_kl(forced_cfg, {}, data, pg_loss, {})
+
+    # Actor evidence rows record exact mode/fallback=False/l_norm.
+    from gate5b import evidence_collector
+
+    rows = evidence_collector.read_evidence_jsonl(ev_dir, "actor_metrics.jsonl")
+    assert [r["loss_mode"] for r in rows] == ["sfc_kl", "rsc_tis", "dapo_tis"]
+    assert all(r["fallback"] is False for r in rows)
+    assert rows[0]["d_kl_fwd_in"] == pytest.approx(float(d_kl_fwd[mask].mean().item()), abs=1e-6)
+    assert rows[0]["d_kl_fwd_total"] == pytest.approx(float(expected_kl_loss.item()), abs=1e-6)
+    assert rows[0]["l_norm"] == pytest.approx(512.0)
+    assert rows[0]["actor/gate5b_loss_mode"] == "sfc_kl"
+
+
+def test_locked_l_norm_512_defaults_configs_and_signatures() -> None:
+    import gate5b as gate5b_pkg
+
+    assert LOCKED_L_NORM == 512.0
+    assert gate5b_pkg.LOCKED_L_NORM == 512.0
+    assert "LOCKED_L_NORM" in gate5b_pkg.__all__
+    sig_compute = inspect.signature(compute_rsc_tis_loss)
+    assert sig_compute.parameters["l_norm"].default == 512.0
+    sig_mount = inspect.signature(mount_support_guarded_kl)
+    assert sig_mount.parameters["l_norm"].default == 512.0
+
+    # No 2048/2048.0 literal or l_norm=2048 default anywhere in rsc_tis.py / src.
+    rsc_src = (ROOT / "src" / "gate5b" / "rsc_tis.py").read_text(encoding="utf-8")
+    assert "2048" not in rsc_src
+    tree = ast.parse(rsc_src)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defaults = list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]
+            for default in defaults:
+                if isinstance(default, ast.Constant) and isinstance(default.value, (int, float)):
+                    assert float(default.value) != 2048.0, f"{node.name} has 2048.0 default"
+    for path in (ROOT / "src" / "gate5b").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert "l_norm: float = 2048" not in text
+        assert "l_norm=2048" not in text
+    for cfg_path in (COLAB, AUTODL, ASYNC_PROD, COLOCATE_ASYNC):
+        cfg = _load(cfg_path)
+        assert float(_get(cfg, "gate5b.l_norm")) == 512.0
+
+    # Default loss normalizer applied at runtime is 512.0 (not 2048.0).
+    torch.manual_seed(5)
+    head_ids, q_lp = _kl_fixture(n_rows=2, V=80, K=64)
+    logits = torch.randn(2, 80, generator=torch.Generator().manual_seed(77))
+    sampled_ids = torch.tensor([1, 2])
+    sampled_lp = torch.stack([q_lp[i, sampled_ids[i]] for i in range(2)])
+    loss_default, stats = compute_rsc_tis_loss(
+        logits,
+        sampled_ids=sampled_ids,
+        sampler_sampled_lp=sampled_lp,
+        sampler_head_ids=head_ids.unsqueeze(0).expand(2, -1),
+        sampler_head_lp=q_lp,
+        support_complete=torch.ones(2, dtype=torch.bool),
+        response_mask=torch.ones(2, dtype=torch.bool),
+        advantages=torch.tensor([1.0, -1.0]),
+        mode="rsc_tis",
+    )
+    assert stats["l_norm"] == 512.0
+    assert math.isfinite(float(loss_default.item()))
+    (pg, kl), _ = compute_rsc_tis_loss(
+        logits,
+        sampled_ids=sampled_ids,
+        sampler_sampled_lp=sampled_lp,
+        sampler_head_ids=head_ids.unsqueeze(0).expand(2, -1),
+        sampler_head_lp=q_lp,
+        support_complete=torch.ones(2, dtype=torch.bool),
+        response_mask=torch.ones(2, dtype=torch.bool),
+        advantages=torch.tensor([1.0, -1.0]),
+        mode="rsc_tis",
+        return_components=True,
+    )
+    assert float(loss_default.item()) == pytest.approx(float((pg + kl).item()), abs=1e-6)
+    for bad_l_norm in (0.0, -4.0, float("inf"), float("nan"), True):
+        with pytest.raises(ValueError, match="l_norm"):
+            compute_rsc_tis_loss(
+                logits,
+                sampled_ids=sampled_ids,
+                sampler_sampled_lp=sampled_lp,
+                sampler_head_ids=head_ids.unsqueeze(0).expand(2, -1),
+                sampler_head_lp=q_lp,
+                support_complete=torch.ones(2, dtype=torch.bool),
+                response_mask=torch.ones(2, dtype=torch.bool),
+                advantages=torch.tensor([1.0, -1.0]),
+                l_norm=bad_l_norm,
+            )
+    for bad_l_norm in (0.0, -1.0, float("nan")):
+        with pytest.raises(ValueError, match="l_norm"):
+            mount_support_guarded_kl({}, {}, None, torch.tensor(1.0), {}, loss_mode="dapo_tis", l_norm=bad_l_norm)
+
+
+def test_patch_score_centering_forward_kl_hunk_and_py_compile(tmp_path: Path) -> None:
+    patch_path = ROOT / "patches" / "verl_9cd40aa_gate5b.patch"
+    raw = patch_path.read_bytes()
+    assert b"\r\n" not in raw
+    patch_text = raw.decode("utf-8")
+    for target in (
+        "verl/experimental/agent_loop/agent_loop.py",
+        "verl/trainer/ppo/score_centering.py",
+        "verl/trainer/ppo/v1/trainer_base.py",
+        "verl/trainer/ppo/v1/agent_loop_tq.py",
+    ):
+        assert f"diff --git a/{target} b/{target}" in patch_text, target
+    start = patch_text.index("diff --git a/verl/trainer/ppo/score_centering.py")
+    end = patch_text.index("diff --git ", start + 10)
+    section = patch_text[start:end]
+    for needle in (
+        "gate5b_masked = gate5b_train_head_fp32.masked_fill(~gate5b_in_support, float(\"-inf\"))",
+        "gate5b_log_p_s = torch.log_softmax(gate5b_masked, dim=-1).masked_fill(~gate5b_in_support, 0.0)",
+        "gate5b_log_q = torch.log_softmax(gate5b_sampler_unnorm, dim=-1).masked_fill(~gate5b_in_support, 0.0)",
+        "gate5b_d_kl_fwd_in = (gate5b_q * (gate5b_log_q - gate5b_log_p_s)).sum(-1)",
+        '"sc_d_kl_fwd_in": gate5b_d_kl_fwd_in.unsqueeze(0)',
+        '"sc_d_kl_rev_in": gate5b_d_kl_rev_in.unsqueeze(0)',
+        "gate5b_model_output = dict(model_output)",
+        "\"sc_d_kl_rev_in\" in gate5b_model_output or \"sc_d_kl_fwd_in\" in gate5b_model_output",
+        "mount_support_guarded_kl(\n+            config,\n+            gate5b_model_output,",
+    ):
+        assert needle in section, needle
+
+    # Always-available compile check of patch-added score_centering code.
+    section_lines = section.splitlines()
+    func_start = next(
+        i for i, ln in enumerate(section_lines) if ln.startswith("+def pad_rollout_topk_with_support(")
+    )
+    func_lines: list[str] = []
+    for ln in section_lines[func_start:]:
+        if not ln.startswith("+"):
+            break
+        func_lines.append(ln[1:])
+    func_src = "\n".join(func_lines).rstrip() + "\n"
+    func_file = tmp_path / "patched_helper.py"
+    func_file.write_text(func_src, encoding="utf-8")
+    compile(func_file.read_text(encoding="utf-8"), str(func_file), "exec")
+
+    kl_start = next(
+        i for i, ln in enumerate(section_lines) if ln.startswith("+    # GATE5B: exact in-support fp32 KL components")
+    )
+    kl_block: list[str] = []
+    for ln in section_lines[kl_start:]:
+        if not ln.startswith("+"):
+            break
+        kl_block.append(ln[1:])
+    assert kl_block and any("gate5b_d_kl_fwd_in" in ln for ln in kl_block)
+    probe_src = (
+        "import torch\n\n"
+        "def _probe(train_head_log_probs, topk_log_probs):\n"
+        + "\n".join(kl_block)
+        + "\n    return gate5b_d_kl_fwd_in, gate5b_d_kl_rev_in\n"
+    )
+    probe_file = tmp_path / "patched_kl_probe.py"
+    probe_file.write_text(probe_src, encoding="utf-8")
+    compile(probe_file.read_text(encoding="utf-8"), str(probe_file), "exec")
+
+    # Full isolated temp apply + py_compile when a locked verl checkout is supplied via env.
+    source_verl = os.environ.get("VERL_DIR") or os.environ.get("GATE5B_VERL_DIR")
+    if source_verl and Path(source_verl).is_dir():
+        tree = tmp_path / "isolated_verl"
+        targets = (
+            "verl/experimental/agent_loop/agent_loop.py",
+            "verl/trainer/ppo/score_centering.py",
+            "verl/trainer/ppo/v1/trainer_base.py",
+            "verl/trainer/ppo/v1/agent_loop_tq.py",
+        )
+        for rel in targets:
+            src = Path(source_verl) / rel
+            dst = tree / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+        apply_proc = subprocess.run(
+            ["git", "-C", str(tree), "apply", "--whitespace=error", str(patch_path)],
+            capture_output=True,
+            text=True,
+        )
+        assert apply_proc.returncode == 0, apply_proc.stderr
+        patched_sc = tree / "verl/trainer/ppo/score_centering.py"
+        compile_proc = subprocess.run(
+            [sys.executable, "-m", "py_compile", str(patched_sc)],
+            capture_output=True,
+            text=True,
+        )
+        assert compile_proc.returncode == 0, compile_proc.stderr
+        patched_text = patched_sc.read_text(encoding="utf-8")
+        assert "sc_d_kl_fwd_in" in patched_text
+        assert "gate5b_model_output" in patched_text

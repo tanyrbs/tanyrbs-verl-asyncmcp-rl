@@ -306,9 +306,9 @@ def validate_gate5b_locked_config(
     data paths for any Gate 5b overlay (Stage A / AutoDL / async production /
     colocate_async probe).
     """
-    from .rsc_tis import SUPPORTED_LOSS_MODES
+    from .rsc_tis import LOCKED_L_NORM, SUPPORTED_LOSS_MODES
 
-    expected_l_norm = 512.0
+    expected_l_norm = float(LOCKED_L_NORM)
     if not isinstance(cfg, Mapping):
         raise Gate5bContractError(f"{context}: config must be a mapping")
     errors: list[str] = []

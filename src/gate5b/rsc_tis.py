@@ -24,7 +24,64 @@ DEFAULT_LAMBDA_LEAK = 0.5
 DEFAULT_TIS_CAP = 2.0
 DEFAULT_CLIP_LOW = 0.20
 DEFAULT_CLIP_HIGH = 0.28
+LOCKED_L_NORM: float = 512.0
+DEFAULT_SFC_BETA_0 = 0.08
+DEFAULT_EFFECTIVE_LAG = 1.0
 SUPPORTED_LOSS_MODES = ("rsc_tis", "sfc_kl", "dapo_tis")
+
+
+def _validate_l_norm(l_norm: float) -> float:
+    """Fail-closed validation for the locked sequence loss normalizer (l_norm=512)."""
+    if isinstance(l_norm, bool) or not isinstance(l_norm, (int, float)):
+        raise ValueError(f"l_norm must be a positive finite number, got {l_norm!r}")
+    value = float(l_norm)
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"l_norm must be a positive finite number, got {l_norm!r}")
+    return value
+
+
+def support_kl_in(
+    train_head_log_probs: torch.Tensor,
+    sampler_head_log_probs: torch.Tensor,
+    *,
+    clamp_rev_log_ratio: float | None = 20.0,
+) -> dict[str, torch.Tensor]:
+    """Exact in-support fp32 reverse/forward KL components over sampler support S.
+
+    ``q`` is the rollout support distribution normalized over finite support
+    slots in fp32; ``p^S = log_softmax(train_head_log_probs over S)`` is the
+    exact renormalized model support distribution (differentiable w.r.t. theta).
+
+    Returns ``d_kl_rev_in = D_KL(p^S || q)``, ``d_kl_fwd_in = D_KL(q || p^S)``,
+    ``log_support_mass = log p_theta(S)``, ``log_p_s`` and detached-safe ``q``/``p_s``.
+    """
+    train_head = train_head_log_probs.float()
+    sampler_head = sampler_head_log_probs.float()
+    in_support = sampler_head.isfinite()
+    masked_train = train_head.masked_fill(~in_support, float("-inf"))
+    log_support_mass = torch.logsumexp(masked_train, dim=-1)
+    log_p_s = torch.log_softmax(masked_train, dim=-1).masked_fill(~in_support, 0.0)
+    sampler_unnorm = sampler_head.masked_fill(~in_support, float("-inf"))
+    log_q = torch.log_softmax(sampler_unnorm, dim=-1).masked_fill(~in_support, 0.0)
+    q = torch.where(in_support, log_q.exp(), torch.zeros_like(log_p_s))
+    p_s = torch.where(in_support, log_p_s.exp(), torch.zeros_like(log_p_s))
+    log_ratio = torch.where(in_support, log_p_s - log_q, torch.zeros_like(log_p_s))
+    if clamp_rev_log_ratio is not None:
+        rev_log_ratio = log_ratio.clamp(-float(clamp_rev_log_ratio), float(clamp_rev_log_ratio))
+    else:
+        rev_log_ratio = log_ratio
+    d_kl_rev_in = (p_s * rev_log_ratio).sum(dim=-1)
+    d_kl_fwd_in = (q * (log_q - log_p_s)).sum(dim=-1)
+    return {
+        "in_support": in_support,
+        "log_support_mass": log_support_mass,
+        "log_p_s": log_p_s,
+        "log_q": log_q,
+        "q": q,
+        "p_s": p_s,
+        "d_kl_rev_in": d_kl_rev_in,
+        "d_kl_fwd_in": d_kl_fwd_in,
+    }
 
 
 def _logprobs_at_ids(logits: torch.Tensor, ids: torch.Tensor, chunk_size: int = 1024) -> torch.Tensor:
@@ -145,7 +202,7 @@ def compute_rsc_tis_loss(
     tis_cap: float = DEFAULT_TIS_CAP,
     lambda_leak: float = DEFAULT_LAMBDA_LEAK,
     chunk_size: int = 1024,
-    l_norm: float = 2048.0,
+    l_norm: float = LOCKED_L_NORM,
     clip_low: float = DEFAULT_CLIP_LOW,
     clip_high: float = DEFAULT_CLIP_HIGH,
     train_head_lp: torch.Tensor | None = None,
@@ -155,10 +212,12 @@ def compute_rsc_tis_loss(
     """Exact per-sequence loss for rsc_tis / sfc_kl / dapo_tis modes.
 
     ``logits`` is (T, V); alternatively pass precomputed ``train_head_lp``
-    (T, K) and ``train_y_lp`` (T,).
+    (T, K) and ``train_y_lp`` (T,). ``l_norm`` defaults to the locked contract
+    constant ``512.0`` and is validated fail-closed (must be positive finite).
     """
     if mode not in ("rsc_tis", "sfc_kl", "dapo_tis"):
         raise ValueError(f"Unknown loss mode: {mode}")
+    l_norm_val = _validate_l_norm(l_norm)
     if logits is not None and logits.ndim == 3 and logits.shape[0] == 1:
         logits = logits[0]
     valid = response_mask.bool().flatten()
@@ -174,6 +233,9 @@ def compute_rsc_tis_loss(
             "ratio_max": 0.0,
             "d_kl_ps_q": 0.0,
             "d_kl_rev_in": 0.0,
+            "d_kl_fwd_in": 0.0,
+            "d_kl_fwd_total": 0.0,
+            "l_norm": float(l_norm_val),
         }
 
     v_y = sampled_ids.flatten().long()[valid]
@@ -195,24 +257,20 @@ def compute_rsc_tis_loss(
         v_train_head_lp = train_head_lp.reshape(-1, train_head_lp.shape[-1]).float()[valid]
         v_train_y_lp = train_y_lp.flatten().float()[valid]
 
-    in_support = v_head_lp.isfinite()
-    masked_train_head = v_train_head_lp.masked_fill(~in_support, float("-inf"))
-    log_support_mass = torch.logsumexp(masked_train_head, dim=-1)  # fp32 logsumexp
-    log_p_s = (masked_train_head - log_support_mass.unsqueeze(-1)).masked_fill(~in_support, 0.0)
+    kl_in = support_kl_in(v_train_head_lp, v_head_lp, clamp_rev_log_ratio=20.0)
+    in_support = kl_in["in_support"]
+    log_support_mass = kl_in["log_support_mass"]  # fp32 logsumexp
+    log_p_s = kl_in["log_p_s"]
     log_p_s_y = v_train_y_lp - log_support_mass  # support-projected log p^S(y)
+    d_kl_rev_in = kl_in["d_kl_rev_in"]
+    d_kl_fwd_in = kl_in["d_kl_fwd_in"]
+    d_kl_fwd_total = d_kl_fwd_in + (-log_support_mass)
 
     # Detached diagnostics (exact telemetry contract keys)
     with torch.no_grad():
-        p_s_det = torch.where(in_support, log_p_s.exp(), torch.zeros_like(log_p_s))
-        q_det = torch.where(in_support, v_head_lp.exp(), torch.zeros_like(v_head_lp))
+        p_s_det = kl_in["p_s"].detach()
+        q_det = kl_in["q"].detach()
         sampler_safe = v_head_lp.masked_fill(~in_support, 0.0)
-        log_ratio_s = torch.where(
-            in_support,
-            (log_p_s - sampler_safe).clamp(-20.0, 20.0),
-            torch.zeros_like(log_p_s),
-        )
-        d_kl_rev_in = (p_s_det * log_ratio_s).sum(dim=-1)
-        d_kl_fwd_in = (q_det * (-log_ratio_s)).sum(dim=-1)
         neg_lr_s = (v_q_y - log_p_s_y.detach()).clamp(-20.0, 20.0)
         k3_kl = torch.exp(neg_lr_s) - 1.0 - neg_lr_s
         neg_lr_full = (v_q_y - v_train_y_lp.detach()).clamp(-20.0, 20.0)
@@ -230,15 +288,7 @@ def compute_rsc_tis_loss(
         # Weight-then-Center: weight (detached u_y) applied before the centering term.
         u_y = (log_p_s_y.detach() - v_q_y).clamp(-20.0, 20.0).exp().clamp(max=tis_cap)
         pg_tok = -v_adv * u_y * log_p_s_y + v_adv * sc_corr
-        p_s = torch.where(in_support, log_p_s.exp(), torch.zeros_like(log_p_s))
-        lr_safe = torch.where(
-            in_support,
-            (log_p_s - sampler_safe).clamp(-20.0, 20.0),
-            torch.zeros_like(log_p_s),
-        )
-        rkl_in = (p_s * lr_safe).sum(dim=-1)
-        leak_barrier = -log_support_mass
-        kl_tok = beta * (rkl_in + lambda_leak * leak_barrier)
+        kl_tok = beta * (d_kl_rev_in + lambda_leak * (-log_support_mass))
         total_tok = pg_tok + kl_tok
         tis_clipped = (raw_ratio_s > tis_cap).float()
     elif mode == "sfc_kl":
@@ -246,9 +296,8 @@ def compute_rsc_tis_loss(
             v_train_head_lp, v_head_lp, lambda ratio: torch.ones_like(ratio)
         )
         pg_tok = -v_adv * log_p_s_y + v_adv * sc_corr
-        q_s = torch.where(in_support, v_head_lp.exp(), torch.zeros_like(v_head_lp)).detach()
-        ce_q_p = -(q_s * torch.where(in_support, v_train_head_lp, torch.zeros_like(v_train_head_lp))).sum(dim=-1)
-        kl_tok = beta * ce_q_p
+        # Arm 2a exact support-guarded forward KL: D_KL(q || p^S) - log p_theta(S).
+        kl_tok = beta * d_kl_fwd_total
         total_tok = pg_tok + kl_tok
         tis_clipped = (raw_ratio_s > tis_cap).float()
     else:  # dapo_tis (Ruling 4: full-vocab train_y_lp single-ratio Clip-Higher + Token-TIS)
@@ -271,15 +320,15 @@ def compute_rsc_tis_loss(
                 "ratio_mean": float(raw_ratio_full.float().mean().item()),
             }
 
-    loss = total_tok.sum() / float(l_norm)
+    loss = total_tok.sum() / float(l_norm_val)
     ratio_for_telemetry = raw_ratio_full if mode == "dapo_tis" else raw_ratio_s
     k3_p95 = float(torch.quantile(k3_kl.float(), 0.95).item()) if n_valid > 0 else 0.0
     stats: dict[str, float] = {
         "mode": mode,  # type: ignore[dict-item]
         "n_valid": float(n_valid),
         "loss": float(loss.detach().item()),
-        "pg_loss": float((pg_tok.sum() / float(l_norm)).detach().item()),
-        "kl_loss": float((kl_tok.sum() / float(l_norm)).detach().item()),
+        "pg_loss": float((pg_tok.sum() / float(l_norm_val)).detach().item()),
+        "kl_loss": float((kl_tok.sum() / float(l_norm_val)).detach().item()),
         "k3_kl": float(k3_kl.mean().item()),
         "k3_kl_p95": k3_p95,
         "k3_kl_max": float(k3_kl.max().item()),
@@ -288,6 +337,7 @@ def compute_rsc_tis_loss(
         "d_kl_rev_in": float(d_kl_rev_in.mean().item()),
         "d_kl_ps_q": float(d_kl_rev_in.mean().item()),
         "d_kl_fwd_in": float(d_kl_fwd_in.mean().item()),
+        "d_kl_fwd_total": float(d_kl_fwd_total.mean().item()),
         "sc_support_aligned": float(v_complete.float().mean().item()),
         "sc_support_unknown": float((~v_complete).float().mean().item()),
         "sc_train_head_mass": float(p_theta_s.mean().item()),
@@ -298,11 +348,11 @@ def compute_rsc_tis_loss(
         "beta": float(beta),
         "lambda_leak": float(lambda_leak),
         "tis_cap": float(tis_cap),
-        "l_norm": float(l_norm),
+        "l_norm": float(l_norm_val),
     }
     stats.update(dapo_extra)
     if return_components:
-        return (pg_tok.sum() / float(l_norm), kl_tok.sum() / float(l_norm)), stats
+        return (pg_tok.sum() / float(l_norm_val), kl_tok.sum() / float(l_norm_val)), stats
     return loss, stats
 
 
@@ -318,6 +368,64 @@ def _cfg_get(obj: Any, name: str, default: Any = None) -> Any:
     except Exception:  # noqa: BLE001
         pass
     return getattr(obj, name, default)
+
+
+def resolve_sfc_beta_0(config: Any = None, beta_0: float | None = None) -> float:
+    """Resolve Arm 2a beta_0: explicit arg -> config.gate5b.sfc_beta_0 -> env -> 0.08."""
+    val: Any = beta_0
+    if val is None and config is not None:
+        gate5b = _cfg_get(config, "gate5b", None)
+        if gate5b is not None:
+            val = _cfg_get(gate5b, "sfc_beta_0", None)
+    if val is None or str(val).strip() == "":
+        env_val = os.environ.get("GATE5B_SFC_BETA_0")
+        if env_val not in (None, ""):
+            val = env_val
+    if val is None or str(val).strip() == "":
+        val = DEFAULT_SFC_BETA_0
+    try:
+        out = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"sfc_beta_0 must be a finite non-negative number, got {val!r}") from exc
+    if not math.isfinite(out) or out < 0.0:
+        raise ValueError(f"sfc_beta_0 must be a finite non-negative number, got {val!r}")
+    return out
+
+
+def resolve_effective_lag(config: Any = None, effective_lag: float | int | None = None) -> float:
+    """Resolve effective lag e_t: explicit arg -> config.gate5b.effective_lag -> env -> 1.0."""
+    val: Any = effective_lag
+    if val is None and config is not None:
+        gate5b = _cfg_get(config, "gate5b", None)
+        if gate5b is not None:
+            val = _cfg_get(gate5b, "effective_lag", None)
+    if val is None or str(val).strip() == "":
+        env_val = os.environ.get("GATE5B_EFFECTIVE_LAG")
+        if env_val not in (None, ""):
+            val = env_val
+    if val is None or str(val).strip() == "":
+        val = DEFAULT_EFFECTIVE_LAG
+    try:
+        out = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"effective_lag must be a finite non-negative number, got {val!r}") from exc
+    if not math.isfinite(out) or out < 0.0:
+        raise ValueError(f"effective_lag must be a finite non-negative number, got {val!r}")
+    return out
+
+
+def sfc_effective_beta(
+    effective_lag: float | int | None = None,
+    beta_0: float | None = None,
+    *,
+    config: Any = None,
+) -> float:
+    """Exact Arm 2a schedule: beta_t = 1[e_t >= 1] * beta_0 / sqrt(e_t)."""
+    b0 = resolve_sfc_beta_0(config, beta_0)
+    lag = resolve_effective_lag(config, effective_lag)
+    if lag < 1.0:
+        return 0.0
+    return b0 / math.sqrt(lag)
 
 
 def resolve_loss_mode(config: Any, loss_mode: str | None = None) -> str:
@@ -467,19 +575,28 @@ def mount_support_guarded_kl(
     beta: float = DEFAULT_BETA,
     lambda_leak: float = DEFAULT_LAMBDA_LEAK,
     loss_mode: str | None = None,
+    l_norm: float = LOCKED_L_NORM,
+    effective_lag: float | int | None = None,
+    sfc_beta_0: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Multi-arm support/KL hook called by patched ``score_centering_ppo_loss``.
 
     Supports all 3 locked arms:
     - ``rsc_tis`` (Arm 2b, default): closed-form reverse KL
-      ``beta * (D_KL(p^S||q) + lambda_leak * (-log p_theta(S)))``;
-    - ``sfc_kl`` (Arm 2a): forward KL ``beta * (D_KL(q||p^S) - log p_theta(S))``
-      using ``sc_d_kl_fwd_in`` if present, else explicit ``-log_support`` fallback
-      tagged via ``actor/gate5b_loss_mode="sfc_kl"``;
+      ``beta * (D_KL(p^S||q) + lambda_leak * (-log p_theta(S)))`` using exact
+      ``sc_d_kl_rev_in`` (required fail-closed);
+    - ``sfc_kl`` (Arm 2a): exact support-guarded forward KL
+      ``beta_t * (D_KL(q||p^S) + (-log p_theta(S)))`` using exact
+      ``sc_d_kl_fwd_in`` (required fail-closed; NO silent fallback), with
+      effective-lag schedule ``beta_t = 1[e_t >= 1] * beta_0 / sqrt(e_t)``;
     - ``dapo_tis`` (Arm 1): zero extra KL (``kl_loss = 0.0``), with assertion
       that no forced reverse-KL switches are enabled.
+
+    ``l_norm`` defaults to the locked contract value 512.0 and is validated
+    fail-closed.
     """
     t0 = time.perf_counter()
+    l_norm_val = _validate_l_norm(l_norm)
     mode = resolve_loss_mode(config, loss_mode)
     metrics = dict(metrics or {})
     m_out = model_output or {}
@@ -532,16 +649,29 @@ def mount_support_guarded_kl(
             kl_loss_value=zero_kl,
             step_wall_sec=time.perf_counter() - t0,
             fallback=False,
-            extra={"reverse_kl_zero": True},
+            extra={"reverse_kl_zero": True, "l_norm": l_norm_val},
         )
         return pg_loss, metrics
 
     if mode == "rsc_tis":
-        if "sc_d_kl_rev_in" not in m_out or "sc_log_support_mass" not in m_out:
-            return pg_loss, metrics
-    else:  # sfc_kl
+        if "sc_d_kl_rev_in" not in m_out:
+            raise ValueError(
+                "gate5b fail-closed: rsc_tis requires exact sc_d_kl_rev_in in model_output"
+            )
         if "sc_log_support_mass" not in m_out:
-            return pg_loss, metrics
+            raise ValueError(
+                "gate5b fail-closed: rsc_tis requires sc_log_support_mass in model_output"
+            )
+    else:  # sfc_kl
+        if "sc_d_kl_fwd_in" not in m_out:
+            raise ValueError(
+                "gate5b fail-closed: sfc_kl requires exact sc_d_kl_fwd_in in model_output; "
+                "refusing silent fallback to -log_support"
+            )
+        if "sc_log_support_mass" not in m_out:
+            raise ValueError(
+                "gate5b fail-closed: sfc_kl requires sc_log_support_mass in model_output"
+            )
     try:
         from verl.utils.tensor.padding import no_padding_2_padding
         from verl.trainer.ppo.core_algos import agg_loss
@@ -549,6 +679,7 @@ def mount_support_guarded_kl(
     except Exception:
         # 0-GPU unit-test fallback without verl runtime: attach mode tag only.
         metrics["actor/gate5b_loss_mode"] = mode
+        metrics["actor/gate5b_l_norm"] = l_norm_val
         return pg_loss, metrics
 
     response_mask = data.select("response_mask").to_padded_tensor()["response_mask"].to(bool)
@@ -582,9 +713,13 @@ def mount_support_guarded_kl(
         d_kl_mean = agg_loss(
             loss_mat=d_kl, loss_mask=response_mask, loss_agg_mode="token-mean", **global_batch_info
         )
+        d_kl_value = float(d_kl_mean.detach().item()) if isinstance(d_kl_mean, torch.Tensor) else float(d_kl_mean)
+        kl_loss_value = float(kl_loss.detach().item()) if isinstance(kl_loss, torch.Tensor) else float(kl_loss)
         metrics["actor/gate5b_kl_loss"] = Metric(value=kl_loss, aggregation=metric_aggregation)
+        metrics["actor/gate5b_d_kl_rev_in"] = Metric(value=d_kl_mean, aggregation=metric_aggregation)
         metrics["actor/gate5b_d_kl_ps_q"] = Metric(value=d_kl_mean, aggregation=metric_aggregation)
         metrics["actor/gate5b_leak_barrier"] = Metric(value=leak_mean, aggregation=metric_aggregation)
+        metrics["actor/gate5b_l_norm"] = Metric(value=l_norm_val, aggregation=metric_aggregation)
         metrics["actor/gate5b_loss_mode"] = _make_loss_mode_metric(
             Metric, AggregationType, mode, metric_aggregation
         )
@@ -592,38 +727,50 @@ def mount_support_guarded_kl(
         _emit_actor_metrics(
             mode=mode,
             model_output=m_out,
-            d_kl_ps_q=float(d_kl_mean.detach().item()) if isinstance(d_kl_mean, torch.Tensor) else float(d_kl_mean),
-            kl_loss_value=float(kl_loss.detach().item()) if isinstance(kl_loss, torch.Tensor) else float(kl_loss),
+            d_kl_ps_q=d_kl_value,
+            kl_loss_value=kl_loss_value,
             step_wall_sec=time.perf_counter() - t0,
             fallback=False,
+            extra={"d_kl_rev_in": d_kl_value, "l_norm": l_norm_val},
         )
         return loss, metrics
 
-    # sfc_kl (Arm 2a): forward KL beta_t * (D_KL(q || p^S) - log p_theta(S)).
-    if "sc_d_kl_fwd_in" in m_out:
-        d_kl_fwd = no_padding_2_padding(m_out["sc_d_kl_fwd_in"], data)
-        kl_tok = d_kl_fwd + (-log_support)
-        fallback = False
-        d_fwd_mean = agg_loss(
-            loss_mat=d_kl_fwd, loss_mask=response_mask, loss_agg_mode="token-mean", **global_batch_info
-        )
-        metrics["actor/gate5b_d_kl_q_ps"] = Metric(value=d_fwd_mean, aggregation=metric_aggregation)
-    else:
-        # Explicit fallback: use -log_support with explicit mode/fallback tags.
-        kl_tok = -log_support
-        fallback = True
-        d_kl_fwd = -log_support
-        d_fwd_mean = leak_mean
-        metrics["actor/gate5b_sfc_kl_fallback"] = Metric(value=1.0, aggregation=metric_aggregation)
+    # sfc_kl (Arm 2a): exact forward KL beta_t * (D_KL(q || p^S) + (-log p_theta(S))).
+    # Fail-closed: sc_d_kl_fwd_in presence validated above; no silent -log_support fallback.
+    d_kl_fwd = no_padding_2_padding(m_out["sc_d_kl_fwd_in"], data)
+    kl_tok = d_kl_fwd + (-log_support)
     kl_loss = agg_loss(
         loss_mat=kl_tok,
         loss_mask=response_mask,
         loss_agg_mode=getattr(config, "loss_agg_mode", "seq-mean-token-sum-norm"),
         **global_batch_info,
     )
-    loss = pg_loss + beta * kl_loss
+    d_fwd_mean = agg_loss(
+        loss_mat=d_kl_fwd, loss_mask=response_mask, loss_agg_mode="token-mean", **global_batch_info
+    )
+    d_fwd_total_mean = agg_loss(
+        loss_mat=kl_tok, loss_mask=response_mask, loss_agg_mode="token-mean", **global_batch_info
+    )
+    beta_0 = resolve_sfc_beta_0(config, sfc_beta_0)
+    lag = resolve_effective_lag(config, effective_lag)
+    beta_t = sfc_effective_beta(lag, beta_0, config=config)
+    loss = pg_loss + beta_t * kl_loss
+    d_fwd_value = float(d_fwd_mean.detach().item()) if isinstance(d_fwd_mean, torch.Tensor) else float(d_fwd_mean)
+    d_fwd_total_value = (
+        float(d_fwd_total_mean.detach().item())
+        if isinstance(d_fwd_total_mean, torch.Tensor)
+        else float(d_fwd_total_mean)
+    )
+    kl_loss_value = float(kl_loss.detach().item()) if isinstance(kl_loss, torch.Tensor) else float(kl_loss)
     metrics["actor/gate5b_kl_loss"] = Metric(value=kl_loss, aggregation=metric_aggregation)
+    metrics["actor/gate5b_d_kl_fwd_in"] = Metric(value=d_fwd_mean, aggregation=metric_aggregation)
+    metrics["actor/gate5b_d_kl_fwd_total"] = Metric(value=d_fwd_total_mean, aggregation=metric_aggregation)
+    metrics["actor/gate5b_d_kl_q_ps"] = Metric(value=d_fwd_mean, aggregation=metric_aggregation)
     metrics["actor/gate5b_leak_barrier"] = Metric(value=leak_mean, aggregation=metric_aggregation)
+    metrics["actor/gate5b_sfc_beta_0"] = Metric(value=beta_0, aggregation=metric_aggregation)
+    metrics["actor/gate5b_sfc_effective_lag"] = Metric(value=lag, aggregation=metric_aggregation)
+    metrics["actor/gate5b_sfc_beta_t"] = Metric(value=beta_t, aggregation=metric_aggregation)
+    metrics["actor/gate5b_l_norm"] = Metric(value=l_norm_val, aggregation=metric_aggregation)
     metrics["actor/gate5b_loss_mode"] = _make_loss_mode_metric(
         Metric, AggregationType, mode, metric_aggregation
     )
@@ -631,10 +778,18 @@ def mount_support_guarded_kl(
     _emit_actor_metrics(
         mode=mode,
         model_output=m_out,
-        d_kl_ps_q=float(d_fwd_mean.detach().item()) if isinstance(d_fwd_mean, torch.Tensor) else float(d_fwd_mean),
-        kl_loss_value=float(kl_loss.detach().item()) if isinstance(kl_loss, torch.Tensor) else float(kl_loss),
+        d_kl_ps_q=d_fwd_value,
+        kl_loss_value=kl_loss_value,
         step_wall_sec=time.perf_counter() - t0,
-        fallback=fallback,
+        fallback=False,
+        extra={
+            "d_kl_fwd_in": d_fwd_value,
+            "d_kl_fwd_total": d_fwd_total_value,
+            "sfc_beta_0": beta_0,
+            "effective_lag": lag,
+            "sfc_beta_t": beta_t,
+            "l_norm": l_norm_val,
+        },
     )
     return loss, metrics
 

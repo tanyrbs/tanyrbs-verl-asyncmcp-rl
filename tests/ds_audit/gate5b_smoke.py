@@ -2539,23 +2539,28 @@ def test_p1_1_mount_support_guarded_kl_multi_arm_dispatch_and_telemetry(
     assert metrics["actor/gate5b_loss_mode"].aggregate() == "rsc_tis"
     assert torch.allclose(metrics["actor/gate5b_kl_loss"].aggregate(), expected_kl, atol=1e-6)
 
-    # sfc_kl with explicit sc_d_kl_fwd_in: forward KL + leak barrier.
+    # sfc_kl with explicit sc_d_kl_fwd_in: exact forward KL + leak barrier, beta_t schedule.
     d_kl_fwd = torch.full_like(log_support, 0.25)
     model_out_sfc = dict(model_out, sc_d_kl_fwd_in=d_kl_fwd)
-    cfg_sfc = dict(cfg, gate5b={"loss_mode": "sfc_kl"})
+    cfg_sfc = dict(
+        cfg,
+        gate5b={"loss_mode": "sfc_kl", "sfc_beta_0": 0.08, "effective_lag": 1.0},
+    )
     loss_sfc, metrics_sfc = mount_support_guarded_kl(cfg_sfc, model_out_sfc, data, pg_loss, {})
     expected_sfc = (d_kl_fwd - log_support)[mask].mean()
-    assert torch.allclose(loss_sfc, pg_loss + 0.01 * expected_sfc, atol=1e-6)
+    assert torch.allclose(loss_sfc, pg_loss + 0.08 * expected_sfc, atol=1e-6)
     assert metrics_sfc["actor/gate5b_loss_mode"].aggregate() == "sfc_kl"
     assert "actor/gate5b_d_kl_q_ps" in metrics_sfc
+    assert "actor/gate5b_d_kl_fwd_in" in metrics_sfc
+    assert "actor/gate5b_d_kl_fwd_total" in metrics_sfc
     assert "actor/gate5b_sfc_kl_fallback" not in metrics_sfc
 
-    # sfc_kl fallback: missing sc_d_kl_fwd_in uses explicit -log_support + tag.
-    loss_fb, metrics_fb = mount_support_guarded_kl(cfg_sfc, model_out, data, pg_loss, {})
-    expected_fb = (-log_support)[mask].mean()
-    assert torch.allclose(loss_fb, pg_loss + 0.01 * expected_fb, atol=1e-6)
-    assert metrics_fb["actor/gate5b_loss_mode"].aggregate() == "sfc_kl"
-    assert metrics_fb["actor/gate5b_sfc_kl_fallback"].aggregate() == pytest.approx(1.0)
+    # sfc_kl is fail-closed: missing sc_d_kl_fwd_in MUST raise (no silent -log_support fallback).
+    with pytest.raises(
+        ValueError,
+        match="gate5b fail-closed: sfc_kl requires exact sc_d_kl_fwd_in in model_output; refusing silent fallback to -log_support",
+    ):
+        mount_support_guarded_kl(cfg_sfc, model_out, data, pg_loss, {})
 
     # dapo_tis: zero extra reverse KL, loss is unchanged pg_loss.
     cfg_dapo = dict(cfg, gate5b={"loss_mode": "dapo_tis"})
@@ -2577,7 +2582,7 @@ def test_p1_1_mount_support_guarded_kl_multi_arm_dispatch_and_telemetry(
     from gate5b import evidence_collector
 
     actor_rows = evidence_collector.read_evidence_jsonl(ev_dir, "actor_metrics.jsonl")
-    assert len(actor_rows) == 4
+    assert len(actor_rows) == 3
     for row in actor_rows:
         for key in (
             "sc_support_aligned",
@@ -2592,7 +2597,9 @@ def test_p1_1_mount_support_guarded_kl_multi_arm_dispatch_and_telemetry(
         assert row["actor/gate5b_loss_mode"] == row["loss_mode"]
     assert {row["loss_mode"] for row in actor_rows} == {"rsc_tis", "sfc_kl", "dapo_tis"}
     assert next(row for row in actor_rows if row["loss_mode"] == "dapo_tis")["kl_loss"] == 0.0
-    assert any(row["loss_mode"] == "sfc_kl" and row["fallback"] is True for row in actor_rows)
+    assert all(row["fallback"] is False for row in actor_rows)
+    sfc_row = next(row for row in actor_rows if row["loss_mode"] == "sfc_kl")
+    assert "d_kl_fwd_in" in sfc_row and "d_kl_fwd_total" in sfc_row
 
 
 def test_p0_2_openenv_protocol_list_tools_verify_done_and_reward_outcomes(

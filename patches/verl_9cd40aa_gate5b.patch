@@ -46,7 +46,7 @@ index 228be5d..27b2e66 100644
          return output
  
 diff --git a/verl/trainer/ppo/score_centering.py b/verl/trainer/ppo/score_centering.py
-index 64f7fdf..4f41ff2 100644
+index 64f7fdf..88112bc 100644
 --- a/verl/trainer/ppo/score_centering.py
 +++ b/verl/trainer/ppo/score_centering.py
 @@ -21,10 +21,15 @@ predefined approximation; an incomplete head is never treated as the whole suppo
@@ -135,47 +135,65 @@ index 64f7fdf..4f41ff2 100644
  def _vocab_start(vocab_size: int, process_group) -> int:
      if process_group is None:
          return 0
-@@ -535,6 +603,20 @@ def score_centering_logits_processor(
+@@ -535,6 +603,25 @@ def score_centering_logits_processor(
      correction, log_support_mass, sampler_head_mass, train_head_mass = score_centering_auto_correction(
          train_head_log_probs, topk_log_probs.squeeze(0), weight_fn, complete, advantages
      )
-+    # GATE5B: closed-form support-guarded reverse KL component (fp32 logsumexp, differentiable).
++    # GATE5B: exact in-support fp32 KL components (q normalized on support S, p^S = log_softmax over S).
++    # sc_d_kl_rev_in = D_KL(p^S || q) and sc_d_kl_fwd_in = D_KL(q || p^S), both differentiable w.r.t. theta.
 +    gate5b_sampler_lp = topk_log_probs.squeeze(0).float()
 +    gate5b_in_support = gate5b_sampler_lp.isfinite()
-+    gate5b_masked = train_head_log_probs.float().masked_fill(~gate5b_in_support, float("-inf"))
++    gate5b_train_head_fp32 = train_head_log_probs.float()
++    gate5b_masked = gate5b_train_head_fp32.masked_fill(~gate5b_in_support, float("-inf"))
 +    gate5b_log_support_mass = torch.logsumexp(gate5b_masked, dim=-1)
-+    gate5b_log_p_s = (gate5b_masked - gate5b_log_support_mass.unsqueeze(-1)).masked_fill(~gate5b_in_support, 0.0)
-+    gate5b_sampler_safe = gate5b_sampler_lp.masked_fill(~gate5b_in_support, 0.0)
++    gate5b_log_p_s = torch.log_softmax(gate5b_masked, dim=-1).masked_fill(~gate5b_in_support, 0.0)
++    gate5b_sampler_unnorm = gate5b_sampler_lp.masked_fill(~gate5b_in_support, float("-inf"))
++    gate5b_log_q = torch.log_softmax(gate5b_sampler_unnorm, dim=-1).masked_fill(~gate5b_in_support, 0.0)
++    gate5b_q = torch.where(gate5b_in_support, gate5b_log_q.exp(), torch.zeros_like(gate5b_log_p_s))
++    gate5b_p_s = torch.where(gate5b_in_support, gate5b_log_p_s.exp(), torch.zeros_like(gate5b_log_p_s))
 +    gate5b_log_ratio = torch.where(
 +        gate5b_in_support,
-+        (gate5b_log_p_s - gate5b_sampler_safe).clamp(-20.0, 20.0),
++        (gate5b_log_p_s - gate5b_log_q).clamp(-20.0, 20.0),
 +        torch.zeros_like(gate5b_log_p_s),
 +    )
-+    gate5b_p_s = torch.where(gate5b_in_support, gate5b_log_p_s.exp(), torch.zeros_like(gate5b_log_p_s))
 +    gate5b_d_kl_rev_in = (gate5b_p_s * gate5b_log_ratio).sum(-1)
++    gate5b_d_kl_fwd_in = (gate5b_q * (gate5b_log_q - gate5b_log_p_s)).sum(-1)
      tail_mass = (1 - sampler_head_mass).clamp(min=0)
      return {
          "sc_correction": correction.unsqueeze(0),
-@@ -544,6 +626,7 @@ def score_centering_logits_processor(
+@@ -544,6 +631,8 @@ def score_centering_logits_processor(
          "sc_support_aligned": complete.float().unsqueeze(0),
          "sc_sampler_tail_mass": tail_mass.unsqueeze(0),
          "sc_support_unknown": ((~complete) & (tail_mass <= 1e-6)).float().unsqueeze(0),
 +        "sc_d_kl_rev_in": gate5b_d_kl_rev_in.unsqueeze(0),
++        "sc_d_kl_fwd_in": gate5b_d_kl_fwd_in.unsqueeze(0),
      }
  
  
-@@ -607,4 +690,17 @@ def score_centering_ppo_loss(
+@@ -599,6 +688,9 @@ def score_centering_ppo_loss(
+             "score centering is enabled but the logits processor did not run: the trainer must set the "
+             "score_centering micro-batch flag (supported by the v1 trainer only)."
+         )
++    # GATE5B: preserve the full model_output (sc_d_kl_rev_in + sc_d_kl_fwd_in + sc_train_head_mass
++    # + sc_log_support_mass) before ppo_loss pops sc_log_support_mass from its shifted copy.
++    gate5b_model_output = dict(model_output)
+     if "sc_log_support_mass" in model_output:
+         # score the sampled token under the trainer renormalized over the sampler's support; the engines
+         # nest each output on its own offsets, so the shift is applied to the flat values
+@@ -607,4 +699,19 @@ def score_centering_ppo_loss(
          model_output["log_probs"] = torch.nested.nested_tensor_from_jagged(
              log_probs.values() - log_support_mass.values(), log_probs.offsets()
          )
 -    return ppo_loss(config, model_output, data, dp_group)
 +    loss, metrics = ppo_loss(config, model_output, data, dp_group)
-+    if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1" and "sc_d_kl_rev_in" in model_output:
++    if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1" and (
++        "sc_d_kl_rev_in" in gate5b_model_output or "sc_d_kl_fwd_in" in gate5b_model_output
++    ):
 +        from gate5b.rsc_tis import mount_support_guarded_kl
 +
 +        loss, metrics = mount_support_guarded_kl(
 +            config,
-+            model_output,
++            gate5b_model_output,
 +            data,
 +            loss,
 +            metrics,
