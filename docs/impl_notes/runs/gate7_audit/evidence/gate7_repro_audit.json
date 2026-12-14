@@ -258,11 +258,11 @@
     "train_csv_sha256": "f590c2650e5dfb534837b29d9e0a07a4a8397e08df3bb74745700d51af158e89",
     "unseen_csv_sha256": "546c4634111a89181b02169341431c0e6d55e67eafd4510d40f3380f1b4f9cf8"
   },
-  "generated_at_utc": "2026-12-14T19:21:58Z",
+  "generated_at_utc": "2026-12-14T19:39:38Z",
   "git_dirty": true,
   "git_error": null,
-  "git_head": "c0067161dec42ab4e04a26b084b2907f8deba63d",
-  "git_head_short": "c006716",
+  "git_head": "116664217697aff8cbcb898beafeb3e3f5030091",
+  "git_head_short": "1166642",
   "inputs": {
     "awm_clean_1000_json": {
       "expected_sha256": "933be2920fd06c59d8a3225b43c2ba324583ca8ef27db7700c54ef8575dd3ca3",

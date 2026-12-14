@@ -483,3 +483,52 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 **Commit SHA**:
 - `M3_sha`: recorded after commit in §13.1.
 
+### 13.1 Gate 5b Engineering Closure R2 — M4 Tool-Schema Length Audit + POOL-PROD-2000 + Arm 0 SFT Pipeline (2026-12-15)
+
+**M4 changes**:
+1. `scripts/audit_tool_schema_lengths.py`: audits train raw 6,107 / quarantined-clean 6,104 / unseen 250 distributions (`num_tools`, `num_tables`, nearest-rank percentiles, buckets, `num_tools>42`, max=72); computes Hermes `<tools>` prompt length conservative sensitivity bands (80/100/120 tokens/tool) with overflow at 4096/6144/8192; supports `--tokenizer-path` + `--awm-data-dir`; emits concrete Cap/Bucketing Policy: Stage A smoke `max_num_tools=42` (retains 5,140/6,107 = 84.17%), production `POOL-PROD-2000` deterministic `bucket_std (<=42)` + `bucket_heavy (>42)` with dynamic prompt-token cap `<=3840` at `max_prompt_length=4096`, `never_silently_drop_heavy=true` (unseen has 30/250 heavy tasks, max 60).
+2. `src/gate5b/boundary_gen.py`: deterministic seed=2026 generator consuming ONLY 6,104 quarantined-clean 735-env rows, zero unseen overlap fail-closed, balanced 3 subclasses (`tool_missing` / `state_deficient` / `param_missing`), default 330 = 110+110+110 (16.5% of 2,000).
+3. `src/gate5b/pool_builder.py` + `scripts/build_prod_pool_2000.py`: `--emit-screening-candidates` (3,000 stratified K=4 candidates = 2,505 normal + 495 boundary = 165 each; bucket_heavy included; zero unseen overlap) and `--build-from-outcomes` (retains 100% outcomes in `all_candidate_outcomes.jsonl`, strict accounting/K=4/0<pass<4, boundary share 15%-18%, balanced subclasses [25%,42%], zero unseen overlap, `validate_prod_pool_composition` pass, emits `pool_prod_2000.json/jsonl`, `pool_meta.json`, `MANIFEST.sha256`).
+4. `src/gate5b/arm0_sft.py` + `configs/arm0_sft.yaml` + `scripts/build_arm0_sft_dataset.py` + `scripts/eval_arm0_gates.py`: DEC-001 locked Arm 0 native Hermes SFT builder (verified 735-env clean trajectories + 3-subclass compliant boundary refusal exemplars, fail-closed unseen/quarantine/13-gram rejects) and fail-closed 3-gate evaluator (`lora_alpha==32` runtime metadata only, `entropy_nats>=0.12`, BFCL Path B overall/Multi-Turn drop `<=1.5 pp` & solvable false refusal `<2%`), verdict + input SHA256s + manifest.
+5. `scripts/drive_upload_bundle.py`: added `--bundle step4_data` preset (16 files) while `--bundle gate5b` remains lean (27 files, new Step 4 only src modules excluded from Stage A bundle).
+6. `tests/ds_audit/test_r2_data_arm0.py`: extended M4 tests for length audit/policy, boundary balance & overlap, screening + full pool build + 5 fail-closed negatives, Arm 0 config/SFT builder + passing gates + 5 fail-closed gate negatives, and bundle presets.
+
+**Updated file SHA256 (M4, post-final-verification)**:
+
+| Path | SHA256 |
+|---|---|
+| `scripts/audit_gate7_reproducible.py` | `a023f3496d0450f311ba3091d2c628a33de243bb603521460a6cc82274203edc` |
+| `scripts/audit_tool_schema_lengths.py` | `b3be75a15dfc6adbadf23524979097b9e1968dedaa486451e2fe126c302d4a43` |
+| `scripts/build_prod_pool_2000.py` | `0bca9c6228ccd81012bb7fc58643b0c11fca67f951f48de038b56f717e3a69bc` |
+| `scripts/build_arm0_sft_dataset.py` | `38bc9c3c32e5a8b5a08ebb4c1a470eda671c097f93bf36f06e942eda574de06d` |
+| `scripts/eval_arm0_gates.py` | `4e8d716dc60137df16f15b957c94b3aa232b36c7701e366572a50b37a94620c7` |
+| `scripts/drive_upload_bundle.py` | `54341e3494320afaa6dd4552d84548a4a497a5d01ece60fe1047b2db68b3242d` |
+| `src/gate5b/boundary_gen.py` | `846808fb04c312c95a25b99a81b30c6a4b17329a41d73f20d9656a6e93ed21de` |
+| `src/gate5b/pool_builder.py` | `4568d21969d1744f9b72e0d443f2b8470dd9f3bce7dbdef322582418e5983a1e` |
+| `src/gate5b/arm0_sft.py` | `91ae824c6645e170f8546b381b092ba2096bb3b4f943572586221459e1f9253f` |
+| `configs/arm0_sft.yaml` | `00920a44d002c5c8eb05633d01ed560f0c5e616008584dcec125d383a70f0f69` |
+| `tests/ds_audit/test_r2_data_arm0.py` | `07a11fc569c9a7c225f44e4bb4ec7ebaf0930def5817955c61b1834ea6a57c7f` |
+
+**Evidence artifacts (`docs/impl_notes/runs/gate7_audit/evidence/`, M4 final)**:
+
+| Path | SHA256 |
+|---|---|
+| `docs/impl_notes/runs/gate7_audit/evidence/gate7_repro_audit.json` | `fe2f0045aaeeb924107ec12ba52cc6ac5fa47be7c7e80e7f2ba401acde0a5e6f` |
+| `docs/impl_notes/runs/gate7_audit/evidence/tool_schema_length_audit.json` | `2a79a6dced80659d10f95e5536151452db8be2faa7f53226e14c6abddc67923d` |
+| `docs/impl_notes/runs/gate7_audit/evidence/MANIFEST.sha256` | `f42f9fcaccca432ff2317b646a173204f35b4081212ca85a00c7e525fcda6bfc` |
+
+**Key audited metrics**: Gate 7 counts unchanged (`815` envs, `8150` unique total, `8159` raw records, `6761 = 6105 + 656`, `6107 -> 6104`, `10x4+70x3=250`, `406` unused held-out, word 13-gram=0, table/tool local provenance false); tool schema `num_tools>42`: raw `967/6107`, clean `967/6104`, unseen `30/250`; max `num_tools=72`; buckets clean: `<=30:1884, 31-42:3253, 43-50:815, 51-60:135, 61-72:17`; policy Stage A cap 42 retention `5140/6107=0.841657`, production `bucket_std=5137` + `bucket_heavy=967`, dynamic cap 3840, silent drop 0.
+
+**Verification (verbatim)**:
+- `python scripts/audit_gate7_reproducible.py --out-dir docs/impl_notes/runs/gate7_audit/evidence` -> exit 0; `ok=true`; report sha `fe2f0045...`; manifest verify ok
+- `python scripts/audit_tool_schema_lengths.py --out-dir docs/impl_notes/runs/gate7_audit/evidence` -> exit 0; `ok=true`; report sha `2a79a6dc...`; manifest verify ok (count=2)
+- `python -m pytest tests/ds_audit/ -v` -> `70 passed in 110.29s (0:01:50)`
+- `python scripts/validate_verl_patch.py --verl-dir "C:\Users\23899.THT\AppData\Local\Temp\verl-9cd40aa-readonly"` -> `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA` (exit 0; 4 files)
+- `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_bundle_check_r2"` -> exit 0; `ok=true`, `num_files=27`, `max_observed_file_bytes=154704 <= 583680`
+- `python scripts/drive_upload_bundle.py --bundle step4_data --dry-run --out-dir "$env:TEMP\step4_data_bundle_check_r2"` -> exit 0; `ok=true`, `num_files=16`, `max_observed_file_bytes=44597 <= 583680`
+- `git status --short -- data/frozen` -> empty (exit 0)
+
+**Commit SHAs**:
+- `M3_sha`: `116664217697aff8cbcb898beafeb3e3f5030091`
+- `M4_sha`: recorded after commit in follow-up docs commit.
+

@@ -53,6 +53,27 @@ GATE5B_BUNDLE_RELPATHS = [
     "tests/ds_audit/gate5b_smoke.py",
 ]
 
+# Step 4 [4][5] data/Arm 0 pipeline bundle (DEC-009: every file <= 570 KB).
+STEP4_ONLY_SRC_FILES = {"boundary_gen.py", "pool_builder.py", "arm0_sft.py"}
+STEP4_DATA_BUNDLE_RELPATHS = [
+    "configs/arm0_sft.yaml",
+    "scripts/audit_gate7_reproducible.py",
+    "scripts/audit_tool_schema_lengths.py",
+    "scripts/build_prod_pool_2000.py",
+    "scripts/build_arm0_sft_dataset.py",
+    "scripts/eval_arm0_gates.py",
+    "src/gate5b/__init__.py",
+    "src/gate5b/boundary_gen.py",
+    "src/gate5b/pool_builder.py",
+    "src/gate5b/arm0_sft.py",
+    "src/gate5b/env_adapter.py",
+    "src/gate5b/p0_contracts.py",
+    "src/gate5b/gvpo_taca.py",
+    "src/gate5b/reward.py",
+    "src/gate5b/telemetry.py",
+    "tests/ds_audit/test_r2_data_arm0.py",
+]
+
 
 class DriveUploadError(RuntimeError):
     pass
@@ -74,7 +95,7 @@ def gate5b_bundle_files() -> list[Path]:
     src_rels = sorted(
         f"src/gate5b/{p.name}"
         for p in src_dir.glob("*.py")
-        if p.is_file() and "__pycache__" not in p.parts
+        if p.is_file() and "__pycache__" not in p.parts and p.name not in STEP4_ONLY_SRC_FILES
     )
     # Insert src files after configs for deterministic ordering.
     prefix = [
@@ -98,6 +119,20 @@ def gate5b_bundle_files() -> list[Path]:
             files.append(p)
     if missing:
         raise DriveUploadError(f"bundle gate5b missing required files: {missing}")
+    return files
+
+
+def step4_data_bundle_files() -> list[Path]:
+    files: list[Path] = []
+    missing: list[str] = []
+    for rel in STEP4_DATA_BUNDLE_RELPATHS:
+        p = REPO_ROOT / rel
+        if not p.is_file():
+            missing.append(rel)
+        else:
+            files.append(p)
+    if missing:
+        raise DriveUploadError(f"bundle step4_data missing required files: {missing}")
     return files
 
 
@@ -412,9 +447,9 @@ def execute_live_upload(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--bundle", choices=["gate5b"], default="gate5b")
+    ap.add_argument("--bundle", choices=["gate5b", "step4_data"], default="gate5b")
     ap.add_argument("--files", nargs="+", default=None, help="Override bundle with explicit file paths")
-    ap.add_argument("--tag", default=DEFAULT_TAG)
+    ap.add_argument("--tag", default=None)
     ap.add_argument("--out-dir", default=None, help="Local artifact directory (must be outside git repo unless default)")
     ap.add_argument("--account", default=None, help="Google account for orca drive --account pass-through")
     ap.add_argument(
@@ -431,9 +466,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.files:
             files = _resolve_override_files(list(args.files))
+        elif args.bundle == "step4_data":
+            files = step4_data_bundle_files()
         else:
             files = gate5b_bundle_files()
-        entries, folders, bundle, tag = build_plan(files=files, bundle=args.bundle, tag=args.tag)
+        tag_arg = _sanitize_tag(args.tag if args.tag is not None else args.bundle)
+        entries, folders, bundle, tag = build_plan(files=files, bundle=args.bundle, tag=tag_arg)
         git = git_info()
         now = _dt.datetime.now(_dt.timezone.utc)
         stamp = now.strftime("%Y-%m-%d_%H%M")

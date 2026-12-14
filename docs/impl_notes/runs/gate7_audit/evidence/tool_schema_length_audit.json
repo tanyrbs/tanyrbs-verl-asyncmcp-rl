@@ -1,0 +1,647 @@
+{
+  "checks": {
+    "max_num_tools_72": true,
+    "policy_present": true,
+    "train_clean_6104": true,
+    "train_num_tools_gt42_967_clean": true,
+    "train_num_tools_gt42_967_raw": true,
+    "train_raw_6107": true,
+    "truthful_provenance": true,
+    "unseen_250": true
+  },
+  "datasets": {
+    "train_quarantined_clean_6104": {
+      "estimator_bands": {
+        "bands_tokens_per_tool_schema": [
+          80,
+          100,
+          120
+        ],
+        "by_band": {
+          "100": {
+            "count": 6104,
+            "fit_under_dynamic_cap_3840_count": 3717,
+            "fit_under_dynamic_cap_3840_fraction": 0.6089449541284404,
+            "mean": 3692.80750327654,
+            "overflow_at_4096_heavy_bucket": {
+              "count": 967,
+              "overflow_count": 967,
+              "overflow_fraction": 1.0
+            },
+            "overflow_at_4096_std_bucket": {
+              "count": 5137,
+              "overflow_count": 811,
+              "overflow_fraction": 0.15787424566867822
+            },
+            "overflow_counts": {
+              "4096": 1778,
+              "6144": 17,
+              "8192": 0
+            },
+            "overflow_fractions": {
+              "4096": 0.29128440366972475,
+              "6144": 0.002785058977719528,
+              "8192": 0.0
+            },
+            "percentiles": {
+              "max": 7433,
+              "p50": 3636,
+              "p75": 4197,
+              "p90": 4694,
+              "p95": 4989,
+              "p99": 5625
+            }
+          },
+          "120": {
+            "count": 6104,
+            "fit_under_dynamic_cap_3840_count": 1857,
+            "fit_under_dynamic_cap_3840_fraction": 0.3042267365661861,
+            "mean": 4389.465432503276,
+            "overflow_at_4096_heavy_bucket": {
+              "count": 967,
+              "overflow_count": 967,
+              "overflow_fraction": 1.0
+            },
+            "overflow_at_4096_std_bucket": {
+              "count": 5137,
+              "overflow_count": 2649,
+              "overflow_fraction": 0.5156706248783337
+            },
+            "overflow_counts": {
+              "4096": 3616,
+              "6144": 200,
+              "8192": 3
+            },
+            "overflow_fractions": {
+              "4096": 0.5923984272608126,
+              "6144": 0.0327653997378768,
+              "8192": 0.000491480996068152
+            },
+            "percentiles": {
+              "max": 8873,
+              "p50": 4316,
+              "p75": 4997,
+              "p90": 5594,
+              "p95": 5948,
+              "p99": 6705
+            }
+          },
+          "80": {
+            "count": 6104,
+            "fit_under_dynamic_cap_3840_count": 5576,
+            "fit_under_dynamic_cap_3840_fraction": 0.9134993446920052,
+            "mean": 2996.1495740498035,
+            "overflow_at_4096_heavy_bucket": {
+              "count": 967,
+              "overflow_count": 266,
+              "overflow_fraction": 0.2750775594622544
+            },
+            "overflow_at_4096_std_bucket": {
+              "count": 5137,
+              "overflow_count": 0,
+              "overflow_fraction": 0.0
+            },
+            "overflow_counts": {
+              "4096": 266,
+              "6144": 0,
+              "8192": 0
+            },
+            "overflow_fractions": {
+              "4096": 0.04357798165137615,
+              "6144": 0.0,
+              "8192": 0.0
+            },
+            "percentiles": {
+              "max": 5993,
+              "p50": 2956,
+              "p75": 3398,
+              "p90": 3794,
+              "p95": 4030,
+              "p99": 4547
+            }
+          }
+        },
+        "formula": "prompt_tokens_estimate = system_prompt_tokens_estimate + 24 + task_text_tokens + band_tokens_per_tool_schema * num_tools",
+        "hermes_wrapper_overhead_tokens": 24,
+        "limits": [
+          4096,
+          6144,
+          8192
+        ],
+        "system_prompt_tokens_estimate": 98,
+        "task_text_token_estimator": "ceil(chars/3.0) conservative"
+      },
+      "exact_awm_schema_render": {
+        "available": false,
+        "reason": "awm_data_dir_not_provided_or_not_checked_locally"
+      },
+      "num_rows": 6104,
+      "num_tables": {
+        "bucket_counts": {
+          "31-42": 149,
+          "43-50": 0,
+          "51-60": 0,
+          "61-72": 0,
+          "<=30": 5955
+        },
+        "bucket_counts_outside_0_72": 0,
+        "count": 6104,
+        "gt42_count": 0,
+        "gt42_fraction": 0.0,
+        "max": 42,
+        "mean": 18.355013106159895,
+        "min": 6,
+        "percentile_method": "nearest-rank sorted[ceil(q*n)-1]",
+        "percentiles": {
+          "max": 42,
+          "p50": 18,
+          "p75": 22,
+          "p90": 25,
+          "p95": 28,
+          "p99": 34
+        }
+      },
+      "num_tools": {
+        "bucket_counts": {
+          "31-42": 3253,
+          "43-50": 815,
+          "51-60": 135,
+          "61-72": 17,
+          "<=30": 1884
+        },
+        "bucket_counts_outside_0_72": 0,
+        "count": 6104,
+        "gt42_count": 967,
+        "gt42_fraction": 0.15842070773263434,
+        "max": 72,
+        "mean": 34.83289646133683,
+        "min": 17,
+        "percentile_method": "nearest-rank sorted[ceil(q*n)-1]",
+        "percentiles": {
+          "max": 72,
+          "p50": 34,
+          "p75": 40,
+          "p90": 45,
+          "p95": 48,
+          "p99": 54
+        }
+      }
+    },
+    "train_raw_6107": {
+      "estimator_bands": {
+        "bands_tokens_per_tool_schema": [
+          80,
+          100,
+          120
+        ],
+        "by_band": {
+          "100": {
+            "count": 6107,
+            "fit_under_dynamic_cap_3840_count": 3720,
+            "fit_under_dynamic_cap_3840_fraction": 0.6091370558375635,
+            "mean": 3692.3735058130014,
+            "overflow_at_4096_heavy_bucket": {
+              "count": 967,
+              "overflow_count": 967,
+              "overflow_fraction": 1.0
+            },
+            "overflow_at_4096_std_bucket": {
+              "count": 5140,
+              "overflow_count": 811,
+              "overflow_fraction": 0.15778210116731517
+            },
+            "overflow_counts": {
+              "4096": 1778,
+              "6144": 17,
+              "8192": 0
+            },
+            "overflow_fractions": {
+              "4096": 0.2911413132470935,
+              "6144": 0.0027836908465695104,
+              "8192": 0.0
+            },
+            "percentiles": {
+              "max": 7433,
+              "p50": 3636,
+              "p75": 4197,
+              "p90": 4694,
+              "p95": 4989,
+              "p99": 5625
+            }
+          },
+          "120": {
+            "count": 6107,
+            "fit_under_dynamic_cap_3840_count": 1859,
+            "fit_under_dynamic_cap_3840_fraction": 0.3044047813983953,
+            "mean": 4388.947928606517,
+            "overflow_at_4096_heavy_bucket": {
+              "count": 967,
+              "overflow_count": 967,
+              "overflow_fraction": 1.0
+            },
+            "overflow_at_4096_std_bucket": {
+              "count": 5140,
+              "overflow_count": 2649,
+              "overflow_fraction": 0.5153696498054474
+            },
+            "overflow_counts": {
+              "4096": 3616,
+              "6144": 200,
+              "8192": 3
+            },
+            "overflow_fractions": {
+              "4096": 0.5921074177173735,
+              "6144": 0.032749304077288356,
+              "8192": 0.0004912395611593254
+            },
+            "percentiles": {
+              "max": 8873,
+              "p50": 4316,
+              "p75": 4997,
+              "p90": 5594,
+              "p95": 5948,
+              "p99": 6705
+            }
+          },
+          "80": {
+            "count": 6107,
+            "fit_under_dynamic_cap_3840_count": 5579,
+            "fit_under_dynamic_cap_3840_fraction": 0.9135418372359587,
+            "mean": 2995.799083019486,
+            "overflow_at_4096_heavy_bucket": {
+              "count": 967,
+              "overflow_count": 266,
+              "overflow_fraction": 0.2750775594622544
+            },
+            "overflow_at_4096_std_bucket": {
+              "count": 5140,
+              "overflow_count": 0,
+              "overflow_fraction": 0.0
+            },
+            "overflow_counts": {
+              "4096": 266,
+              "6144": 0,
+              "8192": 0
+            },
+            "overflow_fractions": {
+              "4096": 0.043556574422793516,
+              "6144": 0.0,
+              "8192": 0.0
+            },
+            "percentiles": {
+              "max": 5993,
+              "p50": 2956,
+              "p75": 3398,
+              "p90": 3794,
+              "p95": 4030,
+              "p99": 4547
+            }
+          }
+        },
+        "formula": "prompt_tokens_estimate = system_prompt_tokens_estimate + 24 + task_text_tokens + band_tokens_per_tool_schema * num_tools",
+        "hermes_wrapper_overhead_tokens": 24,
+        "limits": [
+          4096,
+          6144,
+          8192
+        ],
+        "system_prompt_tokens_estimate": 98,
+        "task_text_token_estimator": "ceil(chars/3.0) conservative"
+      },
+      "exact_awm_schema_render": {
+        "available": false,
+        "reason": "awm_data_dir_not_provided_or_not_checked_locally"
+      },
+      "num_rows": 6107,
+      "num_tables": {
+        "bucket_counts": {
+          "31-42": 149,
+          "43-50": 0,
+          "51-60": 0,
+          "61-72": 0,
+          "<=30": 5958
+        },
+        "bucket_counts_outside_0_72": 0,
+        "count": 6107,
+        "gt42_count": 0,
+        "gt42_fraction": 0.0,
+        "max": 42,
+        "mean": 18.352218765351235,
+        "min": 6,
+        "percentile_method": "nearest-rank sorted[ceil(q*n)-1]",
+        "percentiles": {
+          "max": 42,
+          "p50": 18,
+          "p75": 22,
+          "p90": 25,
+          "p95": 28,
+          "p99": 34
+        }
+      },
+      "num_tools": {
+        "bucket_counts": {
+          "31-42": 3254,
+          "43-50": 815,
+          "51-60": 135,
+          "61-72": 17,
+          "<=30": 1886
+        },
+        "bucket_counts_outside_0_72": 0,
+        "count": 6107,
+        "gt42_count": 967,
+        "gt42_fraction": 0.15834288521368922,
+        "max": 72,
+        "mean": 34.828721139675785,
+        "min": 17,
+        "percentile_method": "nearest-rank sorted[ceil(q*n)-1]",
+        "percentiles": {
+          "max": 72,
+          "p50": 34,
+          "p75": 40,
+          "p90": 45,
+          "p95": 48,
+          "p99": 54
+        }
+      }
+    },
+    "unseen_250": {
+      "estimator_bands": {
+        "bands_tokens_per_tool_schema": [
+          80,
+          100,
+          120
+        ],
+        "by_band": {
+          "100": {
+            "count": 250,
+            "fit_under_dynamic_cap_3840_count": 143,
+            "fit_under_dynamic_cap_3840_fraction": 0.572,
+            "mean": 3732.096,
+            "overflow_at_4096_heavy_bucket": {
+              "count": 30,
+              "overflow_count": 30,
+              "overflow_fraction": 1.0
+            },
+            "overflow_at_4096_std_bucket": {
+              "count": 220,
+              "overflow_count": 46,
+              "overflow_fraction": 0.20909090909090908
+            },
+            "overflow_counts": {
+              "4096": 76,
+              "6144": 3,
+              "8192": 0
+            },
+            "overflow_fractions": {
+              "4096": 0.304,
+              "6144": 0.012,
+              "8192": 0.0
+            },
+            "percentiles": {
+              "max": 6217,
+              "p50": 3705,
+              "p75": 4184,
+              "p90": 4500,
+              "p95": 4911,
+              "p99": 6168
+            }
+          },
+          "120": {
+            "count": 250,
+            "fit_under_dynamic_cap_3840_count": 64,
+            "fit_under_dynamic_cap_3840_fraction": 0.256,
+            "mean": 4436.656,
+            "overflow_at_4096_heavy_bucket": {
+              "count": 30,
+              "overflow_count": 30,
+              "overflow_fraction": 1.0
+            },
+            "overflow_at_4096_std_bucket": {
+              "count": 220,
+              "overflow_count": 138,
+              "overflow_fraction": 0.6272727272727273
+            },
+            "overflow_counts": {
+              "4096": 168,
+              "6144": 7,
+              "8192": 0
+            },
+            "overflow_fractions": {
+              "4096": 0.672,
+              "6144": 0.028,
+              "8192": 0.0
+            },
+            "percentiles": {
+              "max": 7417,
+              "p50": 4405,
+              "p75": 4984,
+              "p90": 5360,
+              "p95": 5851,
+              "p99": 7368
+            }
+          },
+          "80": {
+            "count": 250,
+            "fit_under_dynamic_cap_3840_count": 236,
+            "fit_under_dynamic_cap_3840_fraction": 0.944,
+            "mean": 3027.536,
+            "overflow_at_4096_heavy_bucket": {
+              "count": 30,
+              "overflow_count": 7,
+              "overflow_fraction": 0.23333333333333334
+            },
+            "overflow_at_4096_std_bucket": {
+              "count": 220,
+              "overflow_count": 0,
+              "overflow_fraction": 0.0
+            },
+            "overflow_counts": {
+              "4096": 7,
+              "6144": 0,
+              "8192": 0
+            },
+            "overflow_fractions": {
+              "4096": 0.028,
+              "6144": 0.0,
+              "8192": 0.0
+            },
+            "percentiles": {
+              "max": 5017,
+              "p50": 3005,
+              "p75": 3384,
+              "p90": 3640,
+              "p95": 3971,
+              "p99": 4968
+            }
+          }
+        },
+        "formula": "prompt_tokens_estimate = system_prompt_tokens_estimate + 24 + task_text_tokens + band_tokens_per_tool_schema * num_tools",
+        "hermes_wrapper_overhead_tokens": 24,
+        "limits": [
+          4096,
+          6144,
+          8192
+        ],
+        "system_prompt_tokens_estimate": 98,
+        "task_text_token_estimator": "ceil(chars/3.0) conservative"
+      },
+      "exact_awm_schema_render": {
+        "available": false,
+        "reason": "awm_data_dir_not_provided_or_not_checked_locally"
+      },
+      "num_rows": 250,
+      "num_tables": {
+        "bucket_counts": {
+          "31-42": 13,
+          "43-50": 0,
+          "51-60": 0,
+          "61-72": 0,
+          "<=30": 237
+        },
+        "bucket_counts_outside_0_72": 0,
+        "count": 250,
+        "gt42_count": 0,
+        "gt42_fraction": 0.0,
+        "max": 40,
+        "mean": 18.836,
+        "min": 8,
+        "percentile_method": "nearest-rank sorted[ceil(q*n)-1]",
+        "percentiles": {
+          "max": 40,
+          "p50": 18,
+          "p75": 22,
+          "p90": 25,
+          "p95": 32,
+          "p99": 40
+        }
+      },
+      "num_tools": {
+        "bucket_counts": {
+          "31-42": 156,
+          "43-50": 27,
+          "51-60": 3,
+          "61-72": 0,
+          "<=30": 64
+        },
+        "bucket_counts_outside_0_72": 0,
+        "count": 250,
+        "gt42_count": 30,
+        "gt42_fraction": 0.12,
+        "max": 60,
+        "mean": 35.228,
+        "min": 16,
+        "percentile_method": "nearest-rank sorted[ceil(q*n)-1]",
+        "percentiles": {
+          "max": 60,
+          "p50": 35,
+          "p75": 40,
+          "p90": 43,
+          "p95": 47,
+          "p99": 60
+        }
+      }
+    }
+  },
+  "dynamic_prompt_token_cap": 3840,
+  "generated_at_utc": "2026-12-14T19:39:50Z",
+  "git_dirty": true,
+  "git_error": null,
+  "git_head": "116664217697aff8cbcb898beafeb3e3f5030091",
+  "git_head_short": "1166642",
+  "inputs": {
+    "frozen_integrity": {
+      "D:\\00_project\\AsyncMCP-RL-v2\\data\\frozen\\awm_train_candidates.csv": {
+        "expected": "f590c2650e5dfb534837b29d9e0a07a4a8397e08df3bb74745700d51af158e89",
+        "ok": true,
+        "sha256": "f590c2650e5dfb534837b29d9e0a07a4a8397e08df3bb74745700d51af158e89"
+      },
+      "D:\\00_project\\AsyncMCP-RL-v2\\data\\frozen\\awm_unseen_250.csv": {
+        "expected": "546c4634111a89181b02169341431c0e6d55e67eafd4510d40f3380f1b4f9cf8",
+        "ok": true,
+        "sha256": "546c4634111a89181b02169341431c0e6d55e67eafd4510d40f3380f1b4f9cf8"
+      }
+    },
+    "train_csv": {
+      "frozen_sha_verified": true,
+      "path": "D:\\00_project\\AsyncMCP-RL-v2\\data\\frozen\\awm_train_candidates.csv",
+      "rows_quarantined": 3,
+      "rows_quarantined_clean": 6104,
+      "rows_raw": 6107,
+      "sha256": "f590c2650e5dfb534837b29d9e0a07a4a8397e08df3bb74745700d51af158e89"
+    },
+    "unseen_csv": {
+      "frozen_sha_verified": true,
+      "path": "D:\\00_project\\AsyncMCP-RL-v2\\data\\frozen\\awm_unseen_250.csv",
+      "rows": 250,
+      "sha256": "546c4634111a89181b02169341431c0e6d55e67eafd4510d40f3380f1b4f9cf8"
+    }
+  },
+  "max_model_len": 8192,
+  "max_prompt_length": 4096,
+  "ok": true,
+  "policy": {
+    "production_pool_prod_2000": {
+      "buckets": {
+        "bucket_heavy": {
+          "rule": "num_tools > 42 (max 72)",
+          "train_clean_count": 967,
+          "train_clean_fraction": 0.15842070773263434,
+          "unseen_count": 30,
+          "unseen_fraction": 0.12
+        },
+        "bucket_std": {
+          "rule": "num_tools <= 42",
+          "train_clean_count": 5137,
+          "train_clean_fraction": 0.8415792922673656,
+          "unseen_count": 220,
+          "unseen_fraction": 0.88
+        }
+      },
+      "dynamic_prompt_token_cap": 3840,
+      "max_model_len": 8192,
+      "max_num_tools_heavy": 72,
+      "max_num_tools_std": 42,
+      "max_prompt_length": 4096,
+      "mode": "length_aware_bucketing_plus_dynamic_prompt_token_cap",
+      "overflow_action": "deterministic length-aware bucketing + dynamic prompt-token cap rendered_prompt_tokens <= 3840 at max_prompt_length=4096; if over cap, apply deterministic Hermes schema compaction then re-measure; any still-too-long task must be accounted explicitly in manifest (never silent truncation/drop)",
+      "retention_stats": {
+        "band100_fit_under_dynamic_cap_3840_count": 3717,
+        "band100_fit_under_dynamic_cap_3840_fraction": 0.6089449541284404,
+        "band100_overflow_at_4096_count": 1778,
+        "band100_overflow_at_4096_fraction": 0.29128440366972475,
+        "heavy_bucket_retained": 967,
+        "policy_retained": 6104,
+        "policy_silently_dropped": 0,
+        "stage_a_cap_would_drop": 967,
+        "std_bucket_retained": 5137,
+        "train_clean_total": 6104
+      },
+      "unseen_coverage_note": "POOL-AWM-UNSEEN-250 contains 30/250 (12.0%) tasks with num_tools>42 (max num_tools=60); production training MUST include bucket_heavy and MUST NOT silently drop high-tool regimes or apply the Stage A max_num_tools=42 filter globally."
+    },
+    "stage_a_1step_smoke_cap": {
+      "max_num_tools": 42,
+      "note": "Stage A 1-step smoke only (already in runner.py); keeps 84.2% of train tasks under the tool-count cap. Not for production training: unseen 250 has 30/250 tasks with num_tools>42.",
+      "rule": "num_tools <= 42",
+      "train_clean_dropped_count": 967,
+      "train_clean_retention_count": 5137,
+      "train_clean_retention_fraction": 0.8415792922673656,
+      "train_raw_dropped_count": 967,
+      "train_raw_retention_count": 5140,
+      "train_raw_retention_fraction": 0.8416571147863108,
+      "unseen_dropped_count": 30,
+      "unseen_retention_count": 220,
+      "unseen_retention_fraction": 0.88
+    }
+  },
+  "provenance": {
+    "awm_data_dir": null,
+    "awm_data_dir_checked": false,
+    "exact_schema_tokens": false,
+    "tokenizer_local_files_only": null,
+    "tokenizer_mode": "conservative_hermes_schema_estimator",
+    "tokenizer_note": "conservative_hermes_schema_estimator used locally because no HF Qwen3 tokenizer is cached and --tokenizer-path was not supplied; all bands are explicitly sensitivity estimates, not fabricated exact tokenizer counts.",
+    "tokenizer_path": null,
+    "tokenizer_source": "conservative_estimator_no_local_hf_tokenizer"
+  },
+  "schema_version": "tool_schema_length_audit_v1"
+}

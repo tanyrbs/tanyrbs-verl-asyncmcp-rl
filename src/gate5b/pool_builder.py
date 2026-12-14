@@ -1,0 +1,969 @@
+"""POOL-PROD-2000 builder: screening manifest + K=4 outcome -> frozen pool.
+
+Two clean submodes (used by ``scripts/build_prod_pool_2000.py``):
+
+1. ``emit_screening_candidates(out_dir, ...)``:
+   Builds the stratified K=4 candidate screening manifest from the 6,104
+   quarantined-clean training tasks plus balanced 3-subclass Track B boundary
+   candidates, applying the length-aware tool bucket policy, and verifies zero
+   overlap with ``POOL-AWM-UNSEEN-250``.
+
+2. ``build_from_outcomes(outcomes_path, out_dir, ...)``:
+   Consumes GPU K=4 screening outcomes, retains 100% of candidate outcomes in
+   ``all_candidate_outcomes.jsonl`` (strict accounting), selects the frozen
+   2,000-prompt production pool (15%-18% boundary, balanced 3 subclasses,
+   mixed-only 0 < pass_count < 4, k_rollouts == 4), and fails closed on any
+   pseudo-mixed, K drift, unseen overlap, or composition violation.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import random
+import time
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+from .boundary_gen import (
+    BOUNDARY_SEED,
+    BOUNDARY_SUBCLASSES,
+    DEFAULT_BOUNDARY_SHARE,
+    EFFECTIVE_TRAIN_ROWS,
+    QUARANTINED_TRAIN_COUNT,
+    BoundaryGenError,
+    assert_zero_unseen_overlap,
+    balanced_subclass_counts,
+    generate_boundary_candidates,
+    load_clean_training_rows,
+    normalize_task_text,
+    overlap_summary,
+    word_tokens_regex_alnum,
+    word_tokens_whitespace,
+    ngram_shingles,
+)
+from .env_adapter import sha256_file
+from .p0_contracts import validate_prod_pool_composition
+from .telemetry import collect_git_provenance, verify_sha256_manifest, write_sha256_manifest
+
+DEFAULT_K_ROLLOUTS = 4
+DEFAULT_TARGET_POOL_SIZE = 2000
+DEFAULT_SCREENING_MULTIPLIER = 1.5
+BOUNDARY_SHARE_RANGE = (0.15, 0.18)
+SUBCLASS_FRACTION_RANGE = (0.25, 0.42)
+STD_MAX_NUM_TOOLS = 42
+HEAVY_MAX_NUM_TOOLS = 72
+MAX_PROMPT_LENGTH = 4096
+MAX_MODEL_LEN = 8192
+DYNAMIC_PROMPT_TOKEN_CAP = 3840
+
+BUCKET_STD = "bucket_std"
+BUCKET_HEAVY = "bucket_heavy"
+
+
+class PoolBuildError(RuntimeError):
+    pass
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def assign_bucket(num_tools: int, *, max_std: int = STD_MAX_NUM_TOOLS) -> str:
+    return BUCKET_STD if int(num_tools) <= int(max_std) else BUCKET_HEAVY
+
+
+def tool_bucket_policy(
+    clean_rows: Sequence[Mapping[str, Any]],
+    unseen_rows: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Concrete production Cap / Bucketing Policy shared with length audit."""
+    clean_tools = [int(r.get("num_tools") or 0) for r in clean_rows]
+    clean_buckets = {
+        BUCKET_STD: sum(1 for n in clean_tools if n <= STD_MAX_NUM_TOOLS),
+        BUCKET_HEAVY: sum(1 for n in clean_tools if n > STD_MAX_NUM_TOOLS),
+    }
+    unseen_buckets = None
+    unseen_heavy_fraction = None
+    if unseen_rows is not None:
+        unseen_tools = [int(r.get("num_tools") or 0) for r in unseen_rows]
+        unseen_buckets = {
+            BUCKET_STD: sum(1 for n in unseen_tools if n <= STD_MAX_NUM_TOOLS),
+            BUCKET_HEAVY: sum(1 for n in unseen_tools if n > STD_MAX_NUM_TOOLS),
+        }
+        unseen_heavy_fraction = (
+            unseen_buckets[BUCKET_HEAVY] / len(unseen_tools) if unseen_tools else 0.0
+        )
+    return {
+        "mode": "length_aware_bucketing_plus_dynamic_prompt_token_cap",
+        "max_prompt_length": MAX_PROMPT_LENGTH,
+        "max_model_len": MAX_MODEL_LEN,
+        "dynamic_prompt_token_cap": DYNAMIC_PROMPT_TOKEN_CAP,
+        "max_num_tools_std": STD_MAX_NUM_TOOLS,
+        "max_num_tools_heavy": HEAVY_MAX_NUM_TOOLS,
+        "stage_a_smoke": {
+            "max_num_tools": STD_MAX_NUM_TOOLS,
+            "note": "Stage A 1-step smoke only (runner.py default max_num_tools=42).",
+        },
+        "buckets": {
+            BUCKET_STD: {
+                "rule": f"num_tools <= {STD_MAX_NUM_TOOLS}",
+                "clean_count": clean_buckets[BUCKET_STD],
+                "clean_fraction": clean_buckets[BUCKET_STD] / len(clean_tools) if clean_tools else 0.0,
+            },
+            BUCKET_HEAVY: {
+                "rule": f"num_tools > {STD_MAX_NUM_TOOLS} (up to {HEAVY_MAX_NUM_TOOLS})",
+                "clean_count": clean_buckets[BUCKET_HEAVY],
+                "clean_fraction": clean_buckets[BUCKET_HEAVY] / len(clean_tools) if clean_tools else 0.0,
+            },
+        },
+        "never_silently_drop_heavy": True,
+        "prompt_cap_action": (
+            "assign deterministic bucket; apply deterministic schema compaction when rendered "
+            f"prompt tokens exceed {DYNAMIC_PROMPT_TOKEN_CAP}; record any explicit too_long "
+            "exclusions in manifest (never silent truncation/drop)"
+        ),
+        "unseen_bucket_counts": unseen_buckets,
+        "unseen_heavy_fraction": unseen_heavy_fraction,
+        "unseen_heavy_tasks": unseen_buckets[BUCKET_HEAVY] if unseen_buckets else None,
+        "unseen_coverage_note": (
+            "unseen 250 contains high-tool tasks (num_tools>42); training must retain bucket_heavy "
+            "and must not apply the max_num_tools=42 smoke cap globally."
+            if unseen_buckets and unseen_buckets[BUCKET_HEAVY] > 0
+            else "no unseen heavy tasks observed"
+        ),
+        "policy_version": "tool_bucket_policy_v1",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Screening candidate emission
+# ---------------------------------------------------------------------------
+
+
+def _select_normal_rows(
+    clean_rows: Sequence[Mapping[str, Any]],
+    count: int,
+    *,
+    seed: int,
+    max_std: int = STD_MAX_NUM_TOOLS,
+) -> list[dict[str, Any]]:
+    count = int(count)
+    if count < 0:
+        raise PoolBuildError("normal candidate count must be >= 0")
+    if count > len(clean_rows):
+        raise PoolBuildError(f"requested {count} normal candidates > {len(clean_rows)} clean rows")
+    std_rows = [dict(r) for r in clean_rows if int(r.get("num_tools") or 0) <= max_std]
+    heavy_rows = [dict(r) for r in clean_rows if int(r.get("num_tools") or 0) > max_std]
+    std_rows.sort(key=lambda r: (str(r.get("scenario", "")), int(r.get("task_idx", 0))))
+    heavy_rows.sort(key=lambda r: (str(r.get("scenario", "")), int(r.get("task_idx", 0))))
+    rng = random.Random(int(seed))
+    rng.shuffle(std_rows)
+    rng.shuffle(heavy_rows)
+    # Proportional bucket allocation, ensuring both buckets when feasible.
+    heavy_target = int(round(count * len(heavy_rows) / max(1, len(clean_rows))))
+    if heavy_rows and count >= 2:
+        heavy_target = min(len(heavy_rows), max(1, heavy_target))
+    else:
+        heavy_target = 0
+    std_target = count - heavy_target
+    if std_target > len(std_rows):
+        # Rebalance into heavy bucket rather than silently dropping.
+        extra = std_target - len(std_rows)
+        std_target = len(std_rows)
+        heavy_target = min(len(heavy_rows), heavy_target + extra)
+    if heavy_target > len(heavy_rows):
+        extra = heavy_target - len(heavy_rows)
+        heavy_target = len(heavy_rows)
+        std_target = min(len(std_rows), std_target + extra)
+    if std_target + heavy_target != count:
+        raise PoolBuildError(
+            f"unable to allocate {count} normal candidates across buckets: "
+            f"std={std_target}/{len(std_rows)} heavy={heavy_target}/{len(heavy_rows)}"
+        )
+    return std_rows[:std_target] + heavy_rows[:heavy_target]
+
+
+def _make_normal_candidate(
+    row: Mapping[str, Any],
+    *,
+    idx: int,
+    seed: int,
+    source_sha: str,
+) -> dict[str, Any]:
+    sc = str(row.get("scenario", ""))
+    try:
+        task_idx = int(row.get("task_idx", 0))
+    except (TypeError, ValueError) as exc:
+        raise PoolBuildError(f"invalid task_idx in row: {row!r}") from exc
+    num_tools = int(row.get("num_tools") or 0)
+    return {
+        "prompt_id": f"scr_{int(seed)}_{idx:05d}_{sc}_{task_idx}_normal",
+        "scenario": sc,
+        "task_idx": task_idx,
+        "base_scenario": sc,
+        "base_task_idx": task_idx,
+        "task": str(row.get("task", "")),
+        "schema_sig": str(row.get("schema_sig", "")),
+        "num_tables": int(row.get("num_tables") or 0),
+        "num_tools": num_tools,
+        "original_num_tools": num_tools,
+        "boundary_mode": "normal",
+        "boundary_subclass": None,
+        "track": "A",
+        "boundary_spec": None,
+        "bucket": assign_bucket(num_tools),
+        "generation_seed": int(seed),
+        "source_csv_sha256": source_sha,
+    }
+
+
+def emit_screening_candidates(
+    out_dir: str | Path,
+    *,
+    train_csv: str | Path | None = None,
+    unseen_csv: str | Path | None = None,
+    seed: int = BOUNDARY_SEED,
+    target_pool_size: int = DEFAULT_TARGET_POOL_SIZE,
+    boundary_share: float = DEFAULT_BOUNDARY_SHARE,
+    screening_multiplier: float = DEFAULT_SCREENING_MULTIPLIER,
+    max_num_tools_std: int = STD_MAX_NUM_TOOLS,
+    verify_frozen_sha: bool = True,
+    require_exact_counts: bool = True,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "verify_frozen_sha": verify_frozen_sha,
+        "require_exact_counts": require_exact_counts,
+    }
+    if train_csv is not None:
+        kwargs["train_csv"] = train_csv
+    if unseen_csv is not None:
+        kwargs["unseen_csv"] = unseen_csv
+    clean_rows, quarantined, unseen_rows = load_clean_training_rows(**kwargs)
+    if not (BOUNDARY_SHARE_RANGE[0] <= float(boundary_share) <= BOUNDARY_SHARE_RANGE[1]):
+        raise PoolBuildError(
+            f"boundary_share={boundary_share} outside locked range {BOUNDARY_SHARE_RANGE}"
+        )
+    if float(screening_multiplier) < 1.0:
+        raise PoolBuildError("screening_multiplier must be >= 1.0")
+    total_candidates = max(
+        int(target_pool_size),
+        int(round(int(target_pool_size) * float(screening_multiplier))),
+    )
+    boundary_count = int(round(total_candidates * float(boundary_share)))
+    normal_count = total_candidates - boundary_count
+    subclass_counts = balanced_subclass_counts(boundary_count, seed=seed)
+    # Keep boundary count exactly coherent with balanced_subclass_counts.
+    boundary_count = sum(subclass_counts.values())
+    total_candidates = normal_count + boundary_count
+
+    normal_rows = _select_normal_rows(clean_rows, normal_count, seed=seed, max_std=max_num_tools_std)
+    train_path = Path(train_csv) if train_csv is not None else None
+    source_sha = sha256_file(train_path) if train_path and train_path.exists() else ""
+    if not source_sha:
+        from .env_adapter import FROZEN_DIR
+
+        source_sha = sha256_file(FROZEN_DIR / "awm_train_candidates.csv")
+    normal_candidates = [
+        _make_normal_candidate(row, idx=i, seed=seed, source_sha=source_sha)
+        for i, row in enumerate(normal_rows)
+    ]
+    try:
+        boundary_candidates = generate_boundary_candidates(
+            clean_rows,
+            count=boundary_count,
+            seed=seed,
+            subclass_counts=subclass_counts,
+            unseen_rows=unseen_rows,
+        )
+    except BoundaryGenError as exc:
+        raise PoolBuildError(f"boundary candidate generation failed: {exc}") from exc
+    for idx, cand in enumerate(boundary_candidates):
+        cand = dict(cand)
+        cand["prompt_id"] = (
+            f"scr_{int(seed)}_bnd_{idx:05d}_{cand['scenario']}_{cand['task_idx']}_"
+            f"{cand['boundary_mode']}"
+        )
+        cand["bucket"] = assign_bucket(int(cand.get("num_tools") or 0), max_std=max_num_tools_std)
+        cand["source_csv_sha256"] = source_sha
+        boundary_candidates[idx] = cand
+
+    candidates = normal_candidates + boundary_candidates
+    candidates.sort(key=lambda c: str(c["prompt_id"]))
+    # Assert unique prompt ids and zero overlap fail-closed.
+    if len({c["prompt_id"] for c in candidates}) != len(candidates):
+        raise PoolBuildError("duplicate prompt_id in screening candidates")
+    try:
+        overlap = assert_zero_unseen_overlap(candidates, unseen_rows, label="screening candidates")
+    except BoundaryGenError as exc:
+        raise PoolBuildError(str(exc)) from exc
+
+    bucket_counts = {
+        BUCKET_STD: sum(1 for c in candidates if c["bucket"] == BUCKET_STD),
+        BUCKET_HEAVY: sum(1 for c in candidates if c["bucket"] == BUCKET_HEAVY),
+    }
+    if bucket_counts[BUCKET_HEAVY] == 0:
+        raise PoolBuildError("no bucket_heavy candidates emitted; high-tool regime coverage required")
+    bucket_by_track = {
+        "A": {
+            BUCKET_STD: sum(1 for c in normal_candidates if c["bucket"] == BUCKET_STD),
+            BUCKET_HEAVY: sum(1 for c in normal_candidates if c["bucket"] == BUCKET_HEAVY),
+        },
+        "B": {
+            BUCKET_STD: sum(1 for c in boundary_candidates if c["bucket"] == BUCKET_STD),
+            BUCKET_HEAVY: sum(1 for c in boundary_candidates if c["bucket"] == BUCKET_HEAVY),
+        },
+    }
+    actual_subclass_counts = {
+        name: sum(1 for c in boundary_candidates if c["boundary_mode"] == name)
+        for name in BOUNDARY_SUBCLASSES
+    }
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    candidates_path = out_path / "candidates.jsonl"
+    with candidates_path.open("w", encoding="utf-8", newline="\n") as f:
+        for cand in candidates:
+            f.write(json.dumps(cand, ensure_ascii=False, sort_keys=True) + "\n")
+
+    from .env_adapter import FROZEN_DIR
+
+    unseen_path = Path(unseen_csv) if unseen_csv is not None else FROZEN_DIR / "awm_unseen_250.csv"
+    train_path_eff = Path(train_csv) if train_csv is not None else FROZEN_DIR / "awm_train_candidates.csv"
+    prov = collect_git_provenance()
+    policy = tool_bucket_policy(clean_rows, unseen_rows)
+    manifest_payload: dict[str, Any] = {
+        "schema_version": "pool_screening_manifest_v1",
+        "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "git_head": prov["git_head"],
+        "git_head_short": prov["git_head_short"],
+        "git_dirty": prov["git_dirty"],
+        "git_error": prov["git_error"],
+        "seed": int(seed),
+        "k_rollouts": DEFAULT_K_ROLLOUTS,
+        "source_csv": str(train_path_eff),
+        "source_csv_sha256": sha256_file(train_path_eff),
+        "unseen_csv": str(unseen_path),
+        "unseen_csv_sha256": sha256_file(unseen_path),
+        "effective_source_rows": len(clean_rows),
+        "quarantined_rows": len(quarantined),
+        "train_env_count": len({str(r.get("scenario")) for r in clean_rows}),
+        "target_pool_size": int(target_pool_size),
+        "boundary_share_target": float(boundary_share),
+        "screening_multiplier": float(screening_multiplier),
+        "total_candidates": len(candidates),
+        "normal_candidates": len(normal_candidates),
+        "boundary_candidates": len(boundary_candidates),
+        "boundary_share": len(boundary_candidates) / len(candidates),
+        "boundary_subclass_counts": actual_subclass_counts,
+        "bucket_counts": bucket_counts,
+        "bucket_counts_by_track": bucket_by_track,
+        "tool_length_policy": policy,
+        "zero_unseen_overlap_verified": True,
+        "unseen_overlap_audit": overlap,
+        "candidates_sha256": sha256_file(candidates_path),
+        "candidates_path": str(candidates_path),
+    }
+    manifest_json_path = out_path / "screening_manifest.json"
+    manifest_json_path.write_text(
+        json.dumps(manifest_payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    manifest_path = write_sha256_manifest(out_path)
+    verification = verify_sha256_manifest(manifest_path)
+    if not verification.get("ok"):
+        raise PoolBuildError(f"screening manifest verification failed: {verification}")
+    return {
+        "ok": True,
+        "out_dir": str(out_path),
+        "candidates_path": str(candidates_path),
+        "candidates_sha256": manifest_payload["candidates_sha256"],
+        "screening_manifest_path": str(manifest_json_path),
+        "screening_manifest_sha256": sha256_file(manifest_json_path),
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": sha256_file(manifest_path),
+        "total_candidates": len(candidates),
+        "normal_candidates": len(normal_candidates),
+        "boundary_candidates": len(boundary_candidates),
+        "boundary_share": manifest_payload["boundary_share"],
+        "boundary_subclass_counts": actual_subclass_counts,
+        "bucket_counts": bucket_counts,
+        "manifest_verify": verification,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Outcomes -> frozen POOL-PROD-2000
+# ---------------------------------------------------------------------------
+
+
+_CLASS_ALIASES = {
+    "all_pass": "all_pass",
+    "allpass": "all_pass",
+    "pass_all": "all_pass",
+    "all_correct": "all_pass",
+    "all_fail": "all_fail",
+    "allfail": "all_fail",
+    "fail_all": "all_fail",
+    "all_wrong": "all_fail",
+    "mixed": "mixed",
+    "mixed_group": "mixed",
+    "kept": "mixed",
+    "kept_group": "mixed",
+    "dropped_5xx": "dropped_5xx",
+    "infra_5xx": "dropped_5xx",
+    "dropped": "dropped_5xx",
+    "failure": "dropped_5xx",
+    "failed": "dropped_5xx",
+    "5xx": "dropped_5xx",
+}
+
+
+def _normalize_class_name(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _parse_outcome_row(row: Mapping[str, Any], idx: int) -> dict[str, Any]:
+    if not isinstance(row, Mapping):
+        raise PoolBuildError(f"outcome[{idx}] is not a JSON object")
+    prompt_id = str(row.get("prompt_id", "") or "")
+    scenario = str(row.get("scenario", "") or "")
+    if not prompt_id:
+        raise PoolBuildError(f"outcome[{idx}] missing prompt_id")
+    if not scenario:
+        raise PoolBuildError(f"outcome[{idx}] missing scenario")
+    try:
+        task_idx = int(row.get("task_idx"))
+    except (TypeError, ValueError) as exc:
+        raise PoolBuildError(f"outcome[{idx}] invalid/missing task_idx: {row.get('task_idx')!r}") from exc
+
+    k_raw = None
+    for key in ("k_rollouts", "k4_total", "screen_valid", "total_rollouts"):
+        if row.get(key) is not None:
+            k_raw = row.get(key)
+            break
+    try:
+        k = int(k_raw) if k_raw is not None else None
+    except (TypeError, ValueError) as exc:
+        raise PoolBuildError(f"outcome[{idx}] invalid k_rollouts={k_raw!r}") from exc
+    if k != DEFAULT_K_ROLLOUTS:
+        raise PoolBuildError(
+            f"outcome[{idx}] prompt={prompt_id} k_rollouts={k_raw!r} != locked K={DEFAULT_K_ROLLOUTS}"
+        )
+
+    pass_raw = None
+    for key in ("pass_count", "k4_pass", "screen_pass"):
+        if row.get(key) is not None:
+            pass_raw = row.get(key)
+            break
+    if pass_raw is not None:
+        if isinstance(pass_raw, bool):
+            raise PoolBuildError(f"outcome[{idx}] invalid bool pass_count")
+        try:
+            pass_count = int(pass_raw)
+        except (TypeError, ValueError) as exc:
+            raise PoolBuildError(f"outcome[{idx}] invalid pass_count={pass_raw!r}") from exc
+        if not (0 <= pass_count <= DEFAULT_K_ROLLOUTS):
+            raise PoolBuildError(
+                f"outcome[{idx}] pass_count={pass_count} outside [0,{DEFAULT_K_ROLLOUTS}]"
+            )
+    else:
+        pass_count = None
+
+    declared_raw = None
+    for key in (
+        "candidate_class",
+        "candidate_status",
+        "candidate_outcome",
+        "group_class",
+        "group_status",
+        "group_outcome",
+        "outcome",
+        "status",
+        "classification",
+    ):
+        if row.get(key) is not None:
+            declared_raw = row.get(key)
+            break
+    declared = _normalize_class_name(declared_raw) if declared_raw is not None else ""
+    is_infra = bool(row.get("is_infra_5xx", False))
+    if is_infra:
+        declared = "dropped_5xx"
+
+    if declared:
+        if declared not in _CLASS_ALIASES:
+            raise PoolBuildError(f"outcome[{idx}] unknown candidate_class={declared_raw!r}")
+        cls = _CLASS_ALIASES[declared]
+    elif pass_count is not None:
+        if pass_count == 4:
+            cls = "all_pass"
+        elif pass_count == 0:
+            cls = "all_fail"
+        else:
+            cls = "mixed"
+    else:
+        raise PoolBuildError(
+            f"outcome[{idx}] unclassified: no candidate_class and no pass_count/k_rollouts"
+        )
+
+    if cls == "mixed":
+        if pass_count is None:
+            raise PoolBuildError(f"outcome[{idx}] prompt={prompt_id} mixed missing pass_count")
+        if not (0 < pass_count < DEFAULT_K_ROLLOUTS):
+            raise PoolBuildError(
+                f"outcome[{idx}] prompt={prompt_id} pseudo-mixed pass_count={pass_count}/{k} "
+                "violates 0 < pass_count < 4"
+            )
+    elif cls == "all_pass":
+        if pass_count is not None and pass_count != 4:
+            raise PoolBuildError(
+                f"outcome[{idx}] prompt={prompt_id} class=all_pass inconsistent pass_count={pass_count}"
+            )
+        pass_count = 4 if pass_count is None else pass_count
+    elif cls == "all_fail":
+        if pass_count is not None and pass_count != 0:
+            raise PoolBuildError(
+                f"outcome[{idx}] prompt={prompt_id} class=all_fail inconsistent pass_count={pass_count}"
+            )
+        pass_count = 0 if pass_count is None else pass_count
+    # dropped_5xx allows pass_count None or 0..4
+
+    mode_raw = None
+    for key in ("boundary_mode", "track_b_subclass", "boundary_subclass", "subclass"):
+        if row.get(key) is not None:
+            mode_raw = row.get(key)
+            break
+    mode = str(mode_raw or "normal")
+    if mode not in ("normal", *BOUNDARY_SUBCLASSES):
+        raise PoolBuildError(f"outcome[{idx}] invalid boundary_mode={mode_raw!r}")
+    if pass_count is not None and pass_count not in (0, 1, 2, 3, 4):
+        raise PoolBuildError(f"outcome[{idx}] invalid pass_count={pass_count}")
+
+    normalized = dict(row)
+    normalized["prompt_id"] = prompt_id
+    normalized["scenario"] = scenario
+    normalized["task_idx"] = task_idx
+    normalized["boundary_mode"] = mode
+    normalized["boundary_subclass"] = mode if mode != "normal" else None
+    normalized["track"] = "A" if mode == "normal" else "B"
+    normalized["k_rollouts"] = k
+    normalized["pass_count"] = pass_count
+    normalized["normalized_class"] = cls
+    normalized["candidate_class"] = cls
+    return normalized
+
+
+def _check_outcome_overlap(
+    rows: Sequence[Mapping[str, Any]],
+    unseen_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    unseen_sc = {str(r.get("scenario", "")) for r in unseen_rows}
+    unseen_sigs = {str(r.get("schema_sig", "")) for r in unseen_rows if r.get("schema_sig")}
+    unseen_norm = {normalize_task_text(r.get("task", "")) for r in unseen_rows if r.get("task")}
+    unseen_regex: set[tuple[str, ...]] = set()
+    unseen_ws: set[tuple[str, ...]] = set()
+    for r in unseen_rows:
+        text = r.get("task", "")
+        unseen_regex.update(ngram_shingles(word_tokens_regex_alnum(text)))
+        unseen_ws.update(ngram_shingles(word_tokens_whitespace(text)))
+
+    for idx, row in enumerate(rows):
+        sc = str(row.get("scenario", ""))
+        if sc in unseen_sc:
+            raise PoolBuildError(f"outcome[{idx}] unseen scenario leak: {sc}")
+        sig = str(row.get("schema_sig", "") or "")
+        if sig and sig in unseen_sigs:
+            raise PoolBuildError(f"outcome[{idx}] unseen schema_sig leak: {sig}")
+        task = str(row.get("task", "") or "")
+        if task:
+            if normalize_task_text(task) in unseen_norm:
+                raise PoolBuildError(f"outcome[{idx}] exact unseen task text leak")
+            rg = ngram_shingles(word_tokens_regex_alnum(task))
+            ws = ngram_shingles(word_tokens_whitespace(task))
+            if rg & unseen_regex:
+                raise PoolBuildError(f"outcome[{idx}] regex word-level 13-gram unseen overlap")
+            if ws & unseen_ws:
+                raise PoolBuildError(f"outcome[{idx}] whitespace word-level 13-gram unseen overlap")
+    # Also run the shared overlap_summary on rows that have task text.
+    rows_with_text = [dict(r) for r in rows if str(r.get("task", "") or "")]
+    if rows_with_text:
+        summary = overlap_summary(rows_with_text, unseen_rows)
+        if any(int(v) > 0 for v in summary.values()):
+            raise PoolBuildError(f"outcome unseen overlap detected: {summary}")
+    return {"zero_unseen_overlap_verified": True}
+
+
+def _select_mixed(
+    rows: Sequence[Mapping[str, Any]],
+    target: int,
+    *,
+    seed: int,
+    label: str,
+) -> list[Mapping[str, Any]]:
+    if len(rows) < target:
+        raise PoolBuildError(
+            f"insufficient mixed outcomes for {label}: have {len(rows)}, need {target}"
+        )
+    ranked = sorted(
+        rows,
+        key=lambda r: (
+            hashlib.sha256(f"{seed}:{r['prompt_id']}".encode("utf-8")).hexdigest(),
+            str(r["prompt_id"]),
+        ),
+    )
+    return ranked[:target]
+
+
+def build_from_outcomes(
+    outcomes_path: str | Path,
+    out_dir: str | Path,
+    *,
+    train_csv: str | Path | None = None,
+    unseen_csv: str | Path | None = None,
+    seed: int = BOUNDARY_SEED,
+    target_pool_size: int = DEFAULT_TARGET_POOL_SIZE,
+    boundary_share: float = DEFAULT_BOUNDARY_SHARE,
+    max_num_tools_std: int = STD_MAX_NUM_TOOLS,
+    verify_frozen_sha: bool = True,
+    require_exact_counts: bool = True,
+) -> dict[str, Any]:
+    outcomes_p = Path(outcomes_path)
+    if not outcomes_p.exists():
+        raise PoolBuildError(f"outcomes file not found: {outcomes_p}")
+    kwargs: dict[str, Any] = {
+        "verify_frozen_sha": verify_frozen_sha,
+        "require_exact_counts": require_exact_counts,
+    }
+    if train_csv is not None:
+        kwargs["train_csv"] = train_csv
+    if unseen_csv is not None:
+        kwargs["unseen_csv"] = unseen_csv
+    clean_rows, quarantined, unseen_rows = load_clean_training_rows(**kwargs)
+    from .env_adapter import FROZEN_DIR
+
+    train_path_eff = Path(train_csv) if train_csv is not None else FROZEN_DIR / "awm_train_candidates.csv"
+    unseen_path_eff = Path(unseen_csv) if unseen_csv is not None else FROZEN_DIR / "awm_unseen_250.csv"
+    source_sha = sha256_file(train_path_eff)
+    unseen_sha = sha256_file(unseen_path_eff)
+    unseen_envs = {str(r.get("scenario")) for r in unseen_rows}
+    train_envs = {str(r.get("scenario")) for r in clean_rows}
+
+    raw_outcomes: list[dict[str, Any]] = []
+    with outcomes_p.open(encoding="utf-8") as f:
+        for line_no, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise PoolBuildError(f"invalid JSON at outcomes line {line_no}: {exc}") from exc
+            if not isinstance(obj, dict):
+                raise PoolBuildError(f"outcomes line {line_no} is not a JSON object")
+            raw_outcomes.append(obj)
+    if not raw_outcomes:
+        raise PoolBuildError("outcomes file is empty")
+
+    normalized_outcomes = [_parse_outcome_row(row, i) for i, row in enumerate(raw_outcomes)]
+    if len({r["prompt_id"] for r in normalized_outcomes}) != len(normalized_outcomes):
+        raise PoolBuildError("duplicate prompt_id in outcomes")
+    # Validate every input candidate belongs to the 735 training environments and does not leak unseen.
+    for idx, row in enumerate(normalized_outcomes):
+        if row["scenario"] not in train_envs:
+            raise PoolBuildError(
+                f"outcome[{idx}] scenario {row['scenario']!r} not in 735 clean training "
+                "environments (unseen leak rejected)"
+            )
+        if row["boundary_mode"] != "normal" and row["boundary_mode"] not in BOUNDARY_SUBCLASSES:
+            raise PoolBuildError(f"outcome[{idx}] invalid boundary_mode={row['boundary_mode']!r}")
+    _check_outcome_overlap(normalized_outcomes, unseen_rows)
+
+    counts = {"all_pass": 0, "all_fail": 0, "mixed": 0, "dropped_5xx": 0, "unclassified": 0}
+    for row in normalized_outcomes:
+        counts[row["normalized_class"]] += 1
+    accounted = counts["all_pass"] + counts["all_fail"] + counts["mixed"] + counts["dropped_5xx"]
+    if accounted != len(normalized_outcomes) or counts["unclassified"] != 0:
+        raise PoolBuildError(
+            f"candidate accounting failed: {counts} total_input={len(normalized_outcomes)}"
+        )
+
+    target_pool_size = int(target_pool_size)
+    boundary_share = float(boundary_share)
+    if target_pool_size <= 0:
+        raise PoolBuildError("target_pool_size must be positive")
+    if not (BOUNDARY_SHARE_RANGE[0] <= boundary_share <= BOUNDARY_SHARE_RANGE[1]):
+        raise PoolBuildError(
+            f"boundary_share={boundary_share} outside locked range {BOUNDARY_SHARE_RANGE}"
+        )
+    target_boundary = int(round(target_pool_size * boundary_share))
+    if target_boundary < 3:
+        raise PoolBuildError("target boundary count must be >= 3 to cover all 3 subclasses")
+    subclass_targets = balanced_subclass_counts(target_boundary, seed=seed)
+    target_boundary = sum(subclass_targets.values())
+    target_normal = target_pool_size - target_boundary
+    if target_normal <= 0:
+        raise PoolBuildError("target_normal must be positive")
+
+    mixed_by_mode: dict[str, list[Mapping[str, Any]]] = {"normal": [], **{s: [] for s in BOUNDARY_SUBCLASSES}}
+    for row in normalized_outcomes:
+        if row["normalized_class"] != "mixed":
+            continue
+        mixed_by_mode[row["boundary_mode"]].append(row)
+
+    selected_normal = _select_mixed(
+        mixed_by_mode["normal"], target_normal, seed=seed, label="normal"
+    )
+    selected_boundary: list[Mapping[str, Any]] = []
+    for subclass in BOUNDARY_SUBCLASSES:
+        selected_boundary.extend(
+            _select_mixed(
+                mixed_by_mode[subclass],
+                subclass_targets[subclass],
+                seed=seed + 1,
+                label=subclass,
+            )
+        )
+    selected = list(selected_normal) + list(selected_boundary)
+    if len(selected) != target_pool_size:
+        raise PoolBuildError(
+            f"selected pool size {len(selected)} != target {target_pool_size}"
+        )
+    selected.sort(key=lambda r: str(r["prompt_id"]))
+
+    # Strict composition checks (fail closed).
+    boundary_rows = [r for r in selected if r["boundary_mode"] != "normal"]
+    normal_rows = [r for r in selected if r["boundary_mode"] == "normal"]
+    boundary_total = len(boundary_rows)
+    actual_share = boundary_total / len(selected)
+    if not (BOUNDARY_SHARE_RANGE[0] <= actual_share <= BOUNDARY_SHARE_RANGE[1]):
+        raise PoolBuildError(
+            f"boundary share {actual_share:.6f} outside [{BOUNDARY_SHARE_RANGE[0]}, {BOUNDARY_SHARE_RANGE[1]}]"
+        )
+    subclass_counts = {
+        name: sum(1 for r in boundary_rows if r["boundary_mode"] == name)
+        for name in BOUNDARY_SUBCLASSES
+    }
+    if any(v <= 0 for v in subclass_counts.values()):
+        raise PoolBuildError(f"boundary subclass missing: {subclass_counts}")
+    for name, value in subclass_counts.items():
+        frac = value / boundary_total
+        if not (SUBCLASS_FRACTION_RANGE[0] <= frac <= SUBCLASS_FRACTION_RANGE[1]):
+            raise PoolBuildError(
+                f"boundary subclass {name} fraction {frac:.4f} outside {SUBCLASS_FRACTION_RANGE}: "
+                f"{subclass_counts}"
+            )
+
+    # Build verl-friendly pool prompt rows.
+    pool_meta_pre: dict[str, Any] = {
+        "source_csv_sha256": source_sha,
+        "zero_unseen_overlap_verified": True,
+        "k_rollouts": DEFAULT_K_ROLLOUTS,
+    }
+    pool_rows: list[dict[str, Any]] = []
+    for row in selected:
+        num_tools = int(row.get("num_tools") or 0)
+        bucket = row.get("bucket") or assign_bucket(num_tools, max_std=max_num_tools_std)
+        mode = str(row["boundary_mode"])
+        boundary_subclass = mode if mode != "normal" else None
+        extra = dict(row.get("extra_info") if isinstance(row.get("extra_info"), dict) else {})
+        extra.update(
+            {
+                "prompt_id": row["prompt_id"],
+                "scenario": row["scenario"],
+                "task_idx": row["task_idx"],
+                "boundary_mode": mode,
+                "boundary_subclass": boundary_subclass,
+                "track": "A" if mode == "normal" else "B",
+                "candidate_class": "mixed",
+                "pass_count": row["pass_count"],
+                "k_rollouts": DEFAULT_K_ROLLOUTS,
+                "bucket": bucket,
+                "schema_sig": str(row.get("schema_sig", "")),
+                "source_csv_sha256": source_sha,
+                "seed": int(seed),
+            }
+        )
+        task = str(row.get("task", "") or "")
+        if not task:
+            raise PoolBuildError(f"selected outcome {row['prompt_id']} missing task text")
+        pool_row = {
+            "prompt_id": row["prompt_id"],
+            "scenario": row["scenario"],
+            "task_idx": int(row["task_idx"]),
+            "task": task,
+            "schema_sig": str(row.get("schema_sig", "")),
+            "num_tables": int(row.get("num_tables") or 0),
+            "num_tools": num_tools,
+            "boundary_mode": mode,
+            "boundary_subclass": boundary_subclass,
+            "track": "A" if mode == "normal" else "B",
+            "boundary_spec": row.get("boundary_spec") or {},
+            "bucket": bucket,
+            "candidate_class": "mixed",
+            "pass_count": int(row["pass_count"]),
+            "k_rollouts": DEFAULT_K_ROLLOUTS,
+            "seed": int(seed),
+            "source_csv_sha256": source_sha,
+            "prompt": [{"role": "user", "content": task}],
+            "data_source": "awm",
+            "agent_name": "awm_mcp_agent",
+            "reward_model": {
+                "ground_truth": {"scenario": row["scenario"], "task_idx": int(row["task_idx"])}
+            },
+            "extra_info": extra,
+        }
+        pool_rows.append(pool_row)
+
+    # Final unseen overlap audit on the actual frozen pool rows.
+    try:
+        final_overlap = assert_zero_unseen_overlap(pool_rows, unseen_rows, label="POOL-PROD-2000")
+    except BoundaryGenError as exc:
+        raise PoolBuildError(str(exc)) from exc
+
+    validation = validate_prod_pool_composition(
+        pool_rows,
+        min_per_subclass=1,
+        unseen_envs=unseen_envs,
+        pool_meta=pool_meta_pre,
+        expected_k=DEFAULT_K_ROLLOUTS,
+    )
+    if not validation.get("ok"):
+        raise PoolBuildError(f"validate_prod_pool_composition failed: {validation.get('errors')}")
+    # Also require exact pool size 2000 by default contract.
+    if len(pool_rows) != target_pool_size:
+        raise PoolBuildError(f"pool size mismatch: {len(pool_rows)} != {target_pool_size}")
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    pool_jsonl_path = out_path / "pool_prod_2000.jsonl"
+    with pool_jsonl_path.open("w", encoding="utf-8", newline="\n") as f:
+        for row in pool_rows:
+            f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+    pool_sha256 = sha256_file(pool_jsonl_path)
+
+    all_outcomes_path = out_path / "all_candidate_outcomes.jsonl"
+    with all_outcomes_path.open("w", encoding="utf-8", newline="\n") as f:
+        for row in normalized_outcomes:
+            f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+
+    bucket_counts = {
+        BUCKET_STD: sum(1 for r in pool_rows if r["bucket"] == BUCKET_STD),
+        BUCKET_HEAVY: sum(1 for r in pool_rows if r["bucket"] == BUCKET_HEAVY),
+    }
+    prov = collect_git_provenance()
+    pool_meta: dict[str, Any] = {
+        "schema_version": "pool_prod_2000_meta_v1",
+        "pool_id": "POOL-PROD-2000",
+        "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "git_head": prov["git_head"],
+        "git_head_short": prov["git_head_short"],
+        "git_dirty": prov["git_dirty"],
+        "git_error": prov["git_error"],
+        "source_csv": str(train_path_eff),
+        "source_csv_sha256": source_sha,
+        "unseen_csv": str(unseen_path_eff),
+        "unseen_csv_sha256": unseen_sha,
+        "zero_unseen_overlap_verified": True,
+        "quarantined_rows": len(quarantined),
+        "effective_source_rows": len(clean_rows),
+        "k_rollouts": DEFAULT_K_ROLLOUTS,
+        "seed": int(seed),
+        "target_pool_size": target_pool_size,
+        "pool_size": len(pool_rows),
+        "normal_count": len(normal_rows),
+        "boundary_count": boundary_total,
+        "boundary_share": actual_share,
+        "boundary_subclass_counts": subclass_counts,
+        "bucket_counts": bucket_counts,
+        "bucket_heavy_fraction": bucket_counts[BUCKET_HEAVY] / len(pool_rows) if pool_rows else 0.0,
+        "candidate_accounting": {
+            "total_candidates": len(normalized_outcomes),
+            **counts,
+            "accounted": accounted,
+            "all_candidates_retained": len(normalized_outcomes),
+        },
+        "pool_sha256": pool_sha256,
+        "all_candidate_outcomes_sha256": sha256_file(all_outcomes_path),
+        "validation": {
+            "validate_prod_pool_composition_ok": validation.get("ok"),
+            "valid": validation.get("valid"),
+            "subclass_counts": validation.get("subclass_counts"),
+            "mixed_prompt_checks": validation.get("mixed_prompt_checks"),
+            "errors": validation.get("errors"),
+            "boundary_share_range": list(BOUNDARY_SHARE_RANGE),
+            "subclass_fraction_range": list(SUBCLASS_FRACTION_RANGE),
+        },
+        "zero_unseen_overlap_audit": {
+            **final_overlap,
+            "scenario_overlap": 0,
+            "schema_sig_overlap": 0,
+            "exact_normalized_task_overlap": 0,
+            "word_level_13gram_overlap_regex_alnum": 0,
+            "word_level_13gram_overlap_whitespace": 0,
+        },
+        "source_csv_effective_sha256": source_sha,
+        "quarantined_tasks_excluded": len(quarantined),
+    }
+
+    pool_json_path = out_path / "pool_prod_2000.json"
+    pool_json_payload = {
+        "schema_version": "pool_prod_2000_v1",
+        "pool_id": "POOL-PROD-2000",
+        "prompts": pool_rows,
+        "pool_sha256": pool_sha256,
+        "source_csv_sha256": source_sha,
+        "unseen_csv_sha256": unseen_sha,
+        "zero_unseen_overlap_verified": True,
+        "quarantined_rows": len(quarantined),
+        "effective_source_rows": len(clean_rows),
+        "k_rollouts": DEFAULT_K_ROLLOUTS,
+        "counts": {
+            "total": len(pool_rows),
+            "normal": len(normal_rows),
+            "boundary": boundary_total,
+            "boundary_subclasses": subclass_counts,
+            "buckets": bucket_counts,
+        },
+        "candidate_accounting": pool_meta["candidate_accounting"],
+        "git_head": prov["git_head"],
+        "git_dirty": prov["git_dirty"],
+    }
+    pool_json_path.write_text(
+        json.dumps(pool_json_payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    pool_meta_path = out_path / "pool_meta.json"
+    pool_meta_path.write_text(
+        json.dumps(pool_meta, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    manifest_path = write_sha256_manifest(out_path)
+    verification = verify_sha256_manifest(manifest_path)
+    if not verification.get("ok"):
+        raise PoolBuildError(f"pool manifest verification failed: {verification}")
+    return {
+        "ok": True,
+        "out_dir": str(out_path),
+        "pool_json": str(pool_json_path),
+        "pool_jsonl": str(pool_jsonl_path),
+        "pool_jsonl_sha256": pool_sha256,
+        "all_candidate_outcomes": str(all_outcomes_path),
+        "pool_meta_path": str(pool_meta_path),
+        "pool_meta_sha256": sha256_file(pool_meta_path),
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": sha256_file(manifest_path),
+        "pool_size": len(pool_rows),
+        "normal_count": len(normal_rows),
+        "boundary_count": boundary_total,
+        "boundary_share": actual_share,
+        "boundary_subclass_counts": subclass_counts,
+        "bucket_counts": bucket_counts,
+        "candidate_accounting": pool_meta["candidate_accounting"],
+        "validation_ok": validation.get("ok"),
+        "manifest_verify": verification,
+    }
