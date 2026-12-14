@@ -43,6 +43,9 @@
 | `EV-LOCAL-PROBES` | `docs/audit/EXP-2026-12-14-async-drift-sweep.md` | 10,754 | `3d0902fca6ae15a2b59e9ca3d3e6b108e09038de48838b06c2250c0f114220e1` | WTC/TIS 精确期望漂移扫描报告 |
 | `EV-LOCAL-PROBES` | `docs/audit/exp_async_drift_2026-12-14.json` | 32,418 | `337ac6750a763d4df9d80e576b9997da80b647a74764b1a2978b4f0f7c18b7a6` | 漂移扫描 K=63 原始 JSON |
 | `EV-LOCAL-PROBES` | `docs/audit/bf16_merge_ulp_2026-12-14.json` | 23,503 | `d295abc6fbaadca09ee7fa861075426b8c963b4c52dd878f3009e335cba3a79c` | 合成权重级 bf16 merge ULP 探针 JSON |
+| `EV-GATE5B-LOCAL-E2E` | `docs/impl_notes/runs/gate5b_local_e2e/evidence/trajectories.jsonl` | 31,225 | `5b0780d342106c01e72fdf4ceccb6d1b10b78dc135ae1ca9359e159ec1da7438` | R1 本地真实 TCP HTTP+SQLite E2E（4 轨：`+1.0/-1.0/+0.5`/HTTP 503，真 `<tools>` 进模板、非空 `tool_records`、`gvpo_taca` 生效、0 shm 泄漏；`local_http_sqlite_harness_not_official_openenv`，官方 `OpenEnv@be4c714` 待 Colab `--mode live_openenv`） |
+| `EV-GATE5B-LOCAL-E2E` | `docs/impl_notes/runs/gate5b_local_e2e/evidence/e2e_report.json` | 6,580 | `641e5b6849a2ad43e6382cb309cd6cd04a3fe7560b08f466b3c0d835eb677cf3` | R1 本地 E2E 汇总报告（18/18 checks 通过，含 `official_openenv_local_check.available=false` 如实披露） |
+| `EV-GATE5B-LOCAL-E2E` | `docs/impl_notes/runs/gate5b_local_e2e/evidence/MANIFEST.sha256` | 167 | `e6fedda7c79465398688fbbf19afe8936463a6ce3326feb4d454696241d2342e` | R1 本地 E2E 校验清单（`verify_sha256_manifest` 通过） |
 
 ---
 
