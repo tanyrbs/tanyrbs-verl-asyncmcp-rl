@@ -7,10 +7,10 @@
 ## 今天必须知道（5 条）
 
 1. **文档已收口为单一真相源**：全仓运行状态只在 [RUN_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/RUN_REGISTRY.md)，数据池血缘在 [POOL_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/POOL_REGISTRY.md)，结论效力在 [CLAIM_LEDGER.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/CLAIM_LEDGER.md)，裁决在 [DECISIONS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/DECISIONS.md)，SHA 清单在 [EVIDENCE_MANIFEST.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/EVIDENCE_MANIFEST.md)。
-2. **Phase 0 原始证据已拉齐且验签**：Drive 镜像与 Arm 1 / Arm 2b 全部原始 `metrics/meta/pool/t0` 已本地留存并核验 SHA，冻结 CSV 验签通过（`CLM-018`）；此前多项误判已按真实数据修正（`v2_cont` 非全程冻结、`POOL-K4-V2-35` 非 fallback、`B_exec` 被大样本推翻），完整复盘见 [PHASE0_FINDINGS_2026-12-14.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/PHASE0_FINDINGS_2026-12-14.md)。
+2. **Phase 0 原始证据与冻结数据已入库（`01a13c7`）**：Drive 镜像、Arm 1 / Arm 2b 原始日志与 `data/frozen/` 两份 CSV 均已本地验签落盘（`CLM-018`、`CLM-021`、`CLM-022`），完整复盘见 [PHASE0_FINDINGS_2026-12-14.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/PHASE0_FINDINGS_2026-12-14.md)。
 3. **Phase 0 不能支撑任何算法胜负**：所有 custom orchestrator run 均为低滞后且起点/配方失配（`CLM-012`、`CLM-014`），`Gate 5b` 尚未通过（`CLM-003`），**AutoDL 80 步仍为 No-Go**（`CLM-020`）。
 4. **执行框架已锁定为真 `verl`（`DEC-004`）**：用户拍板停止 custom orchestrator，下一步实验全面切换真 `verl@9cd40aa v1 + Ray + TransferQueue`。
-5. **1 项待用户拍板**：`DEC-001`（主矩阵统一起点选 `Arm 0 (SFT)` 还是 `Base W0`），见 [DECISIONS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/DECISIONS.md)。
+5. **顶层计划与起点已锁定（`DEC-001` / `DEC-007`）**：主矩阵统一起点锁定为 `Arm 0` 轻度 SFT（须过熵与 `BFCL` 门禁，余量补 `Arm 0-RL` Zero-SFT 对照），movement gate 统一 3 步，`docs/reviews/` 降为只读历史；六步总路线图见 [00_THESIS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/00_THESIS.md) §5。
 
 ---
 
@@ -18,7 +18,7 @@
 
 1. **合入真 `verl` 代码骨架并过单卡 1-step（`verl_gate5b_1step`）**：由 DS 按 [TASK-gate5b.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/TASK-gate5b.md) 交付 `src/patches/configs/tests/CHANGESET` 并经 anti 审查通过后，跑通真 `verl v1 + Ray + TQ` 单卡 1-step（4 项 P0 工程雷 + 5xx `failure_keys` 全绿）。
 2. **过真 `verl` 3-step movement gate（`verl_movement_gate_3step`）**：带 10×/100× 阳性对照实测部署权重与 logp 移动；若 bf16 merge 压制更新，按 `DEC-003` 先修精度路径、不先加 `lr`。
-3. **过关后再启真 `verl` 单卡短跑与 Base 基线评测**：完成 `baseline_eval_base_w0`（`AWM-Unseen Avg@4` + `BFCL v4` Path B `≥32K`）与 `data/frozen/` 本地落盘，并按 `DEC-001` 裁决推进后续生产池与多臂排期。
+3. **过关后再启基线评测、`Arm 0` 制备与真 `verl` 高滞后短跑**：完成 `Base` 评测、轻度 `Arm 0 (SFT)` 制备/门禁验收、冻结生产池与真 `verl` 高滞后短跑（`DEC-001` 不阻塞前两步）。
 
 ---
 

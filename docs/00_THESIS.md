@@ -54,3 +54,18 @@
 | **训练熔断红线** | Step 10 后在扣除冷启动 `kl_0` 的 `k3_kl` 与 `D_KL(p^S\|\|q)` 安全区内持续有效更新 | 连续 3 步触灾难硬杀（`k3_kl > 0.25` 或 `D_KL(p^S\|\|q) > 0.20` 或 `NaN/Inf` 或 TIS 触顶 `>35%` 或 `sc_train_head_mass < 0.80`）或联动崩塌杀（`k3_kl > 0.10` 且奖回撤 `>30%` / 格式 `<70%` / 熵异常 / 探针跌 `>5 pp`） |
 | **工程放行判据** | AutoDL 4 项 GO 门全绿（`Gate 5b` 两阶段 + `Gate 7` 本地 CSV 核验 + 10 步真实步时 + 终测协议锁定） | 任一门未绿即 **AutoDL 80 步 No-Go** |
 | **归因与简历红线** | 仅引用 [CLAIM_LEDGER.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/CLAIM_LEDGER.md) 中 `verified` 的硬数字与对照臂 | 严禁把 smoke、Phase 0 单卡短跑、non-parity 诊断或未跑的 `Arm 3C` 归因写进 headline 或简历 |
+
+---
+
+## 5. 端到端六步执行路线图（顶层计划）
+
+> 遵循 `DEC-001`（`Arm 0` 轻度 SFT 统一起点）、`DEC-002`/`DEC-007`（3 步 movement gate）、`DEC-003`（精度优先于 `lr`）、`DEC-004`（全面切换真 `verl@9cd40aa v1 + Ray + TQ`）；详细验收合同见 [TASK-gate5b.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/TASK-gate5b.md) 与 [TASK-matrix.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/TASK-matrix.md)。
+
+| 阶段 | 核心工作 | 算力 | 硬放行门槛（不过不进下一步） |
+| :---: | :--- | :---: | :--- |
+| **Step 1** | **DS 交付真 `verl` 代码骨架**（`PLAN-gate5b-verl.md`、双 YAML、`src/` 插件与 KL 钩子、`patches/verl_9cd40aa_gate5b.patch`、脚本、`tests/ds_audit/gate5b_smoke.py`、`CHANGESET-gate5b.md`） | 0 GPU | 本地 `pytest tests/ds_audit/` 全绿 + anti 审 `TASK + CHANGESET + 关键 hunk` 出具 `approve` |
+| **Step 2** | **真 `verl` 单卡 1-step 集成门禁**（`verl_gate5b_1step`：`verl v1 + Ray + TQ + vllm==0.35.0` `2×2` 1-step + 人为注入 5xx） | 1×GPU (~20m) | 退出码 `0`；4 项 P0 工程雷全绿（`top_k=63` 零覆写、64 槽零重复、`sc_support_aligned==1.0`、`lora_alpha==32`）；`r_task` 过 `agent_loop_tq.py:231` 且 5xx 进 `failure_keys`；`/dev/shm` 零泄漏 |
+| **Step 3** | **真 `verl` 3 步 Movement Gate**（`verl_movement_gate_3step`：合同 `lr=1e-5` 跑 3 步 + 10×/100× 阳性对照，比对 `bf16`/`fp32` merge 及必要时原生 LoRA 路径） | 1×GPU (~30m) | 阳性对照显著通过；真实 3 步部署权重 `changed_frac ≥ 5%` 且固定 prompt logp 偏移显著高于底噪；不达标按 `DEC-003` 先定型精度路径，不先抬 `lr` |
+| **Step 4** | **基线评测 + `Arm 0 (SFT)` 制备与筛池 + 真 `verl` 高滞后短跑**：① 测 `Base`（`AWM Avg@4` + `BFCL v4` Path B `≥32K`）；② 清洗 735 训练环境构造轻度 `Arm 0` 并测基线分；③ 基于 `Arm 0` 跑 `K=4` 冻结生产池并大样本（`≥2,000` 轨迹）整群 Bootstrap 敲定 `B_exec`（`DEC-006`）；④ 单卡真 `verl` 高滞后（`a≈8–14, G=8`）10–15 步短跑与 `Arm 2a` `β₀` 标定 | 1×GPU (0 AutoDL 租金) | `Base`/`Arm 0` 分数带 SHA 落盘；`Arm 0` 过 `lora_alpha==32`、`entropy ≥ 0.12`、`BFCL` 退化 `≤ 1.5 pp`；生产池 SHA 冻结；高滞后短跑零崩塌 |
+| **Step 5** | **AutoDL `4×RTX 4090` 生产矩阵（`≤ 140 GPU-h`）**：`Gate 5b-AutoDL` + 10 步步时 → 统一 `Arm 0` 起步 80 步（`Arm 2b` → `Arm 1` → `Arm 2a`）→ 全量终测 + 20 步 `colocate_async` 探针 → 余量优先补 `Arm 0-RL (Zero-SFT)` 与 `Arm 3C (Flat Dr.GRPO)` | 4×4090 (`≤ 140 GPU-h`) | 4 卡峰值显存 `<18.5 GiB`、步时 `≤0.30 GPU-h`（超线按 `TASK-matrix` §3 降级）；完成 80 环境整群 Bootstrap + `BFCL` 3 次均值 |
+| **Step 6** | **证据收官与简历/论文口径对齐**：全部终测数字按 `path + SHA256` 登记 `CLAIM_LEDGER`（`verified`），替换全部占位分 | 0 GPU | 对外呈现的每一项指标与消融均具备仓库可复核 SHA256 证据 |
