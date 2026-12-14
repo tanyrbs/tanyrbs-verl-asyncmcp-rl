@@ -443,7 +443,7 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 **Commit SHAs**:
 - `M0b_sha`: `f3e9cd0fbcb59fe93d2c6e6407965d0cd4d26ae4`
 - `M1_sha`: `639c0f8f0f69d6444ac542a769a5d87614403bf9`
-- `M2_sha`: `<recorded in the follow-up docs commit that updates this line with git rev-parse HEAD; commit message: feat(gate5b): add real HTTP+SQLite OpenEnv E2E 1-task harness and evidence>`
+- `M2_sha`: `5122b432b06510c4060150a7cc917d4c7e55ec48`
 
 **Verification (verbatim)**:
 - `python -m pytest tests/ds_audit/ -v` -> `61 passed in 76.35s (0:01:16)`
