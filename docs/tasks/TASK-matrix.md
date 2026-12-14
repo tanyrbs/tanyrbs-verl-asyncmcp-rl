@@ -1,6 +1,6 @@
 # TASK-matrix — 实验矩阵与生产执行合同
 
-> Owner / Approver: **anti** | Updated: 2026-12-14  
+> Owner / Approver: **anti** | Updated: 2026-12-15  
 > Role: **矩阵合同**（只写实验设计、算法公式、预算与降级规则、预注册评测/止损合同；实时进度与历史 run 指标一律查 [RUN_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/RUN_REGISTRY.md)、[POOL_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/POOL_REGISTRY.md) 与 [CLAIM_LEDGER.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/CLAIM_LEDGER.md)）  
 > Governing Authority: [00_THESIS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/00_THESIS.md) | [01_CONTRACT.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/01_CONTRACT.md) | [DECISIONS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/DECISIONS.md)
 
@@ -41,7 +41,7 @@
 
 ## 3. AutoDL `4×4090` 生产矩阵与强制降级顺位（硬上限 `≤ 140 GPU-h`）
 
-> 以下起点栏标 `DEC-001`（当前默认 `Arm 0`，待用户最终确认）；当前全部生产臂为 **NO-GO**（见 [RUN_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/RUN_REGISTRY.md)）。
+> 以下起点栏按 `DEC-001` 锁定为 `Arm 0`（轻度原生 Hermes SFT）；当前全部生产臂为 **NO-GO**（见 [RUN_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/RUN_REGISTRY.md)）。
 
 | Phase | 顺序 & Run ID | 起点 | 配方（统一 `16×8`, `top_k=63`, `a≈8–14`） | 步数 | 估算 GPU-h |
 | :---: | :--- | :--- | :--- | :---: | :---: |
@@ -63,18 +63,18 @@
 ## 4. 预注册评测、统计判据与早停止损合同
 
 - **评测协议与胜负判据**：统一见 [00_THESIS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/00_THESIS.md) §3–§4 与 [01_CONTRACT.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/01_CONTRACT.md) §4。
-- **双级早停止损线（Step 10 后连续 3 步触发且单次调参 5 步无法恢复即熔断）**：
-  - **灾难硬杀**：扣除 `kl_0` 的 `k3_kl > 0.25` **或** `D_KL(p^S||q) > 0.20` **或** `NaN/Inf` **或** TIS 触顶 `> 35%` **或** `sc_train_head_mass < 0.80`；
-  - **联动崩塌杀**：`k3_kl > 0.10` **且** 伴随 5 步滑窗奖回撤 `> 30%` / 工具格式 `< 70%` / `actor/entropy < 0.05` 或 `> 2.0×` 基线 / Step-20 快速 50 题拒答探针跌 `> 5.0 pp`（或误拒率 `> 3.0%`）；
-  - **防误杀护栏**：仅 `k3_kl ∈ [0.10, 0.25]` 但奖励健康爬坡与格式正常时标黄放行。
-- **统计分母铁律**：全表分报 active 行（剔除 `skipped_degenerate`）与 Track A/B 分母，同表输出 `k3_kl_raw / kl_0 / k3_kl_adj / D_KL(p^S||q)`。
+- **两层早停止损线（`DEC-008`）**：
+  - **Tier 1 全程灾难杀（Step 1 起生效）**：`NaN/Inf` **或** `k3_kl_raw > 1.0` **或** `sc_train_head_mass < 0.80`（即时报警/止损，杜绝早期单 token 尖峰漏检）；
+  - **Tier 2 稳态漂移杀（Step 10 后连续 3 步触发且单次调参 5 步无法恢复即熔断）**：扣除 `kl_0`（`median` 主基线）的 `k3_kl_adj > 0.25` **或** `D_KL(p^S||q) > 0.20` **或** TIS 触顶 `> 35%` **或**联动崩塌杀（`k3_kl_adj > 0.10` 且伴随 5 步滑窗奖回撤 `> 30%` / 工具格式 `< 70%` / `actor/entropy < 0.05` 或 `> 2.0×` 固定 probe `ent_0` / Step-20 快速 50 题拒答探针跌 `> 5.0 pp` 或误拒率 `> 3.0%`）；
+  - **防误杀护栏**：仅 `k3_kl_adj ∈ [0.10, 0.25]` 但奖励健康爬坡与格式正常时标黄放行。
+- **统计分母与可复算铁律（`DEC-008`）**：全表分报 active 行（剔除 `skipped_degenerate`）与 Track A/B 分模式 `kept_groups`（含边界三子类），同表输出 `k3_kl_raw / k3_kl_p95 / k3_kl_max / ratio_max / kl_0(median) / k3_kl_adj / D_KL(p^S||q)`、`ERROR_CLASSIFIER_VERSION` 与 `staleness_age` 分位数；Step 4 `T0` 复核须留存轨迹级 JSONL + SHA256。
 
 ---
 
 ## 5. 开跑 AutoDL 前置条件（全部须绿灯）
 
-- [ ] `DEC-001` 起点已获用户拍板；
+- [x] `DEC-001` 起点已获用户拍板（锁定轻度 `Arm 0`）；
 - [ ] [TASK-gate5b.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/tasks/TASK-gate5b.md) Stage A（真 `verl v1` 1-step + 3-step movement gate + 遥测/评测通路）全部绿灯；
-- [ ] `data/frozen/` 两份 CSV 与 `POOL-PROD-2000` 完成本地落盘及 SHA256 核验；
-- [ ] `baseline_eval_base_w0`（及若选用的 `Arm 0`）完成基线评测；
-- [ ] 上 AutoDL 后先过 Stage B（`Gate 5b-AutoDL` + 10 步真实步时门禁）并由 `REVIEW-gate5b.md` `approve`。
+- [ ] `data/frozen/` 两份 CSV 与 `POOL-PROD-2000` 完成本地落盘及 SHA256 核验（基于 `DEC-010` 隔离后 `6,104` 有效洁净源，含 `DEC-008`/`DEC-010` 三子类均衡含 `param_missing`、含完整 tool schema 的 tokenizer 长度审计与 `num_tools` 策略、全候选 outcome、`T0` 轨迹级 JSONL、异步生产 overlay 与高滞后 `staleness_age` 分布验收）；
+- [ ] `baseline_eval_base_w0`（及 `Arm 0`）完成基线评测；
+- [ ] 上 AutoDL 后先过 Stage B（`Gate 5b-AutoDL` + 10 步真实步时门禁），落盘 `docs/audit/gate5b.md` 并在 `docs/DECISIONS.md` / `docs/CLAIM_LEDGER.md` 登记 `approve`（遵循 `DEC-007`/`DEC-008`）。

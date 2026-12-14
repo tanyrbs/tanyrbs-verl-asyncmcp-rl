@@ -1,7 +1,7 @@
 # EVIDENCE_MANIFEST — 本地原始证据与 Drive 镜像 SHA 总清单
 
 > Owner: **anti**  
-> Last Updated: 2026-12-14  
+> Last Updated: 2026-12-15  
 > Rule: 本清单为全仓 `evidence_id` 到本地文件路径与 SHA256 的唯一权威映射；任何未入本清单的数字默认 `UNVERIFIED`。**原始证据绝不删除**。
 
 ---
@@ -10,13 +10,18 @@
 
 - **拉取记录（原始，保留）**：[drive_download_log.json](file:///D:/00_project/AsyncMCP-RL-v2/docs/impl_notes/runs/arm2b/evidence/drive_download_log.json) — SHA256 `144d2f995132d04c9eab8e389b2fe662c101ad207d25e9e903030eb8698ffe7f`
 - **拉取脚本（只读 `orca drive`）**：[drive_mirror_download.py](file:///D:/00_project/AsyncMCP-RL-v2/docs/impl_notes/runs/arm2b/evidence/drive_mirror_download.py) — SHA256 `dd0a94728dc961e78531dfedcf23c48fab1809986db606ec472e53d9f5ca10af`
-- **原始拉取规模**：`166 files / 3,934,539 bytes (3.93 MiB)`，`failed = 0`，覆盖 `colab_validation/`、`artifacts/`、`audit_logs/`、`scripts/` 四个 Drive 根目录。
+- **原始拉取规模**：`166 files / 3,934,539 bytes (3.93 MB / 3.75 MiB)`，`failed = 0`，覆盖 `colab_validation/`、`artifacts/`、`audit_logs/`、`scripts/` 四个 Drive 根目录。
 - **噪声清理与重算 Manifest（2026-12-14）**：删除 `drive_mirror/colab_validation/arm2b_rsc_gvpo_v2_cont/harness/__pycache__/*.pyc`（7 个字节码缓存）与冗余 `drive_download_stdout.log` 后，重生成本地校验清单：
   - **[drive_mirror/MANIFEST.sha256](file:///D:/00_project/AsyncMCP-RL-v2/docs/impl_notes/runs/arm2b/evidence/drive_mirror/MANIFEST.sha256)**：**`159 files / 3,818,150 bytes`**，清单自身 SHA256 = `0d400eb390fb905e247c6d323efa6021f539cd4c7ab883659773334d266aaeda`。
-- **明确跳过未下载的大二进制（`38 files / 12,425,781,259 bytes ≈ 12.43 GiB`）**：
-  - `.safetensors`（LoRA adapter weights）：`25 files (~6.6 GiB)`
-  - `.pt`（optimizer state / 轨迹存档）：`13 files (~5.8 GiB)`
+- **明确跳过未下载的大二进制（`38 files / 12,425,781,259 bytes = 12.43 GB / 11.57 GiB`）**：
+  - `.safetensors`（LoRA adapter weights）：`25 files (6.61 GB / 6.15 GiB)`
+  - `.pt`（全部为 `optimizer.pt`，不含原始 rollout 轨迹 `.pt`，故本地 `t0_audit_*.json` 为 summary-only）：`13 files (5.82 GB / 5.42 GiB)`
   - 另未遍历顶层重资产目录：`hf_cache/Qwen3-4B-Instruct-2507` (~7.6 GiB)、`awm_data/` (~429 MiB)、`repos/*.tar.gz`、`envs/`、`wheelhouse/`。
+
+### 1.1 本地 → Colab 上行通道登记（`DEC-009`，当前状态：`UNVERIFIED`）
+
+- **通道锁定**：Stage A 锁定 `orca drive` 单通道（方案 A，单文件 `≤ 570 KB`，不可变目录 `local_to_colab/<YYYY-MM-DD_HHMM>_<short_sha>_<tag>/` + `MANIFEST.sha256` + Colab 侧 `sha256sum -c` 硬前置；封装脚本 `scripts/drive_upload_bundle.py`）。
+- **转正门禁**：`EV-DRIVE-UPLOAD-001`（Gate 5b 首个真实上传事件）——待首次真实上传并核验 Colab 收货 `sha256sum -c` 后在此登记 `bundle_id`、`git_head`、`manifest_sha256` 与 `drive_file_id` 完成 `UNVERIFIED → verified` 转正。
 
 ---
 
@@ -71,7 +76,7 @@
 | `EV-ARM1-BASE` | `baseline/t0_audit_arm1.json` | 1,315 | `87ad534a8bcfe48fcb92d7996842015117718e5352edaa820f009b17508eb6b9` | baseline T0 576 条 |
 | `EV-ARM1-BASE` | `baseline/adapter_config.json` | 1,114 | `50b12aaa17a0afd68faec69488a7cb420de6eef192fff2464f34f579f522d546` | `r=32, lora_alpha=32` |
 | `EV-ARM1-TUNED` | `tuned/metrics.jsonl` | 37,653 | `7991dd195372081f88d22bf50075923d1cfd7fcdeb42901331e001ea887cf030` | tuned 18 行（18 active） |
-| `EV-ARM1-TUNED` | `tuned/meta.json` | 323 | `a75e5ebec89dc5cdd8cf232260eeb057a0331c88b00e298036696a3f7e85f23b` | `global_step=18, kl_0=0.029244`（疑 warm-start） |
+| `EV-ARM1-TUNED` | `tuned/meta.json` | 323 | `a75e5ebec89dc5cdd8cf232260eeb057a0331c88b00e298036696a3f7e85f23b` | `global_step=18, kl_0=0.029244`（all-64 mean 口径效应，见 `CLM-023`） |
 | `EV-ARM1-TUNED` | `tuned/t0_audit_k4_704.json` | 1,542 | `38e5e51227b8db6d9b47357b4c22cb5fb11d17be85f6b65c0613016464a707a5` | 176 候选池 T0 704 条（含 `http_500_app` 49/704） |
 | `EV-POOL-ARM1-30` | `tuned/screened_k4_pool_arm1.json` | 6,880 | `8dd1e8fd1ddf882f7d12f672faa45faab012970e053270cc5dcd9b922d3bfbd9` | `POOL-K4-ARM1-30`（30 prompts） |
 | `EV-ARM1-TUNED` | `tuned/adapter_config.json` | 1,114 | `521bbe7953935179500ead8fb7d4e8c182d3d833a51e03be2d63b067c1b81c75` | `r=32, lora_alpha=32` |

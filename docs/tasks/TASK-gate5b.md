@@ -1,8 +1,8 @@
 # TASK-gate5b — 两阶段 `Gate 5b` 真 `verl v1` 集成与多卡增量验收合同
 
-> Owner / Approver: **anti** | Builder: **DS** | Updated: 2026-12-14  
+> Owner / Approver: **anti** | Builder: **DS** | Updated: 2026-12-15  
 > Role: **任务合同**（本文件只写目标、范围、交付件与验收标准；实时进度一律查 [RUN_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/RUN_REGISTRY.md) 与 [ARM2B_RSC_TIS/STATUS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/ARM2B_RSC_TIS/STATUS.md)）  
-> Governing Contracts: [01_CONTRACT.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/01_CONTRACT.md) | [02_GOVERNANCE.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/02_GOVERNANCE.md) | [DECISIONS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/DECISIONS.md)（`DEC-002` / `DEC-003` / `DEC-004`）
+> Governing Contracts: [01_CONTRACT.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/01_CONTRACT.md) | [02_GOVERNANCE.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/02_GOVERNANCE.md) | [DECISIONS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/DECISIONS.md)（`DEC-002` / `DEC-003` / `DEC-004` / `DEC-007` / `DEC-008` / `DEC-009`）
 
 ---
 
@@ -57,10 +57,10 @@
 
 ## 4. Acceptance Criteria
 
-- [ ] **本地 0 GPU-h 单测全绿（DS）**：`tests/ds_audit/gate5b_smoke.py` 及 movement probe 回归单测全部通过；anti 对 `TASK + CHANGESET + 关键 hunk` 审查 `approve`；
+- [x] **本地 0 GPU-h 单测全绿（DS）**：裸跑 `python -m pytest tests/ds_audit/ -v` 全部通过（2026-12-15，**58 passed in 20.26s**，含 `DEC-008`/`DEC-009`/`DEC-010` + Step 1.5 真实 OpenEnv `AWMEnvClient`/`AWMMCPAgentLoop` + `evidence_collector.py` 真实生产者 + 反假绿 + `drive_upload_bundle.py --dry-run` 26 files max 134.2 KB + `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA` + `data/frozen/` 零改动）；anti 对 `TASK + CHANGESET-gate5b.md + 关键 hunk` 审查 **`approve`**（`ctx_aa9d68ea5e46 → ctx_c1559cdbd57b → ctx_e742ecd11508 → ctx_3b18627de275 → ctx_a5f9cf664f87`；3 项工程收口加固移交独立新总控处理，不回派旧上下文满载 worker）；
 - [ ] **`verl_gate5b_1step` 全绿（anti, 1×GPU）**：真 `verl v1 + Ray + TQ` 1-step 退出码 `0`；4 项 P0 工程雷、5xx `failure_keys` 零污染、`/dev/shm` 零泄漏全部带 `path + SHA256` 落盘；
 - [ ] **`verl_movement_gate_3step` 全绿（anti, 1×GPU）**：阳性对照通过且部署策略真实移动达标（或已验证修复后的精度路径）；
-- [ ] **`Gate 5b-AutoDL` 全绿（anti + Reviewer, 4×4090）**：`fsdp_size=4` 1-step 与 10 步步时门禁通过，落盘 `docs/audit/gate5b.md` 与 `docs/reviews/REVIEW-gate5b.md`（`approve`）。
+- [ ] **`Gate 5b-AutoDL` 全绿（anti + Reviewer, 4×4090）**：`fsdp_size=4` 1-step 与 10 步步时门禁通过，落盘 `docs/audit/gate5b.md` 并在 `docs/DECISIONS.md` / `docs/CLAIM_LEDGER.md` 登记 `approve`（遵循 `DEC-007`/`DEC-008`，不写入只读 `docs/reviews/`）。
 
 ---
 
