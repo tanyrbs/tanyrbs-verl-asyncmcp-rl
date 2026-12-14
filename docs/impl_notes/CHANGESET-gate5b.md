@@ -645,3 +645,24 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 - `python scripts/drive_upload_bundle.py --bundle step4_data --dry-run --out-dir "$env:TEMP\step4_bundle_check_m8a"` -> exit 0; `num_files=18`; `max_observed_file_bytes=54540 <= 583680`; `drive_parent_folder=null`
 - `git status --short -- data/frozen` -> 空 (exit 0); zero live `orca drive` upload / zero GPU-h.
 
+### 15.1 Tiny Hotfix — `_extract_id` Real `orca drive` Schema & Distinct-ID Fail-Closed Guard (2026-12-15, TASK-G5B-M8b)
+
+**M8b changes**:
+1. `scripts/drive_upload_bundle.py::_extract_id(result, *, forbidden_ids=None)`: real `orca drive` returns `result["file"]["id"]` as the NEW object ID while `result["folder"]["id"]` is the PARENT folder ID. Extraction order is now `file.id` -> top-level `id` -> legacy `folder.id` fallback only; any extracted ID in `forbidden_ids` fails closed with `DriveUploadError("orca drive returned parent/forbidden id ... instead of newly created object id")`.
+2. `scripts/drive_upload_bundle.py`: `_mkdir_drive_folder()` passes `forbidden_ids={parent}` whenever `parent != "root"`; leaf/subfolder `mkdir` and every `upload` (bundle files + `MANIFEST.sha256` + `upload_manifest.json`) pass parent/ancestor/folder IDs as forbidden. Added `_assert_distinct_drive_ids()` called before writing `upload_manifest.json` and before writing `upload_receipt.json`: created folder IDs must be non-empty/pairwise distinct/distinct from `root_id` and resolved parent ID, all N+2 uploaded file IDs (`N` files + `manifest_drive_file_id` + `upload_manifest_drive_file_id`) must be non-empty, pairwise distinct (`len(set) == len(entries) + 2`), and disjoint from every folder ID; any violation raises `DriveUploadError`.
+3. `tests/ds_audit/gate5b_smoke.py`: `test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload` mocked `_drive_json` now returns real `orca drive` shape (`file.id` = new object, `folder.id` = parent) for both `mkdir` and `upload`; asserts `_extract_id` priority/fallback, all 32 files land in exact nested folders + root target for `pyproject.toml`/`pytest.ini`/`MANIFEST.sha256`/`upload_manifest.json`, all 34 uploaded IDs pairwise distinct and disjoint from all folder IDs; adds fail-closed negatives for parent-ID alias in `mkdir` and duplicate upload IDs (no `upload_receipt.json` written).
+
+**Updated file SHA256（M8b）**:
+
+| Path | SHA256 |
+|---|---|
+| `scripts/drive_upload_bundle.py` | `50f21f7aaf4d819cadd8fca4e2fbbb5f9713d38d958c46c3f4afb91d55b91e2c` |
+| `tests/ds_audit/gate5b_smoke.py` | `c8bf2478064b968a6b4f379064394f509bf4c72843ea94febc0fb75b65625f3d` |
+
+**Verification (verbatim)**:
+- `python -m py_compile scripts/drive_upload_bundle.py tests/ds_audit/gate5b_smoke.py` -> exit 0
+- `python -m pytest tests/ds_audit/gate5b_smoke.py -k "drive_upload_bundle" -v` -> `2 passed, 53 deselected in 7.95s`
+- `python -m pytest tests/ds_audit/ -v` -> `79 passed in 120.58s (0:02:00)`
+- `python scripts/drive_upload_bundle.py --bundle gate5b --parent-folder "AsyncMCP-RL" --tag stageA_r1 --dry-run --out-dir "$env:TEMP\gate5b_bundle_check_m8b"` -> exit 0; `ok=true`; `num_files=32`; `max_observed_file_bytes=178780 <= 583680`; `bundle_id=AsyncMCP-RL/local_to_colab/2026-12-14_2114_4de75a5_stageA_r1`; `manifest_sha256=f2cf672188323e3b81ac9acb7b477155122ecb9595055a2ae59ab0a10b9133b9`
+- `git status --short -- data/frozen` -> empty (exit 0); zero live `orca drive` mutation / zero GPU-h.
+

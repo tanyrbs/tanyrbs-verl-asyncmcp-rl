@@ -1709,7 +1709,16 @@ def test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload(
                         "parent_existed": parent_existed,
                     }
                 )
-                return {"folder": {"id": folder_id}}
+                # Real orca drive shape: file.id is the NEW folder; folder.id is the PARENT.
+                return {
+                    "account": "haotaotan5@gmail.com",
+                    "file": {"id": folder_id, "name": name, "mimeType": folder_mime},
+                    "done": "Made folder",
+                    "folder": {
+                        "id": parent_id,
+                        "name": nodes[parent_id]["name"] if parent_id in nodes else "My Drive",
+                    },
+                }
             if args[0] == "upload":
                 source_path = args[1]
                 folder_id = args[args.index("--folder") + 1]
@@ -1718,7 +1727,12 @@ def test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload(
                 upload_calls.append(
                     {"source": source_path, "folder_id": folder_id, "id": file_id}
                 )
-                return {"file": {"id": file_id}}
+                return {
+                    "account": "haotaotan5@gmail.com",
+                    "file": {"id": file_id, "name": Path(source_path).name},
+                    "done": "Uploaded",
+                    "folder": {"id": folder_id, "name": nodes[folder_id]["name"]},
+                }
             raise AssertionError(f"unexpected orca drive args: {args}")
 
         monkeypatch.setattr(drive_bundle, "_drive_json", _fake_drive_json)
@@ -1812,6 +1826,44 @@ def test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload(
             "upload_manifest.json",
         }
         assert set(upload_by_rel) == expected_relpaths
+        # Real orca shape: _extract_id picks result["file"]["id"] (not result["folder"]["id"]).
+        # Every one of the 32 bundle files lands in its exact nested parent folder id.
+        nested_parents = {
+            "configs",
+            "docs/audit",
+            "patches",
+            "scripts",
+            "src/gate5b",
+            "tests/ds_audit",
+        }
+        observed_nested_parents: set[str] = set()
+        for entry in case_entries:
+            rel = entry["relpath"]
+            parent_rel = str(Path(rel).parent).replace("\\", "/")
+            if parent_rel == ".":
+                assert upload_by_rel[rel]["folder_id"] == leaf_id, rel
+            else:
+                assert parent_rel in nested_parents, (rel, parent_rel)
+                observed_nested_parents.add(parent_rel)
+                assert (
+                    upload_by_rel[rel]["folder_id"] == path_to_id[f"{leaf_path}/{parent_rel}"]
+                ), rel
+                assert upload_by_rel[rel]["folder_id"] != leaf_id, rel
+        assert observed_nested_parents == nested_parents
+        for root_file in (
+            "pyproject.toml",
+            "pytest.ini",
+            "MANIFEST.sha256",
+            "upload_manifest.json",
+        ):
+            assert upload_by_rel[root_file]["folder_id"] == leaf_id, root_file
+        # All 34 uploaded drive_file_ids are pairwise distinct and distinct from every folder id.
+        all_upload_ids = [upload_by_rel[rel]["id"] for rel in sorted(upload_by_rel)]
+        assert len(all_upload_ids) == 34
+        assert len(set(all_upload_ids)) == 34
+        all_folder_ids = set(nodes)
+        assert set(all_upload_ids).isdisjoint(all_folder_ids)
+        assert set(path_to_id.values()) == all_folder_ids
 
         local_manifest = json.loads(
             (out_dir / "upload_manifest.json").read_text(encoding="utf-8")
@@ -1838,9 +1890,186 @@ def test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload(
         assert receipt["destination_folder_id"] == leaf_id
         assert local_manifest["folders_required"] == folders
         assert local_manifest["files"] == receipt["files"]
+        all_receipt_ids = set(manifest_ids.values()) | {
+            receipt["manifest_drive_file_id"],
+            receipt["upload_manifest_drive_file_id"],
+        }
+        assert len(all_receipt_ids) == 34
+        assert all_receipt_ids == set(all_upload_ids)
+        assert all_receipt_ids.isdisjoint(all_folder_ids)
+
+    # _extract_id priority: file.id > top-level id > legacy folder.id fallback, with fail-closed guard.
+    assert (
+        drive_bundle._extract_id(
+            {
+                "file": {"id": "1NewCreatedObjectId000000001"},
+                "folder": {"id": "1ParentFolderId0000000000001"},
+            }
+        )
+        == "1NewCreatedObjectId000000001"
+    )
+    assert (
+        drive_bundle._extract_id(
+            {
+                "id": "1TopLevelObjectId00000000001",
+                "folder": {"id": "1ParentFolderId0000000000001"},
+            }
+        )
+        == "1TopLevelObjectId00000000001"
+    )
+    assert (
+        drive_bundle._extract_id({"folder": {"id": "1LegacyFolderId000000000001"}})
+        == "1LegacyFolderId000000000001"
+    )
+    with pytest.raises(drive_bundle.DriveUploadError, match="forbidden id"):
+        drive_bundle._extract_id(
+            {
+                "file": {"id": "1ParentFolderId0000000000001"},
+                "folder": {"id": "1ParentFolderId0000000000001"},
+            },
+            forbidden_ids={"1ParentFolderId0000000000001"},
+        )
+    with pytest.raises(drive_bundle.DriveUploadError, match="forbidden id"):
+        drive_bundle._extract_id(
+            {"folder": {"id": "1ParentFolderId0000000000001"}},
+            forbidden_ids={"1ParentFolderId0000000000001"},
+        )
 
     _run_live_case(None, "nested_default_root")
     _run_live_case("AsyncMCP-RL", "nested_parent_async")
+
+    def _run_broken_live_case(
+        case_name: str,
+        *,
+        expected_match: str,
+        alias_parent_on_mkdir: bool = False,
+        duplicate_upload_id: bool = False,
+    ) -> None:
+        out_dir = tmp_path / case_name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        case_entries = copy.deepcopy(entries)
+        manifest_path = drive_bundle.write_manifest_file(out_dir, case_entries)
+        manifest_sha256 = drive_bundle.sha256_file(manifest_path)
+        leaf = f"2026-12-15_0500_f11cad0_{case_name}"
+        bundle_id = f"{drive_bundle.DRIVE_ROOT_FOLDER}/{leaf}"
+        upload_manifest: dict[str, Any] = {
+            "schema_version": "gate5b_drive_upload_v1",
+            "bundle": bundle,
+            "tag": tag,
+            "bundle_id": bundle_id,
+            "leaf_folder": leaf,
+            "drive_root_folder": drive_bundle.DRIVE_ROOT_FOLDER,
+            "manifest_sha256": manifest_sha256,
+            "folders_required": folders,
+            "num_files": len(case_entries),
+            "files": [
+                {
+                    "relpath": e["relpath"],
+                    "bytes": e["bytes"],
+                    "sha256": e["sha256"],
+                    "drive_file_id": None,
+                }
+                for e in case_entries
+            ],
+        }
+        folder_mime = "application/vnd.google-apps.folder"
+        seed_root_id = "1BrokenSeedLocalRoot0000000001"
+        nodes: dict[str, dict[str, Any]] = {
+            seed_root_id: {
+                "name": drive_bundle.DRIVE_ROOT_FOLDER,
+                "parent_id": "root",
+                "mimeType": folder_mime,
+            }
+        }
+        children: dict[str, list[dict[str, Any]]] = {
+            "root": [
+                {
+                    "id": seed_root_id,
+                    "name": drive_bundle.DRIVE_ROOT_FOLDER,
+                    "mimeType": folder_mime,
+                }
+            ]
+        }
+        seq = {"folder": 0, "file": 0}
+
+        def _broken_drive_json(
+            orca_bin: str, args: list[str], *, account: str | None = None
+        ) -> Any:
+            if args[0] == "list":
+                return {"files": list(children.get(args[1], []))}
+            if args[0] == "mkdir":
+                name = args[1]
+                parent_id = args[args.index("--in") + 1] if "--in" in args else "root"
+                if alias_parent_on_mkdir:
+                    # Broken response: created id aliases the parent folder id.
+                    return {
+                        "file": {"id": parent_id, "name": name, "mimeType": folder_mime},
+                        "folder": {
+                            "id": parent_id,
+                            "name": nodes.get(parent_id, {}).get("name", "My Drive"),
+                        },
+                    }
+                seq["folder"] += 1
+                new_id = f"1BrokenFolder{seq['folder']:02d}" + "0" * 20
+                nodes[new_id] = {
+                    "name": name,
+                    "parent_id": parent_id,
+                    "mimeType": folder_mime,
+                }
+                children.setdefault(parent_id, []).append(
+                    {"id": new_id, "name": name, "mimeType": folder_mime}
+                )
+                return {
+                    "file": {"id": new_id, "name": name, "mimeType": folder_mime},
+                    "folder": {
+                        "id": parent_id,
+                        "name": nodes.get(parent_id, {}).get("name", "My Drive"),
+                    },
+                }
+            if args[0] == "upload":
+                source_path = args[1]
+                folder_id = args[args.index("--folder") + 1]
+                seq["file"] += 1
+                if duplicate_upload_id:
+                    new_id = "1BrokenDuplicateFileId000001"
+                else:
+                    new_id = f"1BrokenFile{seq['file']:03d}" + "0" * 20
+                return {
+                    "file": {"id": new_id, "name": Path(source_path).name},
+                    "folder": {
+                        "id": folder_id,
+                        "name": nodes.get(folder_id, {}).get("name", "bundle"),
+                    },
+                }
+            raise AssertionError(f"unexpected orca drive args: {args}")
+
+        monkeypatch.setattr(drive_bundle, "_drive_json", _broken_drive_json)
+        with pytest.raises(drive_bundle.DriveUploadError, match=expected_match):
+            drive_bundle.execute_live_upload(
+                entries=case_entries,
+                folders=folders,
+                bundle_id=bundle_id,
+                leaf_name=leaf,
+                out_dir=out_dir,
+                manifest_path=manifest_path,
+                manifest_sha256=manifest_sha256,
+                upload_manifest=upload_manifest,
+                orca_bin="orca",
+                account=None,
+                parent_folder=None,
+            )
+        assert not (out_dir / "upload_receipt.json").exists()
+
+    _run_broken_live_case(
+        "broken_parent_alias_mkdir",
+        expected_match="forbidden id",
+        alias_parent_on_mkdir=True,
+    )
+    _run_broken_live_case(
+        "broken_duplicate_upload_ids",
+        expected_match="duplicate",
+        duplicate_upload_id=True,
+    )
 
     # CLI dry-run reflects --parent-folder in upload_manifest.json and colab_apply_snippet.sh.
     dry_out = tmp_path / "parent_cli_dry_run"

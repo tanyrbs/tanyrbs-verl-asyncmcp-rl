@@ -321,10 +321,15 @@ def _drive_json(
     raise DriveUploadError(f"orca drive command failed ({' '.join(cmd)}): {last_err}")
 
 
-def _extract_id(result: Any) -> str:
+def _extract_id(result: Any, *, forbidden_ids: set[str] | None = None) -> str:
     if not isinstance(result, dict):
         raise DriveUploadError(f"unexpected orca result type: {type(result).__name__}")
-    for path in (("folder", "id"), ("file", "id"), ("id",)):
+    # Real orca drive responses put the newly created folder/file id in
+    # result["file"]["id"] while result["folder"]["id"] is the PARENT folder id.
+    # Check file.id first, then top-level id, and only fall back to folder.id for
+    # backward-compatible mocks that return {"folder": {"id": ...}} alone.
+    extracted: str | None = None
+    for path in (("file", "id"), ("id",), ("folder", "id")):
         cur: Any = result
         for key in path:
             if isinstance(cur, dict) and key in cur:
@@ -333,8 +338,15 @@ def _extract_id(result: Any) -> str:
                 cur = None
                 break
         if isinstance(cur, str) and cur:
-            return cur
-    raise DriveUploadError(f"could not extract Drive id from result: {json.dumps(result)[:500]}")
+            extracted = cur
+            break
+    if extracted is None:
+        raise DriveUploadError(f"could not extract Drive id from result: {json.dumps(result)[:500]}")
+    if forbidden_ids and extracted in forbidden_ids:
+        raise DriveUploadError(
+            f"orca drive returned parent/forbidden id {extracted!r} instead of newly created object id"
+        )
+    return extracted
 
 
 def _list_folder(orca_bin: str, folder: str, *, account: str | None) -> list[dict[str, Any]]:
@@ -400,9 +412,13 @@ def _mkdir_drive_folder(
     orca_bin: str, *, account: str | None, folder_name: str, parent: str = "root"
 ) -> str:
     args = ["mkdir", folder_name]
+    forbidden_ids: set[str] | None = None
     if parent and parent != "root":
         args += ["--in", parent]
-    return _extract_id(_drive_json(orca_bin, args, account=account))
+        forbidden_ids = {parent}
+    return _extract_id(
+        _drive_json(orca_bin, args, account=account), forbidden_ids=forbidden_ids
+    )
 
 
 def _ensure_drive_root(
@@ -436,6 +452,45 @@ def _resolve_drive_parent_folder_id(
     )
 
 
+def _assert_distinct_drive_ids(
+    *,
+    root_id: str,
+    parent_id: str | None,
+    folder_ids: dict[str, str],
+    file_ids: list[str],
+    expected_file_count: int,
+    context: str,
+) -> None:
+    """Fail closed unless folder/file ids are non-empty, distinct, and non-colliding."""
+    folder_values = list(folder_ids.values())
+    if any(not isinstance(fid, str) or not fid for fid in folder_values):
+        raise DriveUploadError(f"{context}: empty/missing created folder id in {folder_values!r}")
+    if len(set(folder_values)) != len(folder_values):
+        raise DriveUploadError(f"{context}: duplicate created folder ids: {folder_values!r}")
+    forbidden_folder_ids = {root_id}
+    if parent_id is not None:
+        forbidden_folder_ids.add(parent_id)
+    folder_collisions = sorted(set(folder_values) & forbidden_folder_ids)
+    if folder_collisions:
+        raise DriveUploadError(
+            f"{context}: created folder id collides with root/parent folder id: {folder_collisions!r}"
+        )
+    if len(file_ids) != expected_file_count:
+        raise DriveUploadError(
+            f"{context}: expected {expected_file_count} uploaded file ids, got {len(file_ids)}"
+        )
+    if any(not isinstance(fid, str) or not fid for fid in file_ids):
+        raise DriveUploadError(f"{context}: empty/missing uploaded file id in {file_ids!r}")
+    if len(set(file_ids)) != len(file_ids):
+        raise DriveUploadError(f"{context}: duplicate uploaded file ids: {file_ids!r}")
+    all_folder_ids = set(folder_values) | forbidden_folder_ids
+    file_folder_collisions = sorted(set(file_ids) & all_folder_ids)
+    if file_folder_collisions:
+        raise DriveUploadError(
+            f"{context}: uploaded file id collides with folder id: {file_folder_collisions!r}"
+        )
+
+
 def execute_live_upload(
     *,
     entries: list[dict[str, Any]],
@@ -451,35 +506,55 @@ def execute_live_upload(
     parent_folder: str | None = None,
 ) -> dict[str, Any]:
     drive_parent_folder = _normalize_parent_folder(parent_folder)
+    resolved_parent_id: str | None = None
     if drive_parent_folder is None:
         root_id = _ensure_drive_root(orca_bin, account=account, folder_name=DRIVE_ROOT_FOLDER)
     else:
-        parent_id = _resolve_drive_parent_folder_id(
+        resolved_parent_id = _resolve_drive_parent_folder_id(
             orca_bin, account=account, parent_folder=drive_parent_folder
         )
         root_id = _ensure_drive_root(
             orca_bin,
             account=account,
             folder_name=DRIVE_ROOT_FOLDER,
-            parent=parent_id,
+            parent=resolved_parent_id,
         )
+    ancestor_ids = {root_id}
+    if resolved_parent_id is not None:
+        ancestor_ids.add(resolved_parent_id)
     existing = _list_folder(orca_bin, root_id, account=account)
     if any(f.get("name") == leaf_name for f in existing):
         raise DriveUploadError(
             f"DEC-009: refusing to reuse existing immutable folder {bundle_id!r}; retry after the minute/tag changes"
         )
-    target_id = _extract_id(_drive_json(orca_bin, ["mkdir", leaf_name, "--in", root_id], account=account))
+    target_id = _extract_id(
+        _drive_json(orca_bin, ["mkdir", leaf_name, "--in", root_id], account=account),
+        forbidden_ids=ancestor_ids,
+    )
 
     folder_ids: dict[str, str] = {"": target_id}
     for rel_dir in folders:
         parts = rel_dir.split("/")
         name = parts[-1]
         parent_rel = "/".join(parts[:-1])
-        parent_id = folder_ids.get(parent_rel)
-        if parent_id is None:
+        parent_folder_id = folder_ids.get(parent_rel)
+        if parent_folder_id is None:
             raise DriveUploadError(f"internal folder plan error: missing parent {parent_rel} for {rel_dir}")
-        res = _drive_json(orca_bin, ["mkdir", name, "--in", parent_id], account=account)
-        folder_ids[rel_dir] = _extract_id(res)
+        res = _drive_json(orca_bin, ["mkdir", name, "--in", parent_folder_id], account=account)
+        folder_ids[rel_dir] = _extract_id(res, forbidden_ids=ancestor_ids | {parent_folder_id})
+
+    all_folder_ids = set(folder_ids.values()) | ancestor_ids
+    _assert_distinct_drive_ids(
+        root_id=root_id,
+        parent_id=resolved_parent_id,
+        folder_ids=folder_ids,
+        file_ids=[],
+        expected_file_count=0,
+        context="orca drive mkdir guard",
+    )
+
+    def _upload_forbidden_ids(folder_id: str) -> set[str]:
+        return {folder_id, target_id, root_id} | all_folder_ids
 
     for entry in entries:
         rel_parent = str(Path(entry["relpath"]).parent).replace("\\", "/")
@@ -493,13 +568,26 @@ def execute_live_upload(
             ["upload", entry["source_path"], "--folder", folder_id],
             account=account,
         )
-        entry["drive_file_id"] = _extract_id(res)
+        entry["drive_file_id"] = _extract_id(
+            res, forbidden_ids=_upload_forbidden_ids(folder_id)
+        )
 
     manifest_res = _drive_json(
         orca_bin, ["upload", str(manifest_path), "--folder", target_id], account=account
     )
     upload_manifest["drive_parent_folder"] = drive_parent_folder
-    upload_manifest["manifest_drive_file_id"] = _extract_id(manifest_res)
+    upload_manifest["manifest_drive_file_id"] = _extract_id(
+        manifest_res, forbidden_ids=_upload_forbidden_ids(target_id)
+    )
+    _assert_distinct_drive_ids(
+        root_id=root_id,
+        parent_id=resolved_parent_id,
+        folder_ids=folder_ids,
+        file_ids=[entry["drive_file_id"] for entry in entries]
+        + [upload_manifest["manifest_drive_file_id"]],
+        expected_file_count=len(entries) + 1,
+        context="orca drive upload guard before upload_manifest.json",
+    )
     upload_manifest["files"] = [
         {k: v for k, v in entry.items() if k != "source_path"} for entry in entries
     ]
@@ -511,7 +599,21 @@ def execute_live_upload(
     um_res = _drive_json(
         orca_bin, ["upload", str(upload_manifest_path), "--folder", target_id], account=account
     )
-    upload_manifest["upload_manifest_drive_file_id"] = _extract_id(um_res)
+    upload_manifest["upload_manifest_drive_file_id"] = _extract_id(
+        um_res, forbidden_ids=_upload_forbidden_ids(target_id)
+    )
+    _assert_distinct_drive_ids(
+        root_id=root_id,
+        parent_id=resolved_parent_id,
+        folder_ids=folder_ids,
+        file_ids=[entry["drive_file_id"] for entry in entries]
+        + [
+            upload_manifest["manifest_drive_file_id"],
+            upload_manifest["upload_manifest_drive_file_id"],
+        ],
+        expected_file_count=len(entries) + 2,
+        context="orca drive upload receipt guard",
+    )
     # Keep a local receipt for the uploaded upload_manifest (file itself is already uploaded above).
     (out_dir / "upload_receipt.json").write_text(
         json.dumps(
