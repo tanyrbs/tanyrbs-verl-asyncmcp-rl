@@ -49,6 +49,10 @@ from gate5b.runner import (  # noqa: E402
     subprocess_env,
     write_meta_and_manifest,
 )
+from gate5b.telemetry import (  # noqa: E402
+    collect_git_provenance,
+    write_sha256_manifest,
+)
 
 
 def build_1step_overrides(out_dir: Path, *, inject_5xx: bool = True) -> dict[str, Any]:
@@ -92,9 +96,20 @@ def evaluate_1step_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
         check("sampling_contract", False, str(exc))
 
     try:
+        # Fail-closed: runtime LoRA metadata only; NEVER fall back to composed_cfg.lora_alpha.
+        if evidence.get("lora_alpha_source") == "missing_runtime_lora_meta":
+            raise Gate5bContractError(
+                "runtime LoRA metadata missing (composed_cfg fallback is forbidden; verl#6380)"
+            )
+        if evidence.get("lora_alpha_runtime_verified") is False:
+            raise Gate5bContractError(
+                f"runtime LoRA metadata not verified (source={evidence.get('lora_alpha_source')!r}, "
+                f"error={evidence.get('lora_alpha_validation_error')!r})"
+            )
+        lora_meta = evidence.get("lora_meta", {}) if isinstance(evidence.get("lora_meta"), dict) else {}
         meta = {
-            "lora_alpha": evidence.get("lora_alpha", cfg.get("lora_alpha")),
-            "r": cfg.get("lora_rank", 32),
+            "lora_alpha": evidence.get("lora_alpha", None),
+            "r": lora_meta.get("r", lora_meta.get("rank", cfg.get("lora_rank", 32))),
         }
         validate_lora_alpha_metadata(meta)
         check("lora_alpha_32", True)
@@ -248,9 +263,21 @@ def _safe_float(value: Any, default: float) -> float:
         return default
 
 
-def _extract_lora_alpha_meta(lora_alpha_meta: Any, cfg: dict[str, Any]) -> tuple[Any, dict[str, Any], str | None]:
+def _extract_lora_alpha_meta(lora_alpha_meta: Any, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Fail-closed extraction of runtime-emitted LoRA metadata.
+
+    Only runtime artifacts are accepted (``adapter_config.json`` /
+    ``lora_train_meta.json`` / ``gate5b_merge_meta.json`` or an explicit
+    runtime metadata dict). Composed config values are NEVER used as fallback.
+    When runtime metadata is absent or lacks ``lora_alpha`` the result is
+    ``lora_alpha=None``, ``lora_alpha_source="missing_runtime_lora_meta"`` and
+    ``lora_alpha_runtime_verified=False``.
+    """
+    del cfg  # intentionally unused: composed_cfg fallback removed (fail-closed)
     raw: dict[str, Any] = {}
     err: str | None = None
+    source = "missing_runtime_lora_meta"
+    runtime_verified = False
     candidate = lora_alpha_meta
     if isinstance(candidate, (str, Path)):
         p = Path(candidate)
@@ -262,33 +289,58 @@ def _extract_lora_alpha_meta(lora_alpha_meta: Any, cfg: dict[str, Any]) -> tuple
                         if cp.exists():
                             p = cp
                             break
-                import json
-
-                loaded = json.loads(p.read_text(encoding="utf-8"))
-                raw = loaded if isinstance(loaded, dict) else {}
+                    else:
+                        err = f"no adapter_config.json/lora_train_meta.json in {p}"
+                        raw = {}
+                if not err:
+                    loaded = json.loads(p.read_text(encoding="utf-8"))
+                    raw = loaded if isinstance(loaded, dict) else {}
+                    if p.name == "adapter_config.json":
+                        source = "runtime_adapter_config"
+                    elif p.name == "lora_train_meta.json":
+                        source = "runtime_lora_train_meta"
+                    elif p.name == "gate5b_merge_meta.json":
+                        source = "runtime_gate5b_merge_meta"
+                    else:
+                        source = "runtime_metadata_file"
             except Exception as exc:  # noqa: BLE001
                 err = f"invalid lora metadata {p}: {exc}"
+                raw = {}
         else:
             err = f"LoRA metadata path does not exist: {p}"
     elif isinstance(candidate, dict):
         raw = dict(candidate)
-    try:
-        validated = validate_lora_alpha_metadata(raw) if raw else None
-        if validated is not None:
-            raw = {**raw, **validated}
-    except Exception as exc:  # noqa: BLE001
-        err = err or str(exc)
+        source = "runtime_metadata_dict"
+    elif candidate is not None:
+        err = f"unsupported lora metadata type: {type(candidate).__name__}"
+    else:
+        err = "runtime LoRA metadata missing (no adapter_config.json/lora_train_meta.json produced)"
+
     alpha = raw.get("lora_alpha", raw.get("alpha"))
     if alpha is None:
-        alpha = _nested_get(cfg, "actor_rollout_ref.model.lora_alpha", _nested_get(cfg, "gate5b.lora_alpha", None))
-        if alpha is not None and not raw:
-            # Config fallback is recorded but flagged; evaluator still checks lora_alpha==32.
-            raw = {
-                "r": _nested_get(cfg, "actor_rollout_ref.model.lora_rank", _nested_get(cfg, "gate5b.lora_rank", None)),
-                "lora_alpha": alpha,
-                "source": "composed_cfg_fallback",
-            }
-    return alpha, raw, err
+        if err is None:
+            err = "runtime LoRA metadata lacks lora_alpha"
+        return {
+            "lora_alpha": None,
+            "lora_meta": raw,
+            "lora_alpha_validation_error": err,
+            "lora_alpha_source": "missing_runtime_lora_meta",
+            "lora_alpha_runtime_verified": False,
+        }
+    try:
+        validated = validate_lora_alpha_metadata(raw)
+        raw = {**raw, **validated}
+        runtime_verified = True
+    except Exception as exc:  # noqa: BLE001
+        err = err or str(exc)
+        runtime_verified = False
+    return {
+        "lora_alpha": alpha,
+        "lora_meta": raw,
+        "lora_alpha_validation_error": err,
+        "lora_alpha_source": source,
+        "lora_alpha_runtime_verified": bool(runtime_verified),
+    }
 
 
 def discover_lora_alpha_meta(out_dir: str | Path) -> Path | None:
@@ -349,7 +401,12 @@ def assemble_1step_evidence(
         "lora_alpha": model.get("lora_alpha", gate5b.get("lora_alpha")),
         "lora_rank": model.get("lora_rank", gate5b.get("lora_rank")),
     }
-    lora_alpha, lora_meta_raw, lora_err = _extract_lora_alpha_meta(lora_alpha_meta, cfg)
+    lora_info = _extract_lora_alpha_meta(lora_alpha_meta, cfg)
+    lora_alpha = lora_info["lora_alpha"]
+    lora_meta_raw = lora_info["lora_meta"]
+    lora_err = lora_info["lora_alpha_validation_error"]
+    lora_source = lora_info["lora_alpha_source"]
+    lora_runtime_verified = lora_info["lora_alpha_runtime_verified"]
 
     # Aggregate assistant-token top-k stats weighted by num_rows.
     weighted_keys = (
@@ -437,8 +494,22 @@ def assemble_1step_evidence(
         shm_norm = {"clean": False, "residual": []}
 
     non_infra_trajs = [t for t in trajectories if isinstance(t, dict) and not t.get("infra_5xx")]
+
+    def _traj_tool_count(t: dict[str, Any]) -> int:
+        # Explicit tool_records list is authoritative: empty tool_records fails closed.
+        if "tool_records" in t and isinstance(t.get("tool_records"), list):
+            return len(t["tool_records"])
+        return int(_safe_float(t.get("tool_calls_count", 0), 0.0))
+
     tool_calls_total = int(
-        sum(int(_safe_float(t.get("tool_calls_count", 0), 0.0)) for t in trajectories if isinstance(t, dict))
+        sum(max(0, _traj_tool_count(t)) for t in trajectories if isinstance(t, dict))
+    )
+    tool_records_total = int(
+        sum(
+            len(t.get("tool_records") or [])
+            for t in trajectories
+            if isinstance(t, dict) and isinstance(t.get("tool_records"), list)
+        )
     )
     if tool_calls_total == 0 and rewards:
         tool_calls_total = int(
@@ -471,6 +542,7 @@ def assemble_1step_evidence(
     )
     awm_block = {
         "awm_tool_calls_total": tool_calls_total,
+        "tool_records_total": tool_records_total,
         "gate5b_traj_present_all": traj_present_all,
         "gvpo_taca_invoked": gvpo_taca_invoked,
         "verifier_invoked": verifier_invoked,
@@ -481,10 +553,17 @@ def assemble_1step_evidence(
         "num_adv_hook_calls": len(adv_records),
     }
 
+    git_prov = collect_git_provenance()
     evidence: dict[str, Any] = {
         "schema": "gate5b_1step_evidence_v2",
+        "git_head": git_prov["git_head"],
+        "git_head_short": git_prov["git_head_short"],
+        "git_dirty": git_prov["git_dirty"],
+        "git_error": git_prov["git_error"],
         "config": config_block,
         "lora_alpha": lora_alpha,
+        "lora_alpha_source": lora_source,
+        "lora_alpha_runtime_verified": bool(lora_runtime_verified),
         "lora_meta": lora_meta_raw,
         "lora_alpha_validation_error": lora_err,
         "topk_check": topk_check,
@@ -501,6 +580,7 @@ def assemble_1step_evidence(
     }
     evidence_path = out_path / "evidence.json"
     evidence_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    write_sha256_manifest(out_path)
     return evidence
 
 
@@ -512,6 +592,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--no-inject-5xx", action="store_true")
     ap.add_argument("--model-path", default=None, help="Override base model path (else GATE5B_MODEL_PATH/local/HF id)")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument(
+        "--evaluate-only",
+        action="store_true",
+        help="Read existing <out-dir>/evidence.json and evaluate fail-closed (nonzero on fail/missing)",
+    )
     return ap.parse_args(argv)
 
 
@@ -519,6 +604,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.evaluate_only:
+        evidence_path = out_dir / "evidence.json"
+        if not evidence_path.exists():
+            print(f"ERROR: missing evidence.json: {evidence_path}", file=sys.stderr)
+            return 3
+        try:
+            evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            print(f"ERROR: invalid evidence.json: {exc}", file=sys.stderr)
+            return 3
+        verdict = evaluate_1step_evidence(evidence if isinstance(evidence, dict) else {})
+        print(json.dumps(verdict, ensure_ascii=False, indent=2))
+        return 0 if verdict["passed"] else 1
     verl_dir = find_verl_dir(args.verl_dir)
     try:
         patch_status = run_patch_validation(verl_dir)

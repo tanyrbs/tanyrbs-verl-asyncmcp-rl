@@ -41,6 +41,11 @@ from gate5b.runner import (  # noqa: E402
     subprocess_env,
     write_meta_and_manifest,
 )
+from gate5b.telemetry import (  # noqa: E402
+    collect_git_provenance,
+    sha256_file,
+    write_sha256_manifest,
+)
 
 LOCKED_LR = 1.0e-5
 LOCKED_STEPS = 3
@@ -225,6 +230,32 @@ def build_probe_cmd(
     return cmd
 
 
+def _record_adapter_export_metadata(adapter_dir: Path) -> dict[str, Any]:
+    """Write adapter export provenance metadata + MANIFEST.sha256 in adapter dir."""
+    cfg_path = adapter_dir / "adapter_config.json"
+    validated = validate_lora_alpha_metadata(cfg_path)
+    prov = collect_git_provenance()
+    export_meta: dict[str, Any] = {
+        "schema": "gate5b_adapter_export_meta_v1",
+        "adapter_dir": str(adapter_dir),
+        "adapter_config_path": str(cfg_path),
+        "adapter_config_sha256": sha256_file(cfg_path),
+        "r": int(validated["r"]),
+        "lora_alpha": int(validated["lora_alpha"]),
+        "git_head": prov["git_head"],
+        "git_head_short": prov["git_head_short"],
+        "git_dirty": prov["git_dirty"],
+        "git_error": prov["git_error"],
+    }
+    meta_path = adapter_dir / "adapter_export_meta.json"
+    meta_path.write_text(
+        json.dumps(export_meta, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    write_sha256_manifest(adapter_dir)
+    return export_meta
+
+
 def ensure_peft_adapter_exported(
     ckpt_root: str | Path,
     out_adapter_dir: str | Path,
@@ -256,7 +287,9 @@ def ensure_peft_adapter_exported(
     if existing:
         for cfg_path in existing:
             validate_lora_alpha_metadata(cfg_path)
-        return existing[-1].parent
+        adapter_dir = existing[-1].parent
+        _record_adapter_export_metadata(adapter_dir)
+        return adapter_dir
 
     if not ckpt_root_p.exists():
         raise FileNotFoundError(f"checkpoint root does not exist: {ckpt_root_p}")
@@ -312,7 +345,9 @@ def ensure_peft_adapter_exported(
         )
     for cfg_path in exported:
         validate_lora_alpha_metadata(cfg_path)
-    return exported[-1].parent
+    adapter_dir = exported[-1].parent
+    _record_adapter_export_metadata(adapter_dir)
+    return adapter_dir
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -394,8 +429,11 @@ def main(argv: list[str] | None = None) -> int:
         write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_movement_3step"})
         print(f"ERROR: no PEFT adapter exported after 3-step run: {exc}", file=sys.stderr)
         return 3
+    adapter_config_path = adapter_dir / "adapter_config.json"
     meta["adapter_dir"] = str(adapter_dir)
-    meta["adapter_config_path"] = str(adapter_dir / "adapter_config.json")
+    meta["adapter_config_path"] = str(adapter_config_path)
+    meta["adapter_config_sha256"] = sha256_file(adapter_config_path)
+    meta["adapter_export_meta_path"] = str(adapter_dir / "adapter_export_meta.json")
     probe_jobs = {
         "real": (adapter_dir, 1.0),
         "zero": (adapter_dir, 0.0),
@@ -422,10 +460,19 @@ def main(argv: list[str] | None = None) -> int:
     verdict = evaluate_movement_gate(
         reports["real"], reports["zero"], reports["10x"], reports["100x"], lr=args.lr, steps=args.steps
     )
+    git_prov = collect_git_provenance()
+    verdict_out = {
+        **verdict,
+        "git_head": git_prov["git_head"],
+        "git_head_short": git_prov["git_head_short"],
+        "git_dirty": git_prov["git_dirty"],
+        "git_error": git_prov["git_error"],
+    }
     (out_dir / "movement_verdict.json").write_text(
-        json.dumps(verdict, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        json.dumps(verdict_out, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    meta["verdict"] = verdict
+    write_sha256_manifest(out_dir)
+    meta["verdict"] = verdict_out
     meta["status"] = "pass" if verdict["passed"] else verdict["verdict"].lower()
     write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_movement_3step", "verdict": verdict["verdict"]})
     print(json.dumps(verdict, ensure_ascii=False, indent=2))

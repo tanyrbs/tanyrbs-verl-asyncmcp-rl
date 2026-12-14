@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,114 @@ def sha256_file(path: str | os.PathLike[str]) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def collect_git_provenance(repo_root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Collect reproducible git provenance for evidence artifacts.
+
+    Returns ``git_head`` (40-char SHA or ``"UNKNOWN"`` with explicit
+    ``git_error``), ``git_head_short`` and ``git_dirty``.
+    """
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+
+    def _git(args: list[str]) -> tuple[str | None, str | None]:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), *args],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return None, f"{type(exc).__name__}: {exc}"
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"git rc={proc.returncode}").strip()
+            return None, detail[:300]
+        return (proc.stdout or "").strip(), None
+
+    head_raw, head_err = _git(["rev-parse", "HEAD"])
+    status_raw, status_err = _git(["status", "--porcelain"])
+    git_error: str | None = None
+    if head_raw and re.fullmatch(r"[0-9a-f]{40}", head_raw):
+        git_head = head_raw
+        git_head_short = head_raw[:7]
+    else:
+        git_head = "UNKNOWN"
+        git_head_short = "UNKNOWN"
+        git_error = head_err or f"invalid git rev-parse HEAD output: {head_raw!r}"
+    if status_raw is None and git_error is None:
+        git_error = status_err or "git status --porcelain failed"
+    return {
+        "git_head": git_head,
+        "git_head_short": git_head_short,
+        "git_dirty": bool(status_raw) if status_raw is not None else False,
+        "git_error": git_error,
+    }
+
+
+def write_sha256_manifest(
+    out_dir: str | os.PathLike[str],
+    *,
+    manifest_name: str = "MANIFEST.sha256",
+) -> Path:
+    """Write ``<sha256>  <relpath>`` manifest covering JSON/JSONL artifacts.
+
+    Covers all emitted ``*.json`` / ``*.jsonl`` (including ``adapter_config.json``)
+    files under ``out_dir`` recursively, excluding the manifest itself.
+    """
+    root = Path(out_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    manifest = root / manifest_name
+    entries: list[tuple[str, str]] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p == manifest:
+            continue
+        if p.name == manifest_name:
+            continue
+        if p.suffix.lower() in {".json", ".jsonl"} or p.name == "adapter_config.json":
+            rel = p.relative_to(root).as_posix()
+            entries.append((sha256_file(p), rel))
+    entries.sort(key=lambda item: item[1])
+    manifest.write_text(
+        "".join(f"{digest}  {rel}\n" for digest, rel in entries),
+        encoding="utf-8",
+        newline="\n",
+    )
+    return manifest
+
+
+def verify_sha256_manifest(manifest_path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Verify a ``<sha256>  <relpath>`` manifest; fail closed on missing/mismatch."""
+    path = Path(manifest_path)
+    root = path.parent
+    if not path.exists():
+        return {"ok": False, "mismatched": [], "missing": [], "count": 0, "missing_manifest": True}
+    mismatched: list[str] = []
+    missing: list[str] = []
+    malformed: list[str] = []
+    count = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        if "  " not in raw:
+            malformed.append(raw)
+            continue
+        digest, rel = raw.split("  ", 1)
+        count += 1
+        target = root / rel
+        if not target.exists():
+            missing.append(rel)
+        elif sha256_file(target) != digest:
+            mismatched.append(rel)
+    return {
+        "ok": not mismatched and not missing and not malformed,
+        "mismatched": mismatched,
+        "missing": missing,
+        "malformed": malformed,
+        "count": count,
+        "missing_manifest": False,
+    }
 
 
 class JsonlWriter:

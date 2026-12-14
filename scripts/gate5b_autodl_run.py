@@ -35,6 +35,10 @@ from gate5b.runner import (  # noqa: E402
     subprocess_env,
     write_meta_and_manifest,
 )
+from gate5b.telemetry import (  # noqa: E402
+    collect_git_provenance,
+    write_sha256_manifest,
+)
 
 MAX_GPU_HOURS_TOTAL = 1.0
 MAX_GPU_HOURS_PER_STEP = 0.30
@@ -212,8 +216,13 @@ def assemble_autodl_report(
         kl_0 = 0.0
 
     peak_vram = _safe_float(peak_vram_gib, 0.0)
+    git_prov = collect_git_provenance()
     report: dict[str, Any] = {
         "schema": "gate5b_autodl_report_v1",
+        "git_head": git_prov["git_head"],
+        "git_head_short": git_prov["git_head_short"],
+        "git_dirty": git_prov["git_dirty"],
+        "git_error": git_prov["git_error"],
         "stage_b_1step": {
             "ok": True,
             "fsdp_size": fsdp_size,
@@ -242,6 +251,7 @@ def assemble_autodl_report(
     }
     report_path = out_path / "autodl_report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    write_sha256_manifest(out_path)
     return report
 
 
@@ -268,6 +278,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "runs" / "gate5b_autodl"))
     ap.add_argument("--model-path", default=None, help="Override base model path")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument(
+        "--evaluate-only",
+        action="store_true",
+        help="Read existing <out-dir>/autodl_report.json and evaluate fail-closed (nonzero on fail/missing)",
+    )
     return ap.parse_args(argv)
 
 
@@ -275,6 +290,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.evaluate_only:
+        report_path = out_dir / "autodl_report.json"
+        if not report_path.exists():
+            print(f"ERROR: missing Stage B report: {report_path}", file=sys.stderr)
+            return 3
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            print(f"ERROR: invalid autodl_report.json: {exc}", file=sys.stderr)
+            return 3
+        verdict = check_autodl_gates(report if isinstance(report, dict) else {})
+        print(json.dumps(verdict, ensure_ascii=False, indent=2))
+        return 0 if verdict["passed"] else 1
     verl_dir = find_verl_dir(args.verl_dir)
     try:
         patch_status = run_patch_validation(verl_dir)

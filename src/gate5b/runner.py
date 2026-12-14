@@ -375,12 +375,16 @@ def subprocess_env(verl_dir: Path | None) -> dict[str, str]:
 
 
 def write_meta_and_manifest(out_dir: Path, meta: dict[str, Any], manifest_extra: dict[str, Any] | None = None) -> dict[str, Any]:
-    from .telemetry import write_manifest
+    from .telemetry import collect_git_provenance, write_sha256_manifest
 
     import json
 
+    del manifest_extra  # sha256sum-format manifest carries hashes only; stage/verdict live in meta.json
     out_dir.mkdir(parents=True, exist_ok=True)
+    prov = collect_git_provenance(REPO_ROOT)
+    for key in ("git_head", "git_head_short", "git_dirty", "git_error"):
+        meta.setdefault(key, prov.get(key))
     meta_path = out_dir / "meta.json"
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    manifest = write_manifest(out_dir, extra=manifest_extra or {})
+    manifest = write_sha256_manifest(out_dir)
     return {"meta_path": str(meta_path), "manifest_path": str(manifest)}

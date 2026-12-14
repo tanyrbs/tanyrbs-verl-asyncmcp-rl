@@ -11,6 +11,7 @@ import copy
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -63,6 +64,7 @@ from gate5b.telemetry import (  # noqa: E402
     validate_prod_pool_composition,
     validate_staleness_distribution,
     verify_manifest,
+    verify_sha256_manifest,
     write_manifest,
     write_t0_trajectory_jsonl,
 )
@@ -2784,3 +2786,367 @@ def test_p1_2_pyproject_and_bundle_include_new_files(tmp_path: Path) -> None:
         assert required in rels, required
     assert all(f["bytes"] <= 570 * 1024 for f in manifest["files"])
     assert manifest["max_file_bytes"] == 570 * 1024
+
+
+# ---------------------------------------------------------------------------
+# 14. M1 fail-closed lora_alpha + git_head/MANIFEST.sha256 hardening
+# ---------------------------------------------------------------------------
+
+
+def _write_m1_runtime_streams(out_dir: Path) -> None:
+    ev_dir = out_dir / "_runtime_evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    good_traj = {
+        "uid": "u1_0_0",
+        "prompt_id": "p0",
+        "traj_id": "t0",
+        "boundary_mode": "normal",
+        "tool_calls_count": 2,
+        "tool_records": [
+            {"turn_idx": 0, "tool_name": "list_tables", "reward_type": "ok", "http_status": 200},
+            {"turn_idx": 1, "tool_name": "update_order", "reward_type": "ok", "http_status": 200},
+        ],
+        "gate5b_traj_present": True,
+        "verifier_invoked": True,
+        "infra_5xx": False,
+        "r_task": 1.0,
+        "topk_check": {
+            "num_rows": 3.0,
+            "dup_slot_rows": 0.0,
+            "rank64_neginf_frac": 1.0,
+            "sc_support_aligned": 1.0,
+            "sc_support_unknown": 0.0,
+            "q_mass_mean": 1.0,
+            "unaligned_token_count": 0,
+        },
+        "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+    }
+    good_reward = {
+        "uid": "u1_0_0",
+        "prompt_id": "p0",
+        "traj_id": "t0",
+        "r_task": 1.0,
+        "score": 1.0,
+        "infra_5xx": False,
+        "injected_5xx": False,
+        "awm_tool_calls_total": 2,
+        "gate5b_traj_present": True,
+        "verifier_invoked": True,
+        "failure_reason": None,
+        "track": "A",
+        "boundary_mode": "normal",
+        "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+    }
+    fault_reward = {
+        "uid": "u5xx_0_0",
+        "prompt_id": "p_fault",
+        "traj_id": "t_fault",
+        "r_task": None,
+        "score": 0.0,
+        "infra_5xx": True,
+        "injected_5xx": True,
+        "failure_reason": "http_5xx",
+        "track": "infra_failure",
+        "boundary_mode": "normal",
+        "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+    }
+    (ev_dir / "trajectories.jsonl").write_text(json.dumps(good_traj) + "\n", encoding="utf-8")
+    (ev_dir / "rewards.jsonl").write_text(
+        json.dumps(good_reward) + "\n" + json.dumps(fault_reward) + "\n", encoding="utf-8"
+    )
+    (ev_dir / "adv_hook.jsonl").write_text(
+        json.dumps({"gvpo_taca_invoked": True, "metrics": {"kept_groups": 1.0}}) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _manifest_entries(manifest_path: Path) -> dict[str, str]:
+    """Independently parse and SHA-verify a sha256sum-format MANIFEST.sha256."""
+    root = manifest_path.parent
+    entries: dict[str, str] = {}
+    assert manifest_path.exists(), manifest_path
+    for line in manifest_path.read_text(encoding="utf-8").splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        assert "  " in raw, raw
+        digest, rel = raw.split("  ", 1)
+        assert re.fullmatch(r"[0-9a-f]{64}", digest), digest
+        target = root / rel
+        assert target.is_file(), f"manifest target missing: {rel}"
+        assert sha256_file(target) == digest, f"manifest sha mismatch: {rel}"
+        entries[rel] = digest
+    return entries
+
+
+def test_m1_fail_closed_runtime_lora_meta_and_cli_evaluate_only(tmp_path: Path) -> None:
+    cfg = _fake_composed_cfg_1step()
+    assert cfg["actor_rollout_ref"]["model"]["lora_alpha"] == 32
+    # Extract helper fail-closed cases (never falls back to composed_cfg lora_alpha=32).
+    empty_dir = tmp_path / "empty_adapter_dir"
+    empty_dir.mkdir()
+    for bad_meta in (
+        None,
+        tmp_path / "does_not_exist_adapter_config.json",
+        empty_dir,
+        {"r": 32},  # lacks lora_alpha
+    ):
+        info = step1._extract_lora_alpha_meta(bad_meta, cfg)
+        assert info["lora_alpha"] is None, bad_meta
+        assert info["lora_alpha_source"] == "missing_runtime_lora_meta", bad_meta
+        assert info["lora_alpha_runtime_verified"] is False, bad_meta
+    ok_info = step1._extract_lora_alpha_meta({"r": 32, "lora_alpha": 32}, cfg)
+    assert ok_info["lora_alpha"] == 32 and ok_info["lora_alpha_runtime_verified"] is True
+
+    out_dir = tmp_path / "run_no_lora_meta"
+    _write_m1_runtime_streams(out_dir)
+    evidence = step1.assemble_1step_evidence(
+        out_dir,
+        composed_cfg=cfg,
+        shm_check={"clean": True, "residual": []},
+        lora_alpha_meta=None,
+    )
+    assert evidence["config"]["lora_alpha"] == 32  # composed_cfg still says 32...
+    assert evidence["lora_alpha"] is None  # ...but runtime metadata is absent
+    assert evidence["lora_alpha_source"] == "missing_runtime_lora_meta"
+    assert evidence["lora_alpha_runtime_verified"] is False
+    assert re.fullmatch(r"[0-9a-f]{40}", evidence["git_head"])
+    assert evidence["git_head_short"] == evidence["git_head"][:7]
+    assert isinstance(evidence["git_dirty"], bool)
+    verdict = step1.evaluate_1step_evidence(evidence)
+    assert verdict["passed"] is False
+    assert verdict["checks"]["lora_alpha_32"] is False
+    # CLI --evaluate-only reads evidence.json and exits non-zero on fail.
+    cli_fail = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "verl_gate5b_1step.py"),
+            "--evaluate-only",
+            "--out-dir",
+            str(out_dir),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert cli_fail.returncode != 0, cli_fail.stdout
+    assert '"passed": false' in cli_fail.stdout
+    # Manifest covers evidence.json and verifies.
+    entries = _manifest_entries(out_dir / "MANIFEST.sha256")
+    assert "evidence.json" in entries
+    assert verify_sha256_manifest(out_dir / "MANIFEST.sha256")["ok"] is True
+
+    # Real runtime adapter_config.json makes the same evidence pass (positive control).
+    ok_dir = tmp_path / "run_with_lora_meta"
+    _write_m1_runtime_streams(ok_dir)
+    adapter_cfg = tmp_path / "adapter_config.json"
+    adapter_cfg.write_text(json.dumps({"r": 32, "lora_alpha": 32}), encoding="utf-8")
+    evidence_ok = step1.assemble_1step_evidence(
+        ok_dir,
+        composed_cfg=cfg,
+        shm_check={"clean": True, "residual": []},
+        lora_alpha_meta=adapter_cfg,
+    )
+    assert evidence_ok["lora_alpha"] == 32
+    assert evidence_ok["lora_alpha_source"] == "runtime_adapter_config"
+    assert evidence_ok["lora_alpha_runtime_verified"] is True
+    assert step1.evaluate_1step_evidence(evidence_ok)["passed"] is True
+    cli_ok = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "verl_gate5b_1step.py"),
+            "--evaluate-only",
+            "--out-dir",
+            str(ok_dir),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert cli_ok.returncode == 0, cli_ok.stdout + cli_ok.stderr
+    ok_entries = _manifest_entries(ok_dir / "MANIFEST.sha256")
+    assert "evidence.json" in ok_entries
+
+
+def test_m1_missing_tool_records_missing_reports_and_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _fake_composed_cfg_1step()
+    # (a) Missing/empty tool_records fails closed even if tool_calls_count claims 2.
+    empty_tr_dir = tmp_path / "run_empty_tool_records"
+    _write_m1_runtime_streams(empty_tr_dir)
+    ev_dir = empty_tr_dir / "_runtime_evidence"
+    traj_rows = [
+        json.loads(line)
+        for line in (ev_dir / "trajectories.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    traj_rows[0]["tool_records"] = []
+    traj_rows[0]["tool_calls_count"] = 2
+    (ev_dir / "trajectories.jsonl").write_text(
+        json.dumps(traj_rows[0]) + "\n", encoding="utf-8"
+    )
+    reward_rows = [
+        json.loads(line)
+        for line in (ev_dir / "rewards.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    reward_rows[0]["awm_tool_calls_total"] = 0
+    (ev_dir / "rewards.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in reward_rows) + "\n", encoding="utf-8"
+    )
+    adapter_cfg = tmp_path / "adapter_config.json"
+    adapter_cfg.write_text(json.dumps({"r": 32, "lora_alpha": 32}), encoding="utf-8")
+    evidence_empty = step1.assemble_1step_evidence(
+        empty_tr_dir,
+        composed_cfg=cfg,
+        shm_check={"clean": True, "residual": []},
+        lora_alpha_meta=adapter_cfg,
+    )
+    assert evidence_empty["awm"]["awm_tool_calls_total"] == 0
+    v_empty = step1.evaluate_1step_evidence(evidence_empty)
+    assert v_empty["passed"] is False
+    assert v_empty["checks"]["awm_tool_calls_positive"] is False
+    cli_empty = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "verl_gate5b_1step.py"),
+            "--evaluate-only",
+            "--out-dir",
+            str(empty_tr_dir),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert cli_empty.returncode != 0
+
+    # (b) Missing gate5b_traj under gvpo_turn_drgrpo raises RuntimeError (no silent fallback).
+    monkeypatch.setenv("GATE5B_ENABLE_PLUGIN", "1")
+    gate5b_register.reset_advantage_hook_stats()
+    with pytest.raises(RuntimeError, match="gate5b fail-closed"):
+        gate5b_register.v1_advantage_hook(
+            config={"algorithm": {"adv_estimator": "gvpo_turn_drgrpo"}},
+            extra_fields=[{"reward_extra_info": {"r_task": 1.0}}],
+            response_mask=torch.ones(1, 4),
+        )
+    assert gate5b_register.get_advantage_hook_stats()["failure_count"] == 1
+
+    # (c) Missing evidence.json / missing autodl_report.json -> CLI non-zero.
+    missing_dir = tmp_path / "missing_artifacts"
+    missing_dir.mkdir()
+    for script, flag in (
+        ("verl_gate5b_1step.py", "--evaluate-only"),
+        ("gate5b_autodl_run.py", "--evaluate-only"),
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / script), flag, "--out-dir", str(missing_dir)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode != 0, script
+
+    # (d) Unverified all -1.0 r_task / missing verifier fails closed (no fake -1.0).
+    missing_verifier = reward.compute_score("awm", "done", extra_info={})
+    assert missing_verifier["infra_5xx"] is True
+    assert "r_task" not in missing_verifier
+    assert missing_verifier["verifier_invoked"] is False
+    all_minus_dir = tmp_path / "run_unverified_all_minus_one"
+    _write_m1_runtime_streams(all_minus_dir)
+    ev = step1.assemble_1step_evidence(
+        all_minus_dir,
+        composed_cfg=cfg,
+        shm_check={"clean": True, "residual": []},
+        lora_alpha_meta=adapter_cfg,
+    )
+    ev["awm"]["r_task_values"] = [-1.0, -1.0]
+    ev["awm"]["all_minus_one_verified_by_real_tool_calls"] = False
+    refined = step1.evaluate_1step_evidence(ev)
+    assert refined["passed"] is False
+    assert refined["checks"]["r_task_not_unverified_all_minus_one"] is False
+    (all_minus_dir / "evidence.json").write_text(
+        json.dumps(ev, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    cli_minus = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "verl_gate5b_1step.py"),
+            "--evaluate-only",
+            "--out-dir",
+            str(all_minus_dir),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert cli_minus.returncode != 0
+
+    # (e) autodl_report.json git_head + MANIFEST.sha256 + CLI evaluate-only PASS.
+    autodl_dir = tmp_path / "autodl_provenance"
+    autodl_cfg = {
+        "actor_rollout_ref": {
+            "actor": {"fsdp_config": {"fsdp_size": 4}},
+            "rollout": {"n": 8},
+        },
+        "data": {"train_batch_size": 16},
+        "trainer": {"nnodes": 1, "n_gpus_per_node": 4, "total_training_steps": 10},
+    }
+    report = autodl_run.assemble_autodl_report(
+        autodl_dir,
+        composed_cfg=autodl_cfg,
+        step_wall_secs=240.0,
+        peak_vram_gib=17.5,
+        kv_blocks=4096,
+    )
+    assert re.fullmatch(r"[0-9a-f]{40}", report["git_head"])
+    assert report["git_head_short"] == report["git_head"][:7]
+    assert isinstance(report["git_dirty"], bool)
+    autodl_entries = _manifest_entries(autodl_dir / "MANIFEST.sha256")
+    assert "autodl_report.json" in autodl_entries
+    assert verify_sha256_manifest(autodl_dir / "MANIFEST.sha256")["ok"] is True
+    cli_autodl = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "gate5b_autodl_run.py"),
+            "--evaluate-only",
+            "--out-dir",
+            str(autodl_dir),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert cli_autodl.returncode == 0, cli_autodl.stdout + cli_autodl.stderr
+
+    # (f) meta.json carries git_head + MANIFEST.sha256 covers it.
+    meta_dir = tmp_path / "meta_provenance"
+    paths = gate5b_runner.write_meta_and_manifest(meta_dir, {"stage": "unit_meta"})
+    loaded_meta = json.loads(Path(paths["meta_path"]).read_text(encoding="utf-8"))
+    assert re.fullmatch(r"[0-9a-f]{40}", loaded_meta["git_head"])
+    assert loaded_meta["git_head_short"] == loaded_meta["git_head"][:7]
+    assert isinstance(loaded_meta["git_dirty"], bool)
+    meta_entries = _manifest_entries(meta_dir / "MANIFEST.sha256")
+    assert "meta.json" in meta_entries
+    assert verify_sha256_manifest(meta_dir / "MANIFEST.sha256")["ok"] is True
+
+    # (g) ensure_peft_adapter_exported emits export metadata + MANIFEST.sha256 with adapter_config SHA256.
+    ckpt_root = tmp_path / "movement_ckpt"
+    adapter_dir = ckpt_root / "global_step_3" / "actor" / "lora_adapter"
+    adapter_dir.mkdir(parents=True)
+    adapter_cfg_path = adapter_dir / "adapter_config.json"
+    adapter_cfg_path.write_text(json.dumps({"r": 32, "lora_alpha": 32}), encoding="utf-8")
+    exported = movement.ensure_peft_adapter_exported(ckpt_root, tmp_path / "out_adapter", verl_dir=tmp_path)
+    assert exported == adapter_dir
+    export_meta_path = adapter_dir / "adapter_export_meta.json"
+    assert export_meta_path.exists()
+    export_meta = json.loads(export_meta_path.read_text(encoding="utf-8"))
+    assert export_meta["adapter_config_path"] == str(adapter_cfg_path)
+    assert export_meta["adapter_config_sha256"] == sha256_file(adapter_cfg_path)
+    assert re.fullmatch(r"[0-9a-f]{40}", export_meta["git_head"])
+    assert export_meta["git_head_short"] == export_meta["git_head"][:7]
+    assert isinstance(export_meta["git_dirty"], bool)
+    adapter_entries = _manifest_entries(adapter_dir / "MANIFEST.sha256")
+    assert "adapter_config.json" in adapter_entries
+    assert "adapter_export_meta.json" in adapter_entries
+    assert verify_sha256_manifest(adapter_dir / "MANIFEST.sha256")["ok"] is True

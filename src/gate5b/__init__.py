@@ -26,8 +26,16 @@ from .env_adapter import (  # noqa: E402,F401
     filter_quarantined_train_rows,
 )
 from .reward import classify_tool_error  # noqa: E402,F401
+from .telemetry import (  # noqa: E402,F401
+    collect_git_provenance,
+    verify_sha256_manifest,
+    write_sha256_manifest,
+)
 
 __all__ = [
+    "collect_git_provenance",
+    "write_sha256_manifest",
+    "verify_sha256_manifest",
     "MIN_TASK_TEXT_CHARS",
     "QUARANTINED_TRAIN_TASKS",
     "filter_quarantined_train_rows",

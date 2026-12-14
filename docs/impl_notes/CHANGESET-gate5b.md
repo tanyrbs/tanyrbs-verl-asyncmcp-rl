@@ -376,3 +376,32 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 ```
 
 - `git status --short`：仅允许的 DS 文件（含新增 `pyproject.toml` / `src/gate5b/evidence_collector.py`）及并发 anti/baseline-worker 改动；`git status --short -- data/frozen` 为空；未提交、未切分支、未 live upload。
+
+## 12. Gate 5b Engineering Closure R1 — M1 Fail-Closed Hardening & `git_head`/Manifest (2026-12-15)
+
+**M0b baseline commit**: `f3e9cd0fbcb59fe93d2c6e6407965d0cd4d26ae4`（28 个 DS 文件原子基线；0 anti/Base/frozen 文件）。
+
+**M1 changes**:
+1. `scripts/verl_gate5b_1step.py`: `_extract_lora_alpha_meta()` fail-closed — 删除 `composed_cfg_fallback` 分支，仅接受运行时 `adapter_config.json` / `lora_train_meta.json` / `gate5b_merge_meta.json`（或显式运行时 dict）；缺失或缺 `lora_alpha` 时输出 `lora_alpha=None`, `lora_alpha_source="missing_runtime_lora_meta"`, `lora_alpha_runtime_verified=False`。`evaluate_1step_evidence()` 不再从 `composed_cfg.lora_alpha` 回退，并把上述状态/`git_head` 写入 `evidence.json`。新增 `--evaluate-only`（缺 `evidence.json` 或评估失败返回非零）。`assemble_1step_evidence()` 以显式 `tool_records` 列表为权威（空列表 fail-closed）。
+2. `src/gate5b/telemetry.py` + `__init__.py`: 新增导出 `collect_git_provenance(repo_root)`（`git_head` 40-hex 或 `"UNKNOWN"`+`git_error`、`git_head_short`、`git_dirty`）、`write_sha256_manifest(out_dir)`（`<sha256>  <relpath>` 覆盖 `*.json/*.jsonl/adapter_config.json`）与 `verify_sha256_manifest()`。
+3. `src/gate5b/runner.py`: `write_meta_and_manifest()` 注入 git provenance 并写 sha256sum 格式 `MANIFEST.sha256`。
+4. `scripts/gate5b_autodl_run.py`: `assemble_autodl_report()` 写入 `git_head/git_head_short/git_dirty/git_error` 并更新 `MANIFEST.sha256`；新增 `--evaluate-only`（缺 `autodl_report.json` 返回非零）。
+5. `scripts/verl_movement_gate_3step.py`: movement verdict JSON 写入 git provenance；`ensure_peft_adapter_exported()` 写 `adapter_export_meta.json`（含 `adapter_config_path`、`adapter_config_sha256`、git provenance）与 adapter 目录 `MANIFEST.sha256`；`main()` meta 记录 `adapter_config_sha256`/`adapter_export_meta_path`。
+6. `tests/ds_audit/gate5b_smoke.py`: 新增 `test_m1_fail_closed_runtime_lora_meta_and_cli_evaluate_only`、`test_m1_missing_tool_records_missing_reports_and_provenance`。
+
+**Updated file SHA256（M1）**:
+
+| Path | SHA256 |
+|---|---|
+| `scripts/verl_gate5b_1step.py` | `28c2bf9eaacce9d176da6f3b30d0e82d8982567047d8df9be196fcf8c24ccc44` |
+| `scripts/gate5b_autodl_run.py` | `23d91a3699b1e8f67d03aaaadf3fbaab6f0d10c3b8c8a4b55673f007c8aed6e8` |
+| `scripts/verl_movement_gate_3step.py` | `0ea70a456c0e00a9a52b68a4606e94ccc01ad8eaf60c5d5d5244473a011ae928` |
+| `src/gate5b/telemetry.py` | `1792b0c47bf07057e74a084bc958c2c6daa2dd1967b92360e8784d555bfda2cb` |
+| `src/gate5b/runner.py` | `77e904bed6f66ab1771f2cf79722868b130e15eb51c7b37e6857e9620ee788d5` |
+| `src/gate5b/__init__.py` | `acc201bb82a5c316871e7e9c3feded7d0eb7e1120d9cc6d9345282f9e06ea5fc` |
+| `tests/ds_audit/gate5b_smoke.py` | `6cdfbd7fcd905ca944c627e8bcbf057a73e310cda279f124df1486f0a83d56ca` |
+
+**Verification (verbatim)**:
+- `python -m py_compile src/gate5b/*.py scripts/verl_gate5b_1step.py scripts/verl_movement_gate_3step.py scripts/gate5b_autodl_run.py tests/ds_audit/gate5b_smoke.py` -> exit 0
+- `python -m pytest tests/ds_audit/ -v` -> `60 passed in 62.52s (0:01:02)`（53 gate5b smoke + 7 existing ULP）
+- `python scripts/validate_verl_patch.py --verl-dir "C:\Users\23899.THT\AppData\Local\Temp\verl-9cd40aa-readonly"` -> `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA`（exit 0）
