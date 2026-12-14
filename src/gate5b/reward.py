@@ -479,7 +479,15 @@ def compute_score(
         "data_source": str(data_source),
     }
     if isinstance(info.get("gate5b_traj"), dict):
-        result["gate5b_traj"] = info["gate5b_traj"]
+        # Sync authoritative reward r_task / track state into serialized trajectory so
+        # Track B boundary (+0.5) and Track A verified outcomes agree in advantage hook.
+        traj_out = dict(info["gate5b_traj"])
+        traj_out["r_task"] = float(r_task)
+        traj_out["is_infra_5xx"] = False
+        traj_out["ever_mutated_db"] = bool(ever_mutated_db)
+        traj_out["had_hallucinated_tool"] = bool(had_hallucinated_tool)
+        traj_out["boundary_mode"] = boundary_mode
+        result["gate5b_traj"] = traj_out
     return _append_reward_evidence(info, result)
 
 

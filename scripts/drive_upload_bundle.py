@@ -46,6 +46,7 @@ GATE5B_BUNDLE_RELPATHS = [
     "scripts/verl_gate5b_1step.py",
     "scripts/verl_movement_gate_3step.py",
     "scripts/gate5b_autodl_run.py",
+    "scripts/verify_openenv_e2e_1task.py",
     "scripts/colab_bootstrap_verl.sh",
     "scripts/merge_movement_probe.py",
     "scripts/bf16_merge_ulp_probe.py",

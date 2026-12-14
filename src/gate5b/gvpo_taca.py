@@ -79,6 +79,9 @@ class TrajectoryRecord:
     ever_mutated_db: bool = False
     final_answer: str = ""
     error_classifier_version: str = ERROR_CLASSIFIER_VERSION
+    tools_schema_count: int = 0
+    tools_schema_sha256: str = ""
+    tools_injected_into_chat_template: bool = False
 
     def __post_init__(self) -> None:
         if self.response_len != len(self.response_mask):
@@ -103,6 +106,9 @@ def trajectory_to_dict(traj: TrajectoryRecord) -> dict[str, Any]:
         "ever_mutated_db": traj.ever_mutated_db,
         "final_answer": traj.final_answer,
         "error_classifier_version": traj.error_classifier_version,
+        "tools_schema_count": int(traj.tools_schema_count),
+        "tools_schema_sha256": str(traj.tools_schema_sha256),
+        "tools_injected_into_chat_template": bool(traj.tools_injected_into_chat_template),
         "turns": [
             {
                 "turn_idx": sp.turn_idx,
@@ -155,6 +161,9 @@ def trajectory_from_dict(raw: dict[str, Any]) -> TrajectoryRecord:
         ever_mutated_db=bool(raw.get("ever_mutated_db", False)),
         final_answer=str(raw.get("final_answer", "")),
         error_classifier_version=str(raw.get("error_classifier_version", ERROR_CLASSIFIER_VERSION)),
+        tools_schema_count=int(raw.get("tools_schema_count", 0) or 0),
+        tools_schema_sha256=str(raw.get("tools_schema_sha256", "") or ""),
+        tools_injected_into_chat_template=bool(raw.get("tools_injected_into_chat_template", False)),
     )
 
 

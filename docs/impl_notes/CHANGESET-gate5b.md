@@ -405,3 +405,49 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 - `python -m py_compile src/gate5b/*.py scripts/verl_gate5b_1step.py scripts/verl_movement_gate_3step.py scripts/gate5b_autodl_run.py tests/ds_audit/gate5b_smoke.py` -> exit 0
 - `python -m pytest tests/ds_audit/ -v` -> `60 passed in 62.52s (0:01:02)`（53 gate5b smoke + 7 existing ULP）
 - `python scripts/validate_verl_patch.py --verl-dir "C:\Users\23899.THT\AppData\Local\Temp\verl-9cd40aa-readonly"` -> `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA`（exit 0）
+
+### 12.1 Gate 5b Engineering Closure R1 — M2 Real HTTP+SQLite OpenEnv E2E 1-Task Harness (2026-12-15)
+
+**M2 changes**:
+1. `src/gate5b/awm_agent_loop.py`: real `list_tools` JSON schemas normalized (`normalize_tool_schemas`, `tool_schema_fingerprint`) and rendered into chat template — HF `tokenizer.apply_chat_template(..., tools=...)` when available, exact deterministic Hermes `<tools>...</tools>` system-block formatter fallback when tokenizer-free; fail-closed if real tools exist but are not injected. Records `tools_schema_count`, `tools_schema_sha256`, `tools_injected_into_chat_template` in trajectory `extra_fields`, `gate5b_traj`, and runtime trajectory evidence (now also includes full `tool_records` + `rendered_prompt_preview`).
+2. `src/gate5b/gvpo_taca.py`: `TrajectoryRecord` adds `tools_schema_count` / `tools_schema_sha256` / `tools_injected_into_chat_template` (round-trips through `trajectory_to_dict`/`trajectory_from_dict`).
+3. `src/gate5b/reward.py`: `compute_score()` syncs authoritative `r_task` / `ever_mutated_db` / `boundary_mode` into returned `gate5b_traj` so Track B `+0.5` boundary refusal reaches `gvpo_taca`.
+4. `src/gate5b/env_adapter.py`: localhost HTTP requests bypass system proxy (`ProxyHandler({})` for `127.0.0.1`/`localhost`/`::1`).
+5. New `scripts/verify_openenv_e2e_1task.py` (strictly labeled modes, never conflated):
+   - `--mode local_http_sqlite`: real `ThreadingHTTPServer` on `127.0.0.1:0` implementing `/reset`, `/list_tools`, `/call_tool`, `/verify`, `/done` (+ `/verify_and_close`, `/close` aliases) backed by real per-session SQLite DBs under isolated shm root seeded from a clean frozen task in `data/frozen/awm_train_candidates.csv` (quarantine respected; frozen read-only); ZERO `transport=` mock; 4-trajectory batch: Track A pass `+1.0` (write mutates DB hash), Track A fail `-1.0` (same prompt group), Track B boundary refusal `+0.5` (zero DB mutation, no fake refusal), controlled real HTTP 503 infra trajectory (`failure_keys` only); `v1_advantage_hook` → `gvpo_taca` non-zero finite advantages with observation-span advantages strictly `0.0`; `shm_leak_count == 0`.
+   - `--mode live_openenv`: official `OpenEnv@be4c714` HTTP server (`--server-url`) or official in-process `AWMEnvironment` (`--openenv-dir` + `--awm-data-dir`) Stage A pre-flight using schema-driven Hermes policy.
+   - Reads local/WSL official OpenEnv+awm_data availability read-only and records `official_openenv_local_check` truthfully (`available=false`, nothing downloaded on this machine).
+6. `scripts/drive_upload_bundle.py`: `verify_openenv_e2e_1task.py` added to `--bundle gate5b`.
+7. `tests/ds_audit/gate5b_smoke.py`: new `test_m2_real_http_sqlite_openenv_e2e_zero_mock` + bundle assertion for `verify_openenv_e2e_1task.py`.
+
+**Updated file SHA256（M2）**:
+
+| Path | SHA256 |
+|---|---|
+| `scripts/verify_openenv_e2e_1task.py` | `cc130400f40af8fb3257cf9d9977c504f4d219dea61de8b60c33e104bb25a1d8` |
+| `scripts/drive_upload_bundle.py` | `333f9106874b4e7248477c1e29f4c25c9987c47fea95c7a056159a98b4700a9c` |
+| `src/gate5b/awm_agent_loop.py` | `7d666d407f0149faf3b36cba3c67da69862d3fa63d14458968e4f57ddb5d4c28` |
+| `src/gate5b/env_adapter.py` | `5aa348bf28b0e2f463e4ea867c3f27daecb161d4164c253f08dc320b78503730` |
+| `src/gate5b/gvpo_taca.py` | `1b6d7b2dd23d134d534588aa151fa9e2abce5ac838e4b30b0ae3537573a1458f` |
+| `src/gate5b/reward.py` | `535830883f7f81e62326796c1e5aca1d849b37cbf912885a65c865a98ce91b05` |
+| `tests/ds_audit/gate5b_smoke.py` | `9a3a7fc2528b9e4d6e946f183112aeaa799a35e2aa6d6951495fadcdca395c94` |
+
+**Evidence artifacts (`docs/impl_notes/runs/gate5b_local_e2e/evidence/`)**:
+
+| Path | SHA256 |
+|---|---|
+| `docs/impl_notes/runs/gate5b_local_e2e/evidence/trajectories.jsonl` | `5b0780d342106c01e72fdf4ceccb6d1b10b78dc135ae1ca9359e159ec1da7438` |
+| `docs/impl_notes/runs/gate5b_local_e2e/evidence/e2e_report.json` | `641e5b6849a2ad43e6382cb309cd6cd04a3fe7560b08f466b3c0d835eb677cf3` |
+| `docs/impl_notes/runs/gate5b_local_e2e/evidence/MANIFEST.sha256` | `e6fedda7c79465398688fbbf19afe8936463a6ce3326feb4d454696241d2342e` |
+
+**Commit SHAs**:
+- `M0b_sha`: `f3e9cd0fbcb59fe93d2c6e6407965d0cd4d26ae4`
+- `M1_sha`: `639c0f8f0f69d6444ac542a769a5d87614403bf9`
+- `M2_sha`: `<recorded in the follow-up docs commit that updates this line with git rev-parse HEAD; commit message: feat(gate5b): add real HTTP+SQLite OpenEnv E2E 1-task harness and evidence>`
+
+**Verification (verbatim)**:
+- `python -m pytest tests/ds_audit/ -v` -> `61 passed in 76.35s (0:01:16)`
+- `python scripts/validate_verl_patch.py --verl-dir "C:\Users\23899.THT\AppData\Local\Temp\verl-9cd40aa-readonly"` -> `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA`（exit 0）
+- `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_bundle_check_r1"` -> exit 0；`num_files=27`；`max_file_bytes=583680`；`max_observed_file_bytes=154704`；`scripts/verify_openenv_e2e_1task.py` 已纳入
+- `python scripts/verify_openenv_e2e_1task.py --mode local_http_sqlite --out-dir docs/impl_notes/runs/gate5b_local_e2e/evidence` -> exit 0；`passed=true`；`r_task_values=[1.0, -1.0, 0.5]`；`shm_leak_count=0`；`official_openenv_local_check.available=false`；`manifest_verified.ok=true`
+- `git status --short -- data/frozen` -> 空（exit 0）

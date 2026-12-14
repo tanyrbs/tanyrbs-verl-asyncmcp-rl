@@ -11,6 +11,7 @@ tool_records, verifier_invoked, error_classifier_version, ...).
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import logging
@@ -48,6 +49,86 @@ SYSTEM_PROMPT = (
 )
 
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+
+
+def normalize_tool_schemas(tools: Any) -> list[dict[str, Any]]:
+    """Canonicalize real AWM tool schemas into OpenAI/Hermes function form."""
+    out: list[dict[str, Any]] = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        if isinstance(t.get("function"), dict):
+            fn = t["function"]
+            name = str(fn.get("name", "") or "").strip()
+            desc = str(fn.get("description", "") or "")
+            params = fn.get("parameters")
+            if not isinstance(params, dict):
+                params = {"type": "object", "properties": {}}
+            if not name:
+                continue
+            out.append(
+                {
+                    "type": "function",
+                    "function": {"name": name, "description": desc, "parameters": params},
+                }
+            )
+        else:
+            name = str(t.get("name", "") or "").strip()
+            if not name:
+                continue
+            params = t.get("input_schema", t.get("parameters"))
+            if not isinstance(params, dict):
+                params = {"type": "object", "properties": {}}
+            out.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": str(t.get("description", "") or ""),
+                        "parameters": params,
+                    },
+                }
+            )
+    return out
+
+
+def tool_schema_fingerprint(tools: list[dict[str, Any]]) -> tuple[int, str]:
+    canon = json.dumps(tools, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return len(tools), hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def format_hermes_tools_block(tools: list[dict[str, Any]]) -> str:
+    """Deterministic Hermes/Qwen3 ``<tools>...</tools>`` system block."""
+    lines = ["<tools>"]
+    for tool in tools:
+        lines.append(json.dumps(tool, ensure_ascii=False, sort_keys=True))
+    lines.append("</tools>")
+    return "\n".join(lines)
+
+
+def format_hermes_chat_prompt(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> str:
+    """Tokenizer-free deterministic Hermes chat prompt with real ``<tools>``."""
+    msgs = [dict(m) for m in (messages or [])]
+    tool_list = list(tools or [])
+    if tool_list:
+        block = format_hermes_tools_block(tool_list)
+        sys_idx = next((i for i, m in enumerate(msgs) if str(m.get("role")) == "system"), None)
+        if sys_idx is None:
+            msgs.insert(0, {"role": "system", "content": block})
+        else:
+            content = str(msgs[sys_idx].get("content", "") or "")
+            if "<tools>" not in content:
+                msgs[sys_idx]["content"] = (content.rstrip() + "\n\n" + block).strip()
+    lines: list[str] = []
+    for m in msgs:
+        role = str(m.get("role", "user") or "user")
+        content = str(m.get("content", "") or "")
+        lines.append(f"<|im_start|>{role}\n{content}<|im_end|>")
+    lines.append("<|im_start|>assistant\n")
+    return "\n".join(lines)
 
 
 def parse_hermes_tool_calls(text: str) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
@@ -185,6 +266,9 @@ class AWMMCPAgentLoop(_Base):
         self.transport = transport
         self.system_prompt = system_prompt or SYSTEM_PROMPT
         self.last_shm_clean: dict[str, Any] | None = None
+        self._last_prompt_text: str = ""
+        self._last_tools_injected: bool = False
+        self._last_prompt_renderer: str = ""
 
     # ------------------------------------------------------------------
     # Config/tokenization helpers
@@ -238,26 +322,51 @@ class AWMMCPAgentLoop(_Base):
                         pass
         return "".join(chr((int(i) % 90) + 33) for i in token_ids)
 
-    def _encode_messages_fallback(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> list[int]:
+    def _tools_rendered_in_text(self, text: str, tools: list[dict[str, Any]]) -> bool:
+        if not tools:
+            return True
+        if "<tools>" not in text or "</tools>" not in text:
+            return False
+        for tool in tools:
+            name = str((tool.get("function") or {}).get("name", "") or "")
+            if name and name not in text:
+                return False
+        return True
+
+    def _render_messages_text(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+    ) -> tuple[str, bool, str]:
+        """Render chat prompt with real tool schemas (HF template or deterministic Hermes)."""
+        tool_list = list(tools or [])
         tok = self.tokenizer
         if tok is not None:
             act = getattr(tok, "apply_chat_template", None)
             if callable(act):
                 try:
-                    rendered = act(messages, tools=tools or None, tokenize=False, add_generation_prompt=True)
-                    if isinstance(rendered, str):
-                        return self._encode_text(rendered)
+                    rendered = act(messages, tools=tool_list or None, tokenize=False, add_generation_prompt=True)
+                    if isinstance(rendered, str) and rendered.strip() and self._tools_rendered_in_text(rendered, tool_list):
+                        return rendered, bool(tool_list), "tokenizer_apply_chat_template"
                 except Exception:  # noqa: BLE001
-                    pass
-        text = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages)
-        if tools:
-            text += "\nTOOLS:" + json.dumps(tools, ensure_ascii=False, sort_keys=True)
+                    logger.warning("apply_chat_template failed; using deterministic Hermes formatter", exc_info=True)
+        text = format_hermes_chat_prompt(messages, tool_list)
+        injected = bool(tool_list) and self._tools_rendered_in_text(text, tool_list)
+        return text, injected, "deterministic_hermes_fallback"
+
+    def _encode_messages_fallback(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> list[int]:
+        text, injected, renderer = self._render_messages_text(messages, tools)
+        self._last_prompt_text = text
+        self._last_tools_injected = bool(injected)
+        self._last_prompt_renderer = renderer
         return self._encode_text(text)
 
     async def _build_initial_prompt(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[int]:
         if hasattr(self, "ct_build_initial_tokens"):
             try:
                 ids = await self.ct_build_initial_tokens(messages, tools=tools)
+                preview_text, rendered_ok, renderer = self._render_messages_text(messages, tools)
+                self._last_prompt_text = preview_text
+                self._last_tools_injected = bool(tools) and bool(rendered_ok)
+                self._last_prompt_renderer = f"verl_ct_build_initial_tokens:{renderer}"
                 return [int(x) for x in ids]
             except Exception:  # noqa: BLE001
                 logger.warning("ct_build_initial_tokens failed; using fallback tokenization", exc_info=True)
@@ -543,6 +652,8 @@ class AWMMCPAgentLoop(_Base):
                     tools_schema = []
             if not tools_schema:
                 tools_schema = list(reset_resp.get("tools") or extra_info.get("tools") or [])
+            tools_schema = normalize_tool_schemas(tools_schema)
+            tools_schema_count, tools_schema_sha256 = tool_schema_fingerprint(tools_schema)
             task_text = str(reset_resp.get("task") or "")
             messages: list[dict[str, Any]] = [dict(m) for m in raw_prompt] if isinstance(raw_prompt, list) else []
             if not messages:
@@ -554,7 +665,18 @@ class AWMMCPAgentLoop(_Base):
                     messages.append({"role": "user", "content": task_text})
             if not any(m.get("role") == "system" for m in messages):
                 messages.insert(0, {"role": "system", "content": self.system_prompt})
+            self._last_prompt_text = ""
+            self._last_tools_injected = False
+            self._last_prompt_renderer = ""
             prompt_ids = await self._build_initial_prompt(messages, tools_schema)
+            rendered_prompt_text = str(self._last_prompt_text or "")
+            tools_injected = bool(tools_schema_count > 0 and self._last_tools_injected)
+            if tools_schema_count > 0 and not tools_injected:
+                raise RuntimeError(
+                    "gate5b fail-closed: real AWM tool schemas from list_tools were not injected "
+                    "into the chat template prompt"
+                )
+            rendered_prompt_preview = rendered_prompt_text[:1000]
             runtime_token_ids = list(prompt_ids)
 
             if not infra_flag:
@@ -781,6 +903,9 @@ class AWMMCPAgentLoop(_Base):
                     final_answer=final_text,
                     error_classifier_version=ERROR_CLASSIFIER_VERSION,
                 )
+            traj.tools_schema_count = int(tools_schema_count)
+            traj.tools_schema_sha256 = str(tools_schema_sha256)
+            traj.tools_injected_into_chat_template = bool(tools_injected)
             tool_records_payload = [asdict(r) if is_dataclass(r) else dict(r) for r in self._tool_records]
             had_halluc = bool(
                 (verify_result.get("had_hallucinated_tool", False) if verify_result else False)
@@ -814,6 +939,10 @@ class AWMMCPAgentLoop(_Base):
                 "injected_5xx": bool(inject_5xx or extra_info.get("force_5xx", False)),
                 "boundary_mode": boundary_mode,
                 "had_hallucinated_tool": had_halluc,
+                "tools_schema_count": int(tools_schema_count),
+                "tools_schema_sha256": str(tools_schema_sha256),
+                "tools_injected_into_chat_template": bool(tools_injected),
+                "rendered_prompt_preview": rendered_prompt_preview,
                 "error_classifier_version": ERROR_CLASSIFIER_VERSION,
                 "gate5b_traj": trajectory_to_dict(traj),
                 "turn_scores": [],
@@ -841,11 +970,16 @@ class AWMMCPAgentLoop(_Base):
                         "task_idx": int(task_idx),
                         "boundary_mode": boundary_mode,
                         "tool_calls_count": len(tool_records_payload),
+                        "tool_records": tool_records_payload,
                         "gate5b_traj_present": isinstance(extra_fields.get("gate5b_traj"), dict),
                         "verifier_invoked": bool(verifier_invoked),
                         "infra_5xx": bool(infra_flag),
                         "injected_5xx": bool(inject_5xx or extra_info.get("force_5xx", False)),
                         "r_task": float(verify_result["r_task"]) if verify_result and "r_task" in verify_result else None,
+                        "tools_schema_count": int(tools_schema_count),
+                        "tools_schema_sha256": str(tools_schema_sha256),
+                        "tools_injected_into_chat_template": bool(tools_injected),
+                        "rendered_prompt_preview": rendered_prompt_preview,
                         "topk_check": topk_check_summary,
                         "error_classifier_version": ERROR_CLASSIFIER_VERSION,
                     }
@@ -906,5 +1040,9 @@ class AWMMCPAgentLoop(_Base):
 __all__ = [
     "AWMMCPAgentLoop",
     "SYSTEM_PROMPT",
+    "format_hermes_chat_prompt",
+    "format_hermes_tools_block",
+    "normalize_tool_schemas",
     "parse_hermes_tool_calls",
+    "tool_schema_fingerprint",
 ]

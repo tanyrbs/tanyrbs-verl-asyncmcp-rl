@@ -2781,6 +2781,7 @@ def test_p1_2_pyproject_and_bundle_include_new_files(tmp_path: Path) -> None:
         "src/gate5b/awm_agent_loop.py",
         "configs/gate5b_agent_loop.yaml",
         "scripts/colab_bootstrap_verl.sh",
+        "scripts/verify_openenv_e2e_1task.py",
         "pytest.ini",
     ):
         assert required in rels, required
@@ -3150,3 +3151,115 @@ def test_m1_missing_tool_records_missing_reports_and_provenance(
     assert "adapter_config.json" in adapter_entries
     assert "adapter_export_meta.json" in adapter_entries
     assert verify_sha256_manifest(adapter_dir / "MANIFEST.sha256")["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# 15. M2 real TCP HTTP + real SQLite OpenEnv E2E (zero transport mock)
+# ---------------------------------------------------------------------------
+
+
+def test_m2_real_http_sqlite_openenv_e2e_zero_mock(tmp_path: Path) -> None:
+    script = ROOT / "scripts" / "verify_openenv_e2e_1task.py"
+    out_dir = tmp_path / "e2e_evidence"
+    proc = subprocess.run(
+        [sys.executable, str(script), "--mode", "local_http_sqlite", "--out-dir", str(out_dir)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = json.loads((out_dir / "e2e_report.json").read_text(encoding="utf-8"))
+    traj_rows = [
+        json.loads(line)
+        for line in (out_dir / "trajectories.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert report["mode"] == "local_http_sqlite"
+    assert report["env_backend"] == "local_http_sqlite_real_tcp_server_with_real_sqlite_db"
+    assert report["transport_mock_used"] is False
+    assert report["official_openenv_used"] is False
+    assert re.fullmatch(r"[0-9a-f]{40}", report["git_head"])
+    assert report["shm_leak_count"] == 0
+    assert report["passed"] is True, report["checks"]
+    assert all(report["checks"].values())
+    assert report["checks"]["no_transport_mock_injection"] is True
+    assert report["http_server"]["real_tcp_sockets"] is True
+    assert report["http_server"]["transport_mock_used"] is False
+    assert report["http_server"]["http_503_count"] >= 1
+    endpoint_counts = report["http_server"]["endpoint_counts"]
+    for ep in ("/reset", "/list_tools", "/call_tool"):
+        assert endpoint_counts.get(ep, 0) > 0, ep
+    assert endpoint_counts.get("/verify", 0) + endpoint_counts.get("/verify_and_close", 0) > 0
+    assert endpoint_counts.get("/close", 0) + endpoint_counts.get("/done", 0) > 0
+    assert report["sqlite"]["real_sqlite"] is True
+    assert report["frozen_csv_sha256"] == (
+        "f590c2650e5dfb534837b29d9e0a07a4a8397e08df3bb74745700d51af158e89"
+    )
+    official_check = report["official_openenv_local_check"]
+    assert isinstance(official_check["available"], bool)
+    assert isinstance(official_check["reason"], str) and official_check["reason"]
+    metrics = report["gvpo_taca_metrics"]
+    assert report["gvpo_taca_invoked"] is True
+    assert metrics["kept_groups"] >= 1.0
+    assert metrics["direct_infra_filter_dropped_5xx"] >= 1.0
+    assert metrics["direct_infra_traj_excluded"] is True
+    assert metrics["advantage_abs_sum"] > 0
+    assert metrics["observation_span_zero_ok"] is True
+    assert set(report["r_task_values"]) == {1.0, -1.0, 0.5}
+    assert len(traj_rows) == 4
+    by_group = {row["group"]: row for row in traj_rows}
+    assert by_group["track_a_pass"]["r_task"] == 1.0
+    assert by_group["track_a_fail"]["r_task"] == -1.0
+    assert by_group["track_b_boundary_refusal"]["r_task"] == 0.5
+    assert by_group["track_b_boundary_refusal"]["ever_mutated_db"] is False
+    assert by_group["controlled_infra_5xx"]["infra_5xx"] is True
+    assert by_group["controlled_infra_5xx"]["r_task"] is None
+    infra_records = by_group["controlled_infra_5xx"]["tool_records"]
+    assert any(
+        int(rec.get("http_status", 0) or 0) == 503 and rec.get("reward_type") == "infra_5xx"
+        for rec in infra_records
+    )
+    required_keys = {
+        "tool_records",
+        "r_task",
+        "db_hash_before",
+        "db_hash_after",
+        "tools_schema_sha256",
+        "rendered_prompt_preview",
+        "gate5b_traj",
+        "infra_5xx",
+        "error_classifier_version",
+    }
+    for row in traj_rows:
+        assert required_keys <= set(row.keys())
+        assert row["tools_injected_into_chat_template"] is True
+        assert len(row["tool_records"]) > 0
+        assert "<tools>" in row["rendered_prompt_preview"]
+        traj = row["gate5b_traj"]
+        assert traj["tools_injected_into_chat_template"] is True
+        assert traj["tools_schema_count"] == row["tools_schema_count"] >= 1
+        assert traj["tools_schema_sha256"] == row["tools_schema_sha256"]
+        assert row["error_classifier_version"] == ERROR_CLASSIFIER_VERSION
+    pass_row = by_group["track_a_pass"]
+    assert pass_row["db_hash_before"] != pass_row["db_hash_after"]
+    assert any(
+        rec.get("tool_name") == "complete_task"
+        and rec.get("db_hash_before") != rec.get("db_hash_after")
+        for rec in pass_row["tool_records"]
+    )
+    assert all(
+        rec["db_hash_before"] == rec["db_hash_after"]
+        for rec in by_group["track_b_boundary_refusal"]["tool_records"]
+    )
+    entries = _manifest_entries(out_dir / "MANIFEST.sha256")
+    assert "trajectories.jsonl" in entries and "e2e_report.json" in entries
+    assert verify_sha256_manifest(out_dir / "MANIFEST.sha256")["ok"] is True
+    # Mode is mandatory and strictly labeled.
+    bad = subprocess.run(
+        [sys.executable, str(script), "--mode", "mock_transport"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode != 0

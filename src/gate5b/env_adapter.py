@@ -260,6 +260,7 @@ class AWMEnvClient:
         if self.official_env is not None:
             return self._official_env_post(endpoint, payload)
         import urllib.error
+        import urllib.parse
         import urllib.request
 
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
@@ -268,8 +269,14 @@ class AWMEnvClient:
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            if host in {"127.0.0.1", "localhost", "::1"}:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                resp_cm = opener.open(req, timeout=self.timeout)
+            else:
+                resp_cm = urllib.request.urlopen(req, timeout=self.timeout)
+            with resp_cm as resp:
                 out = json.loads(resp.read().decode("utf-8"))
                 if not isinstance(out, dict):
                     raise RuntimeError(f"non-dict response from {url}: {type(out).__name__}")
