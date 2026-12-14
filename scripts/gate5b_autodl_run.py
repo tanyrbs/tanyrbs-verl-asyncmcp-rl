@@ -30,7 +30,7 @@ from gate5b.runner import (  # noqa: E402
     compose_verl_config,
     find_verl_dir,
     prepare_gate5b_prompt_jsonl,
-    resolve_model_path,
+    resolve_model_path_info,
     run_patch_validation,
     subprocess_env,
     write_meta_and_manifest,
@@ -313,7 +313,8 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --verl-dir (or GATE5B_VERL_DIR) is required", file=sys.stderr)
         return 2
     prompt_info = prepare_gate5b_prompt_jsonl(out_dir, limit=16)
-    model_path = resolve_model_path(getattr(args, "model_path", None))
+    model_info = resolve_model_path_info(getattr(args, "model_path", None))
+    model_path = model_info["model_path"]
     ov_1 = build_autodl_overrides(out_dir, steps=1)
     ov_1["data.train_files"] = prompt_info["path"]
     ov_1["data.val_files"] = prompt_info["path"]
@@ -333,6 +334,13 @@ def main(argv: list[str] | None = None) -> int:
         "configs": [str(cfg_1step_path), str(cfg_10step_path)],
         "commands": [cmd_1step, cmd_10step],
         "model_path_resolved": model_path,
+        "model_path_source": model_info["model_path_source"],
+        "model_path_is_local": bool(model_info["model_path_is_local"]),
+        "data_train_files": prompt_info["path"],
+        "data_val_files": prompt_info["path"],
+        "data_files_prepared_jsonl": True,
+        "data_source_frozen_csv_sha256": prompt_info["source_sha256"],
+        "data_source_frozen_csv_expected_sha256": prompt_info["source_expected"],
         "prompts_source": prompt_info,
         "patch_validation": patch_status,
         "dry_run": bool(args.dry_run),

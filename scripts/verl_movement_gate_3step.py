@@ -36,7 +36,7 @@ from gate5b.runner import (  # noqa: E402
     compose_verl_config,
     find_verl_dir,
     prepare_gate5b_prompt_jsonl,
-    resolve_model_path,
+    resolve_model_path_info,
     run_patch_validation,
     subprocess_env,
     write_meta_and_manifest,
@@ -387,7 +387,8 @@ def main(argv: list[str] | None = None) -> int:
     prompt_info = prepare_gate5b_prompt_jsonl(out_dir, limit=8)
     overrides["data.train_files"] = prompt_info["path"]
     overrides["data.val_files"] = prompt_info["path"]
-    model_path = resolve_model_path(args.model_path or args.base_model)
+    model_info = resolve_model_path_info(args.model_path or args.base_model)
+    model_path = model_info["model_path"]
     overrides["actor_rollout_ref.model.path"] = model_path
     config_path = compose_verl_config(verl_dir, args.config, out_dir, overrides, model_path=model_path)
     cmd = build_main_ppo_cmd(config_path)
@@ -397,6 +398,13 @@ def main(argv: list[str] | None = None) -> int:
         "verl_commit": "9cd40aac10c2412ddb31fcc1728a14d0501e83a4",
         "config": str(config_path),
         "model_path_resolved": model_path,
+        "model_path_source": model_info["model_path_source"],
+        "model_path_is_local": bool(model_info["model_path_is_local"]),
+        "data_train_files": prompt_info["path"],
+        "data_val_files": prompt_info["path"],
+        "data_files_prepared_jsonl": True,
+        "data_source_frozen_csv_sha256": prompt_info["source_sha256"],
+        "data_source_frozen_csv_expected_sha256": prompt_info["source_expected"],
         "prompt_kind": "synthetic_weight_movement_probe_not_awm_eval",
         "prompts_source": prompt_info,
         "overrides": overrides,

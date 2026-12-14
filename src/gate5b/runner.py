@@ -13,6 +13,8 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PATCH = REPO_ROOT / "patches" / "verl_9cd40aa_gate5b.patch"
 VALIDATOR = REPO_ROOT / "scripts" / "validate_verl_patch.py"
+MODEL_HF_ID = "Qwen/Qwen3-4B-Instruct-2507"
+ALLOWED_DATA_FILE_SUFFIXES = (".jsonl", ".parquet")
 
 
 class RunnerError(RuntimeError):
@@ -38,17 +40,72 @@ def load_yaml(path: str | os.PathLike[str]) -> dict[str, Any]:
     return data
 
 
-def resolve_model_path(explicit: str | None = None) -> str:
-    """Resolve base model path: explicit -> GATE5B_MODEL_PATH -> local Colab cache -> HF id."""
+def local_model_candidates() -> list[Path]:
+    """Known local/Drive cache model directories, in priority order."""
+    candidates = [
+        REPO_ROOT / "hf_cache" / "Qwen3-4B-Instruct-2507",
+        Path.cwd() / "hf_cache" / "Qwen3-4B-Instruct-2507",
+        Path("/content/drive/MyDrive/AsyncMCP-RL/hf_cache/Qwen3-4B-Instruct-2507"),
+        Path("/content/hf_models/Qwen3-4B-Instruct-2507"),
+    ]
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for cand in candidates:
+        key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            unique.append(cand)
+    return unique
+
+
+def _is_local_model_dir(value: str | os.PathLike[str]) -> bool:
+    try:
+        return Path(value).expanduser().is_dir()
+    except OSError:
+        return False
+
+
+def resolve_model_path_info(explicit: str | None = None) -> dict[str, Any]:
+    """Resolve base model path with provenance.
+
+    Priority: explicit ``--model-path`` -> ``GATE5B_MODEL_PATH`` env ->
+    known local/Drive cache dirs (``hf_cache/Qwen3-4B-Instruct-2507``,
+    ``/content/drive/MyDrive/AsyncMCP-RL/hf_cache/Qwen3-4B-Instruct-2507``)
+    -> HF id ``Qwen/Qwen3-4B-Instruct-2507``.
+    """
     if explicit:
-        return str(explicit)
+        path = str(explicit)
+        return {
+            "model_path": path,
+            "model_path_source": "explicit",
+            "model_path_is_local": _is_local_model_dir(path),
+        }
     env_path = os.environ.get("GATE5B_MODEL_PATH")
     if env_path:
-        return env_path
-    local_default = Path("/content/hf_models/Qwen3-4B-Instruct-2507")
-    if local_default.exists():
-        return str(local_default)
-    return "Qwen/Qwen3-4B-Instruct-2507"
+        path = str(env_path)
+        return {
+            "model_path": path,
+            "model_path_source": "env:GATE5B_MODEL_PATH",
+            "model_path_is_local": _is_local_model_dir(path),
+        }
+    for cand in local_model_candidates():
+        if _is_local_model_dir(str(cand)):
+            path = str(cand)
+            return {
+                "model_path": path,
+                "model_path_source": "local_cache",
+                "model_path_is_local": True,
+            }
+    return {
+        "model_path": MODEL_HF_ID,
+        "model_path_source": "hf_id",
+        "model_path_is_local": False,
+    }
+
+
+def resolve_model_path(explicit: str | None = None) -> str:
+    """Resolve base model path string (see ``resolve_model_path_info``)."""
+    return str(resolve_model_path_info(explicit)["model_path"])
 
 
 def find_verl_dir(cli_value: str | None = None) -> Path | None:
@@ -122,6 +179,48 @@ def _resolve_existing_repo_path(value: Any, key: str) -> str:
     return str(resolved)
 
 
+def validate_data_file_paths(config: dict[str, Any]) -> dict[str, Any]:
+    """Fail-closed check that ``data.{train_files,val_files}`` are converted JSONL/parquet.
+
+    Raw frozen ``.csv`` files must never be fed directly to verl; runners must
+    convert them via ``prepare_gate5b_prompt_jsonl()`` (or a pre-built pool
+    JSONL) and keep the source frozen CSV SHA256 in meta.
+    """
+    data = config.get("data")
+    if not isinstance(data, dict):
+        raise RunnerError("gate5b fail-closed: composed config missing data mapping")
+    validated: dict[str, Any] = {}
+    for key in ("train_files", "val_files"):
+        if key not in data:
+            raise RunnerError(f"gate5b fail-closed: data.{key} missing from composed config")
+        raw = data[key]
+        values = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+        if not values:
+            raise RunnerError(f"gate5b fail-closed: data.{key} is empty")
+        for val in values:
+            if not isinstance(val, (str, os.PathLike)):
+                raise RunnerError(
+                    f"gate5b fail-closed: data.{key} entries must be path strings, got {type(val).__name__}"
+                )
+            path_str = str(val).strip()
+            if not path_str:
+                raise RunnerError(f"gate5b fail-closed: data.{key} contains empty path")
+            suffix = Path(path_str).suffix.lower()
+            if suffix == ".csv":
+                raise RunnerError(
+                    f"gate5b fail-closed: raw .csv path forbidden in data.{key}: {path_str}; "
+                    "convert via prepare_gate5b_prompt_jsonl() or a pre-built pool JSONL/parquet "
+                    "(never feed raw CSV directly to verl)"
+                )
+            if suffix not in ALLOWED_DATA_FILE_SUFFIXES:
+                raise RunnerError(
+                    f"gate5b fail-closed: data.{key} path must end with one of "
+                    f"{ALLOWED_DATA_FILE_SUFFIXES}, got {path_str}"
+                )
+        validated[key] = raw
+    return validated
+
+
 def compose_verl_config(
     verl_dir: Path,
     overlay_path: str | os.PathLike[str],
@@ -135,6 +234,8 @@ def compose_verl_config(
 
     ``model_path`` (if supplied) overrides ``actor_rollout_ref.model.path`` and
     is recorded in the composed config so local Colab weights are used.
+    Fail-closed: raw ``.csv`` paths in ``data.train_files`` / ``data.val_files``
+    are rejected; only converted ``.jsonl`` / ``.parquet`` files are allowed.
     """
     config_root = verl_dir / "verl" / "trainer" / "config"
     if not (config_root / "ppo_trainer.yaml").exists():
@@ -155,6 +256,7 @@ def compose_verl_config(
     _apply_overrides_plain(merged, overrides or {})
     if model_path:
         _apply_overrides_plain(merged, {"actor_rollout_ref.model.path": str(model_path)})
+    validate_data_file_paths(merged)
     # DEC-010: Ray workers may run with cwd != repo_root; force absolute paths
     # for reward and agent loop config modules.
     for dotted in (

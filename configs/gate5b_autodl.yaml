@@ -104,8 +104,10 @@ actor_rollout_ref:
       agent_loop_config_path: configs/gate5b_agent_loop.yaml
 data:
   tokenizer: null
-  train_files: data/frozen/awm_train_candidates.csv
-  val_files: data/frozen/awm_unseen_250.csv
+  # Prepared JSONL only (never raw frozen CSV); runners override train_files/val_files
+  # with the converted gate5b_prompts.jsonl and record source frozen CSV SHA256 in meta.
+  train_files: runs/gate5b_prompts.jsonl
+  val_files: runs/gate5b_prompts.jsonl
   train_batch_size: 16
   val_batch_size: null
   max_prompt_length: 4096
@@ -179,6 +181,7 @@ gate5b:
   lora_merge: true
   use_fused_kernels: true
   loss_agg_mode: seq-mean-token-sum-norm
+  l_norm: 512
   rollout_is_batch_normalize: false
   rollout_rs: null
   actor_use_kl_loss: false

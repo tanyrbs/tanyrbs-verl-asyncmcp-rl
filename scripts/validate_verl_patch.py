@@ -4,7 +4,10 @@
 Modes:
   --check-structure          static structure/hunk check (no verl checkout needed)
   --verl-dir <path>          verify pre-image SHA256 + git apply --check --whitespace=error
-No --verl-dir and no --check-structure fails closed (exit 2).
+  VERL_DIR env var           same as --verl-dir when the flag is omitted
+  --auto-checkout-dir <dir>  shallow-clone/fetch pinned verl outside the repo, then validate
+No --verl-dir / VERL_DIR / --auto-checkout-dir and no --check-structure fails
+closed (exit 2).
 """
 
 from __future__ import annotations
@@ -12,13 +15,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 DEFAULT_PATCH = REPO_ROOT / "patches" / "verl_9cd40aa_gate5b.patch"
+DEFAULT_LOCK = REPO_ROOT / "docs" / "audit" / "environment.lock"
 PINNED_COMMIT = "9cd40aac10c2412ddb31fcc1728a14d0501e83a4"
 
 # Pre-image SHA256 at verl@9cd40aa (LF-normalized git blobs; environment.lock + git show verify).
@@ -69,6 +77,49 @@ def parse_patch_structure(patch_path: Path) -> dict:
         if info["hunks"] <= 0:
             raise ValidationError(f"target {path} has no hunks")
     return {"ok": True, "targets": targets, "patch_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _check_lock_consistency(lock_path: Path = DEFAULT_LOCK) -> dict:
+    """Cross-check hardcoded pre-image hashes/commit against environment.lock when present."""
+    if not lock_path.is_file():
+        return {"checked": False, "reason": f"lockfile missing: {lock_path}"}
+    try:
+        from bootstrap_repro_env import load_repro_env_lock
+    except Exception as exc:  # noqa: BLE001
+        return {"checked": False, "reason": f"bootstrap_repro_env unavailable: {exc}"}
+    lock = load_repro_env_lock(lock_path)
+    if lock["git_commits"]["verl"] != PINNED_COMMIT:
+        raise ValidationError(
+            f"pinned commit mismatch vs environment.lock: {PINNED_COMMIT} != {lock['git_commits']['verl']}"
+        )
+    lock_hashes = lock.get("verl_preimage_sha256", {})
+    for rel, expected in EXPECTED_PREIMAGE_SHA256.items():
+        if rel in lock_hashes and lock_hashes[rel] and lock_hashes[rel] != expected:
+            raise ValidationError(
+                f"pre-image hash mismatch vs environment.lock for {rel}: {expected} != {lock_hashes[rel]}"
+            )
+    return {
+        "checked": True,
+        "lock_path": str(lock_path),
+        "lock_sha256": lock["lock_sha256"],
+        "verl_commit": lock["git_commits"]["verl"],
+        "matched_paths": sorted(set(EXPECTED_PREIMAGE_SHA256) & set(lock_hashes)),
+    }
+
+
+def _ensure_checkout(dest: str, *, lock_path: str | None = None) -> Path:
+    from bootstrap_repro_env import ContractViolationError, ensure_verl_readonly, load_repro_env_lock
+
+    lock = load_repro_env_lock(lock_path) if lock_path else load_repro_env_lock()
+    if lock["git_commits"]["verl"] != PINNED_COMMIT:
+        raise ValidationError(
+            f"pinned commit mismatch vs environment.lock: {PINNED_COMMIT} != {lock['git_commits']['verl']}"
+        )
+    try:
+        report = ensure_verl_readonly(dest, lock=lock)
+    except ContractViolationError as exc:
+        raise ValidationError(str(exc)) from exc
+    return Path(report["dest"])
 
 
 def _git_show_sha256(verl_dir: Path, path: str) -> str | None:
@@ -136,25 +187,46 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--patch", default=str(DEFAULT_PATCH))
     ap.add_argument("--verl-dir", default=None)
     ap.add_argument("--check-structure", action="store_true")
+    ap.add_argument(
+        "--auto-checkout-dir",
+        default=None,
+        help="Shallow-clone/fetch pinned verl@9cd40aa at <dir> (must be outside repo root), then validate",
+    )
+    ap.add_argument("--lock-file", default=str(DEFAULT_LOCK))
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     patch_path = Path(args.patch)
     try:
         structure = parse_patch_structure(patch_path)
+        lock_check = _check_lock_consistency(Path(args.lock_file))
+        env_verl_dir = os.environ.get("VERL_DIR") or None
         if args.verl_dir:
             result = validate_against_verl(Path(args.verl_dir), patch_path, run_apply=True)
             result["structure"] = structure
+            result["lock_check"] = lock_check
+        elif args.auto_checkout_dir:
+            checkout_dir = _ensure_checkout(args.auto_checkout_dir, lock_path=args.lock_file)
+            result = validate_against_verl(checkout_dir, patch_path, run_apply=True)
+            result["verl_dir"] = str(checkout_dir)
+            result["structure"] = structure
+            result["lock_check"] = lock_check
         elif args.check_structure:
             result = {
                 "ok": True,
                 "status": "PATCH_STRUCTURE_CHECK: PASS",
                 "structure": structure,
                 "verl_apply_check": "PENDING_VERL_9CD40AA_TARGET_ENV",
+                "lock_check": lock_check,
             }
+        elif env_verl_dir:
+            result = validate_against_verl(Path(env_verl_dir), patch_path, run_apply=True)
+            result["structure"] = structure
+            result["lock_check"] = lock_check
         else:
             print(
                 "PATCH_APPLY_CHECK: PENDING_VERL_9CD40AA_TARGET_ENV - "
-                "no --verl-dir supplied; use --check-structure for static validation",
+                "no --verl-dir / VERL_DIR / --auto-checkout-dir supplied; "
+                "use --check-structure for static validation",
                 file=sys.stderr,
             )
             return 2

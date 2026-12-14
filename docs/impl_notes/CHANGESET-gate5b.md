@@ -532,3 +532,51 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 - `M3_sha`: `116664217697aff8cbcb898beafeb3e3f5030091`
 - `M4_sha`: `f90a81fa01ece2b3a2a8ad398ab0471ca459d0b7`
 
+## 14. Gate 5b Engineering Closure R3 — M5 Config & Environment Reproducibility (2026-12-15)
+
+**M5 changes**:
+1. **Fail-closed JSONL conversion + local model path provenance**:
+   - `src/gate5b/runner.py`: added `validate_data_file_paths()`; `compose_verl_config()` now rejects raw `.csv` (str or list) in `data.train_files` / `data.val_files` with explicit fail-closed `RunnerError` and only allows converted `.jsonl` / `.parquet`. Added `MODEL_HF_ID`, `local_model_candidates()`, `resolve_model_path_info()` (priority: explicit `--model-path` -> `GATE5B_MODEL_PATH` -> `hf_cache/Qwen3-4B-Instruct-2507` / `/content/drive/MyDrive/AsyncMCP-RL/hf_cache/Qwen3-4B-Instruct-2507` + legacy `/content/hf_models/...` -> HF id), recording `model_path_source` and `model_path_is_local`; `resolve_model_path()` kept as string wrapper.
+   - `scripts/verl_gate5b_1step.py`, `scripts/verl_movement_gate_3step.py`, `scripts/gate5b_autodl_run.py`: switch to `resolve_model_path_info()` and record `model_path_source`, `model_path_is_local`, `data_train_files`, `data_val_files`, `data_files_prepared_jsonl=True`, `data_source_frozen_csv_sha256`, `data_source_frozen_csv_expected_sha256` in meta.
+   - `configs/gate5b_colab.yaml` / `configs/gate5b_autodl.yaml`: `data.train_files` / `data.val_files` switched to prepared-JSONL placeholders (runner overrides with generated `gate5b_prompts.jsonl`), `gate5b.l_norm: 512` added identically to both; 6-key hardware-only diff preserved.
+2. **Production high-lag async & colocate_async overlays**:
+   - New `configs/gate5b_async_prod.yaml` (4x4090, 80 steps, `16×8`, seed=2026, max_prompt_length=4096, max_model_len=8192, locked sampling/LoRA/loss-aggregation/lr=1.0e-5, `l_norm=512`, `b_exec_enabled=false`, `trainer.v1.trainer_mode=separate_async`, explicit staleness/queue/rollout-vs-learner separation keys, `gate5b.target_staleness_min=8`, `gate5b.target_staleness_max=14`, and explicit `gate5b.arm_presets` for `arm2b (rsc_tis)`, `arm1 (dapo_tis)`, `arm2a (sfc_kl)`).
+   - New `configs/gate5b_colocate_async.yaml` (20-step `colocate_async` system probe overlay sharing every locked contract invariant; differs only in colocate sleep/wake mode keys + `total_training_steps=20` + output labels).
+   - `src/gate5b/p0_contracts.py`: added `validate_gate5b_locked_config()` fail-closed structural validator covering 01_CONTRACT §2 redlines (LoRA r/alpha/merge, 64-slot sampling, processed_logprobs, fused kernels, loss agg mode, KL switches, rollout correction, GVPO-TACA/plugin params, seed/prompt/model length, optimizer lr, `l_norm=512`, JSONL-only data paths).
+3. **Self-contained verl bootstrap/validation**:
+   - New `scripts/bootstrap_repro_env.py` (0 GPU-h portable; reads `docs/audit/environment.lock` via `tomllib` as single source of truth): `--check-env` (JSON audit of `verl`/`openenv`/`bfcl` profiles + exit code), `--print-install-commands` (exact pinned git clone/checkout + pip install commands, no machine paths), `--ensure-verl-readonly DEST` / `--ensure-openenv-readonly DEST` (shallow clone/fetch pinned commits; fail-closed exit 2 if DEST inside repo root or dirty).
+   - `scripts/validate_verl_patch.py`: supports `--verl-dir`, `VERL_DIR` env, OR `--auto-checkout-dir DEST` (outside repo; delegates to bootstrap fail-closed), cross-checks pre-image hashes/commit against `environment.lock`, preserves exit 2 when no target env/check-structure, exact 4-file pre-image SHA256 + `git apply --check --whitespace=error`.
+   - `scripts/colab_bootstrap_verl.sh`: explicit pinned HEAD checks for verl/OpenEnv, Python 3.12/vllm==0.35.0/ray/hydra/omegaconf/dev-shm checks, `bootstrap_repro_env.py --check-env --profile verl`, `sha256sum -c MANIFEST.sha256`, `validate_verl_patch.py`, patch apply, and `verify_openenv_e2e_1task.py --mode live_openenv` pre-flight option (`--openenv-preflight` / `GATE5B_RUN_OPENENV_PREFLIGHT=1`), zero Windows machine paths.
+   - `scripts/drive_upload_bundle.py`: `--bundle gate5b` now includes new overlays, `bootstrap_repro_env.py`, `test_r3_config_algo.py`, and `docs/audit/environment.lock`; `--bundle step4_data` includes `bootstrap_repro_env.py` + `environment.lock`; Colab snippet path uses `/content/verl-9cd40aa` (no temp checkout literal).
+4. **Tests**: new `tests/ds_audit/test_r3_config_algo.py` (raw CSV fail-closed, model path priority/local detection, async/colocate overlays contract invariants + negative validator cases, bootstrap lock single-source/refusal/no hardcoded temp paths, patch validator fail-closed).
+
+**Updated file SHA256 (M5)**:
+
+| Path | SHA256 |
+|---|---|
+| `configs/gate5b_colab.yaml` | `e605e283b6199ecc96b326764bd1de9fa9f16dc1f06f335d918c89d303bfed5e` |
+| `configs/gate5b_autodl.yaml` | `39fd39b27bfb3e19500529c9048bdd13054acce679fd62646812a7cf85bec459` |
+| `configs/gate5b_async_prod.yaml` | `612f53126a3ceb8ddf292ddc6283a106e1ca5bb527cd108c8c9e42adfd190111` |
+| `configs/gate5b_colocate_async.yaml` | `a18ad3c8a91e2d0b0217a793f8f82ded2a8dc65a51751e3a5ab122343ece7ae6` |
+| `src/gate5b/runner.py` | `128e80fce7efdfab0adfa098ee2ecdfe148b6f529e99e067369d7c883d4a7a12` |
+| `src/gate5b/p0_contracts.py` | `85037739fcdf6fe18dd3b6b724edda32bda3403fdbde87e701885bed3fcdad98` |
+| `scripts/validate_verl_patch.py` | `043a574fa538ba6b926357b341771bcf911bbe0c8fa8fd444cfea2f452773b4c` |
+| `scripts/bootstrap_repro_env.py` | `3e8b935d742cbbb739351f24690b1021146b5fc1b16de48f4dc1a474416a0a5f` |
+| `scripts/colab_bootstrap_verl.sh` | `52fb10be7c5eb26e32fb2b1518e15ab9d9960f5c54b6aeabbaded8cb4759488b` |
+| `scripts/drive_upload_bundle.py` | `212644834758be7bc12f5d4600c78fcb27327d8e7ff26b4a1c8568c9c1822315` |
+| `scripts/verl_gate5b_1step.py` | `a808eb912b733f3ce851267f27538fe544d9d60c015b4090df0aada9768a5999` |
+| `scripts/verl_movement_gate_3step.py` | `09352bb977718720fda2e8d8dfd95bc0528e0d2f59f543d41ffbb92172b12d3b` |
+| `scripts/gate5b_autodl_run.py` | `fd3d4f3b376e2bb08421f302e593a8255578535d48a078332460ad6db4d05753` |
+| `tests/ds_audit/test_r3_config_algo.py` | `49cbd4621e3da07386c755e6f292cb9fb6727927a6279d5dd02b5a9fdc3351ff` |
+
+**Verification (M5, verbatim)**:
+- `python -m pytest tests/ds_audit/ -q` -> `74 passed in 120.11s (0:02:00)`
+- `python scripts/validate_verl_patch.py --verl-dir "C:\Users\23899.THT\AppData\Local\Temp\verl-9cd40aa-readonly"` -> `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA` (exit 0)
+- `python scripts/bootstrap_repro_env.py --print-install-commands` -> exit 0 (pinned commits/versions from `docs/audit/environment.lock`)
+- `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_bundle_check_m5"` -> exit 0; `num_files=32`; `max_observed_file_bytes=154704 <= 583680`
+- `python scripts/drive_upload_bundle.py --bundle step4_data --dry-run --out-dir "$env:TEMP\step4_bundle_check_m5"` -> exit 0; `num_files=18`; `max_observed_file_bytes=54510 <= 583680`
+- `git status --short -- data/frozen` -> empty; temp `verl@9cd40aa` checkout status empty.
+
+**Commit SHA**:
+- `M5_sha`: recorded in §14.1 after commit.
+

@@ -38,11 +38,15 @@ GATE5B_BUNDLE_RELPATHS = [
     "patches/verl_9cd40aa_gate5b.patch",
     "configs/gate5b_colab.yaml",
     "configs/gate5b_autodl.yaml",
+    "configs/gate5b_async_prod.yaml",
+    "configs/gate5b_colocate_async.yaml",
     "configs/gate5b_agent_loop.yaml",
     "configs/c1_prompts.jsonl",
     "pytest.ini",
     "pyproject.toml",
+    "docs/audit/environment.lock",
     "scripts/validate_verl_patch.py",
+    "scripts/bootstrap_repro_env.py",
     "scripts/verl_gate5b_1step.py",
     "scripts/verl_movement_gate_3step.py",
     "scripts/gate5b_autodl_run.py",
@@ -51,16 +55,19 @@ GATE5B_BUNDLE_RELPATHS = [
     "scripts/merge_movement_probe.py",
     "scripts/bf16_merge_ulp_probe.py",
     "tests/ds_audit/gate5b_smoke.py",
+    "tests/ds_audit/test_r3_config_algo.py",
 ]
 
 # Step 4 [4][5] data/Arm 0 pipeline bundle (DEC-009: every file <= 570 KB).
 STEP4_ONLY_SRC_FILES = {"boundary_gen.py", "pool_builder.py", "arm0_sft.py"}
 STEP4_DATA_BUNDLE_RELPATHS = [
     "configs/arm0_sft.yaml",
+    "docs/audit/environment.lock",
     "scripts/audit_gate7_reproducible.py",
     "scripts/audit_tool_schema_lengths.py",
     "scripts/build_prod_pool_2000.py",
     "scripts/build_arm0_sft_dataset.py",
+    "scripts/bootstrap_repro_env.py",
     "scripts/eval_arm0_gates.py",
     "src/gate5b/__init__.py",
     "src/gate5b/boundary_gen.py",
@@ -102,6 +109,8 @@ def gate5b_bundle_files() -> list[Path]:
         "patches/verl_9cd40aa_gate5b.patch",
         "configs/gate5b_colab.yaml",
         "configs/gate5b_autodl.yaml",
+        "configs/gate5b_async_prod.yaml",
+        "configs/gate5b_colocate_async.yaml",
         "configs/gate5b_agent_loop.yaml",
         "configs/c1_prompts.jsonl",
         "pytest.ini",
@@ -252,9 +261,9 @@ def colab_snippet(folder_name: str, manifest_sha256: str) -> str:
         "cd /content/uploaded_bundle\n"
         "sha256sum -c MANIFEST.sha256\n"
         "# 2) Copy bundle files into the repo root preserving relative paths, then validate:\n"
-        "#    cp -a patches configs src scripts tests /content/AsyncMCP-RL-v2/\n"
+        "#    cp -a patches configs src scripts tests docs /content/AsyncMCP-RL-v2/\n"
         "cd /content/AsyncMCP-RL-v2\n"
-        "python scripts/validate_verl_patch.py --verl-dir /content/verl-9cd40aa-readonly\n"
+        "python scripts/validate_verl_patch.py --verl-dir \"${VERL_DIR:-/content/verl-9cd40aa}\"\n"
         f"# expected MANIFEST.sha256 sha256: {manifest_sha256}\n"
     )
 

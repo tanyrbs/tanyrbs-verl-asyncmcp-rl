@@ -280,6 +280,209 @@ def guard_greedy_sampling_params(params: Mapping[str, Any], *, allow_greedy: boo
     return out
 
 
+_MISSING = object()
+
+
+def _cfg_lookup(mapping: Mapping[str, Any], dotted: str) -> Any:
+    node: Any = mapping
+    for part in dotted.split("."):
+        if isinstance(node, Mapping) and part in node:
+            node = node[part]
+        else:
+            return _MISSING
+    return node
+
+
+def validate_gate5b_locked_config(
+    cfg: Mapping[str, Any],
+    *,
+    context: str = "gate5b_config",
+) -> dict[str, Any]:
+    """Fail-closed structural validator for locked 01_CONTRACT §2 invariants.
+
+    Verifies sampling support, LoRA merge export metadata, fused-kernel/loss
+    aggregation switches, rollout correction, GVPO-TACA/plugin parameters,
+    seed/prompt/model length, optimizer lr contract, l_norm=512 and JSONL-only
+    data paths for any Gate 5b overlay (Stage A / AutoDL / async production /
+    colocate_async probe).
+    """
+    from .rsc_tis import SUPPORTED_LOSS_MODES
+
+    expected_l_norm = 512.0
+    if not isinstance(cfg, Mapping):
+        raise Gate5bContractError(f"{context}: config must be a mapping")
+    errors: list[str] = []
+
+    def _value_matches(actual: Any, expected: Any, tol: float = 1e-12) -> bool:
+        if expected is None:
+            return actual is None
+        if isinstance(expected, bool):
+            return isinstance(actual, bool) and actual is expected
+        if isinstance(expected, (int, float)):
+            if isinstance(actual, bool) or not isinstance(actual, (int, float)):
+                return False
+            return abs(float(actual) - float(expected)) <= tol
+        return actual == expected
+
+    checks: list[tuple[str, Any, float]] = [
+        # LoRA spec + merged export metadata (verl#6380)
+        ("actor_rollout_ref.model.lora_rank", 32, 1e-12),
+        ("actor_rollout_ref.model.lora_alpha", 32, 1e-12),
+        ("actor_rollout_ref.model.target_modules", "all-linear", 1e-12),
+        ("actor_rollout_ref.model.lora.merge", True, 1e-12),
+        ("actor_rollout_ref.model.lora.rank", 32, 1e-12),
+        ("actor_rollout_ref.model.lora.alpha", 32, 1e-12),
+        ("actor_rollout_ref.model.use_fused_kernels", True, 1e-12),
+        ("actor_rollout_ref.model.use_remove_padding", True, 1e-12),
+        # Rollout sampling support / logprobs mode
+        ("actor_rollout_ref.rollout.name", "vllm", 1e-12),
+        ("actor_rollout_ref.rollout.mode", "async", 1e-12),
+        ("actor_rollout_ref.rollout.temperature", 1.0, 1e-12),
+        ("actor_rollout_ref.rollout.top_k", LOCKED_TOP_K, 1e-12),
+        ("actor_rollout_ref.rollout.top_p", LOCKED_TOP_P, 1e-12),
+        ("actor_rollout_ref.rollout.topk_log_probs", LOCKED_TOPK_LOG_PROBS, 1e-12),
+        ("actor_rollout_ref.rollout.engine_kwargs.vllm.max_logprobs", LOCKED_MAX_LOGPROBS, 1e-12),
+        ("actor_rollout_ref.rollout.logprobs_mode", LOCKED_LOGPROBS_MODE, 1e-12),
+        ("actor_rollout_ref.rollout.seed", 2026, 1e-12),
+        ("actor_rollout_ref.rollout.n", 8, 1e-12),
+        ("actor_rollout_ref.rollout.max_model_len", 8192, 1e-12),
+        ("actor_rollout_ref.rollout.calculate_log_probs", True, 1e-12),
+        ("actor_rollout_ref.rollout.val_kwargs.do_sample", False, 1e-12),
+        ("actor_rollout_ref.rollout.val_kwargs.temperature", 0.0, 1e-12),
+        ("actor_rollout_ref.rollout.val_kwargs.top_k", -1, 1e-12),
+        ("actor_rollout_ref.rollout.val_kwargs.top_p", 1.0, 1e-12),
+        # Fused kernel / remove padding / loss aggregation / KL switches
+        ("actor_rollout_ref.actor.use_rollout_log_probs", True, 1e-12),
+        ("actor_rollout_ref.actor.use_fused_kernels", True, 1e-12),
+        ("actor_rollout_ref.actor.use_remove_padding", True, 1e-12),
+        ("actor_rollout_ref.actor.pad_to_length", False, 1e-12),
+        ("actor_rollout_ref.actor.loss_agg_mode", "seq-mean-token-sum-norm", 1e-12),
+        ("actor_rollout_ref.actor.ppo_epochs", 1, 1e-12),
+        ("actor_rollout_ref.actor.use_kl_loss", False, 1e-12),
+        ("actor_rollout_ref.actor.policy_loss.loss_mode", "bypass_mode", 1e-12),
+        ("actor_rollout_ref.actor.clip_ratio_low", 0.20, 1e-12),
+        ("actor_rollout_ref.actor.clip_ratio_high", 0.28, 1e-12),
+        ("actor_rollout_ref.actor.optim.lr", LOCKED_LR, 1e-12),
+        ("actor_rollout_ref.actor.optim.lr_warmup_steps", 5, 1e-12),
+        ("actor_rollout_ref.actor.optim.lr_scheduler_type", "cosine", 1e-12),
+        ("actor_rollout_ref.actor.optim.min_lr_ratio", 0.5, 1e-12),
+        # Rollout correction (Arm 2b flagship locked contract)
+        ("algorithm.adv_estimator", "gvpo_turn_drgrpo", 1e-12),
+        ("algorithm.gamma", 1.0, 1e-12),
+        ("algorithm.lam", 1.0, 1e-12),
+        ("algorithm.norm_adv_by_std_in_grpo", False, 1e-12),
+        ("algorithm.use_kl_in_reward", False, 1e-12),
+        ("algorithm.use_pf_ppo", False, 1e-12),
+        ("algorithm.filter_groups.enable", True, 1e-12),
+        ("algorithm.filter_groups.metric", "r_task", 1e-12),
+        ("algorithm.filter_groups.max_num_gen_batches", 0, 1e-12),
+        # Gate5b plugin + advantage parameters
+        ("gate5b.adv_estimator", "gvpo_turn_drgrpo", 1e-12),
+        ("gate5b.reward_metric", "r_task", 1e-12),
+        ("gate5b.plugin_module", "gate5b.register", 1e-12),
+        ("gate5b.shm_dir", "/dev/shm", 1e-12),
+        ("gate5b.b_exec", 0.20, 1e-12),
+        ("gate5b.b_exec_enabled", False, 1e-12),
+        ("gate5b.c_hard", 0.25, 1e-12),
+        ("gate5b.b_max", 0.20, 1e-12),
+        ("gate5b.a_clip", 2.5, 1e-12),
+        ("gate5b.gamma", 1.0, 1e-12),
+        ("gate5b.beta", 0.01, 1e-12),
+        ("gate5b.lambda_leak", 0.5, 1e-12),
+        ("gate5b.tis_cap", 2.0, 1e-12),
+        ("gate5b.lr", LOCKED_LR, 1e-12),
+        ("gate5b.top_k", LOCKED_TOP_K, 1e-12),
+        ("gate5b.top_p", LOCKED_TOP_P, 1e-12),
+        ("gate5b.topk_log_probs", LOCKED_TOPK_LOG_PROBS, 1e-12),
+        ("gate5b.max_logprobs", LOCKED_MAX_LOGPROBS, 1e-12),
+        ("gate5b.logprobs_mode", LOCKED_LOGPROBS_MODE, 1e-12),
+        ("gate5b.lora_rank", LOCKED_LORA_RANK, 1e-12),
+        ("gate5b.lora_alpha", LOCKED_LORA_ALPHA, 1e-12),
+        ("gate5b.lora_merge", True, 1e-12),
+        ("gate5b.use_fused_kernels", True, 1e-12),
+        ("gate5b.loss_agg_mode", "seq-mean-token-sum-norm", 1e-12),
+        ("gate5b.l_norm", expected_l_norm, 1e-12),
+        ("gate5b.rollout_is_batch_normalize", False, 1e-12),
+        ("gate5b.rollout_rs", None, 1e-12),
+        ("gate5b.actor_use_kl_loss", False, 1e-12),
+        # Data / trainer locks (DEC-010)
+        ("data.seed", 2026, 1e-12),
+        ("data.max_prompt_length", 4096, 1e-12),
+        ("data.return_raw_chat", True, 1e-12),
+        ("data.truncation", "error", 1e-12),
+        ("trainer.use_v1", True, 1e-12),
+        ("trainer.project_name", "AsyncMCP-RL-v2", 1e-12),
+        ("trainer.val_before_train", False, 1e-12),
+        ("transfer_queue.enable", True, 1e-12),
+    ]
+    # Both rollout_correction scopes must carry the locked RSC+TIS flags.
+    for scope in ("actor_rollout_ref.actor.policy_loss.rollout_correction", "algorithm.rollout_correction"):
+        checks.extend(
+            [
+                (f"{scope}.bypass_mode", True, 1e-12),
+                (f"{scope}.loss_type", "reinforce", 1e-12),
+                (f"{scope}.rollout_is", "token", 1e-12),
+                (f"{scope}.rollout_is_threshold", 2.0, 1e-12),
+                (f"{scope}.rollout_is_batch_normalize", False, 1e-12),
+                (f"{scope}.rollout_rs", None, 1e-12),
+                (f"{scope}.score_centering", True, 1e-12),
+            ]
+        )
+    for path, expected, tol in checks:
+        actual = _cfg_lookup(cfg, path)
+        if actual is _MISSING:
+            errors.append(f"missing {path} (expected {expected!r})")
+        elif not _value_matches(actual, expected, tol):
+            errors.append(f"{path}={actual!r} != {expected!r}")
+
+    # Optional loss_mode (if declared) must be a supported branch.
+    loss_mode = _cfg_lookup(cfg, "gate5b.loss_mode")
+    if loss_mode is not _MISSING and str(loss_mode).strip().lower() not in SUPPORTED_LOSS_MODES:
+        errors.append(f"gate5b.loss_mode={loss_mode!r} not in {SUPPORTED_LOSS_MODES}")
+
+    # Sampling contract assertion (same source of truth as runtime guard).
+    try:
+        assert_rollout_sampling_contract(
+            {
+                "top_k": _cfg_lookup(cfg, "actor_rollout_ref.rollout.top_k"),
+                "top_p": _cfg_lookup(cfg, "actor_rollout_ref.rollout.top_p"),
+                "topk_log_probs": _cfg_lookup(cfg, "actor_rollout_ref.rollout.topk_log_probs"),
+                "max_logprobs": _cfg_lookup(cfg, "actor_rollout_ref.rollout.engine_kwargs.vllm.max_logprobs"),
+                "logprobs_mode": _cfg_lookup(cfg, "actor_rollout_ref.rollout.logprobs_mode"),
+            },
+            context=f"{context}.rollout",
+        )
+    except Gate5bContractError as exc:
+        errors.append(str(exc))
+
+    # Data files must be converted JSONL/parquet (never raw frozen CSV).
+    for key in ("train_files", "val_files"):
+        raw = _cfg_lookup(cfg, f"data.{key}")
+        values = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+        if raw is _MISSING or not values:
+            errors.append(f"data.{key} missing/empty")
+            continue
+        for val in values:
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"data.{key} has non-string/empty entry: {val!r}")
+                continue
+            suffix = Path(val).suffix.lower()
+            if suffix == ".csv":
+                errors.append(f"data.{key} must not be raw .csv: {val}")
+            elif suffix not in (".jsonl", ".parquet"):
+                errors.append(f"data.{key} must be .jsonl/.parquet, got {val}")
+
+    if errors:
+        raise Gate5bContractError(f"{context}: locked contract violations: " + "; ".join(errors))
+    return {
+        "ok": True,
+        "verified": True,
+        "context": context,
+        "num_checks": len(checks),
+        "locked_l_norm": expected_l_norm,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 3. vllm#42259/#72138 flat base64 token-ID codec + validator
 # ---------------------------------------------------------------------------
