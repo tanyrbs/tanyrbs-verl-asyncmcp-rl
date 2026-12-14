@@ -451,3 +451,35 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 - `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_bundle_check_r1"` -> exit 0；`num_files=27`；`max_file_bytes=583680`；`max_observed_file_bytes=154704`；`scripts/verify_openenv_e2e_1task.py` 已纳入
 - `python scripts/verify_openenv_e2e_1task.py --mode local_http_sqlite --out-dir docs/impl_notes/runs/gate5b_local_e2e/evidence` -> exit 0；`passed=true`；`r_task_values=[1.0, -1.0, 0.5]`；`shm_leak_count=0`；`official_openenv_local_check.available=false`；`manifest_verified.ok=true`
 - `git status --short -- data/frozen` -> 空（exit 0）
+
+## 13. Gate 5b Engineering Closure R2 — M3 Reproducible Gate 7 Audit (2026-12-15)
+
+**M3 changes**:
+1. New `scripts/audit_gate7_reproducible.py` (0 GPU-h, read-only on frozen/archive): verifies frozen CSV SHA256 + `awm_clean_1000.json` SHA256 (`933be292...`), recomputes `DEC-010`/`CLM-024` counts (815 clean envs; raw verifier-duplicate records 8,159 -> deduplicated unique total 8,150; exact 8 duplicate-verifier envs; unique clean 6,761 = 6,105 train (735 envs) + 656 unseen (80 envs); runtime quarantine 6,107 -> 6,104 with exact 3 tasks), reconstructs `awm_unseen_250.csv` prefix rule (10x4 + 70x3 = 250 row-for-row) and 406 unused held-out clean tasks, and audits scenario/schema_sig/exact-normalized-task/word-level 13-gram overlap (both regex `[a-z0-9]+` and whitespace token rules) for train raw 6,107 and quarantined-clean 6,104 vs unseen 250 and all 656 clean unseen. `--awm-data-dir` enables exact table/tool name set/Jaccard audit on Colab `awm_data`; locally reports truthful provenance (`table_tool_names_available_locally: false`, `awm_data_dir_checked: false`, exact table/tool fields `null` — never fabricated zero).
+2. New `tests/ds_audit/test_r2_data_arm0.py` M3 tests: real frozen-data pass, synthetic 13-gram injection detection, mock `awm_data_dir` table/tool signature-overlap detection.
+3. Evidence emitted under `docs/impl_notes/runs/gate7_audit/evidence/`.
+
+**Updated file SHA256 (M3)**:
+
+| Path | SHA256 |
+|---|---|
+| `scripts/audit_gate7_reproducible.py` | `a023f3496d0450f311ba3091d2c628a33de243bb603521460a6cc82274203edc` |
+| `tests/ds_audit/test_r2_data_arm0.py` | `d6588580ede37e460ad45c66d73cf670cfa57dba4daaf2d315759772fc7a4d69` |
+
+**Evidence artifacts (`docs/impl_notes/runs/gate7_audit/evidence/`)**:
+
+| Path | SHA256 |
+|---|---|
+| `docs/impl_notes/runs/gate7_audit/evidence/gate7_repro_audit.json` | `30c5adff2f8a0962ad89cbdbda1d9d81f64ec4377cc8fd2b6ce71d8577274ad9` |
+| `docs/impl_notes/runs/gate7_audit/evidence/MANIFEST.sha256` | `c5bc86e100883b341bc1d8e46a1742e1e01bf7f9e86905f27dea60804b406863` |
+
+**Key audited metrics**: clean_envs=815; raw_records=8159; unique_total=8150; unique_clean=6761=6105+656; quarantine=6107->6104 (3 tasks); prefix=10x4+70x3=250; unused_heldout=406; all zero checks pass; all word-level 13-gram overlaps=0; table/tool exact-set audit checked=false locally with truthful provenance.
+
+**Verification (verbatim)**:
+- `python scripts/audit_gate7_reproducible.py --out-dir docs/impl_notes/runs/gate7_audit/evidence` -> exit 0; `ok=true`; `manifest_verify.ok=true` (count=1)
+- `python -m pytest tests/ds_audit/test_r2_data_arm0.py -q` -> `3 passed in 27.73s`
+- `git status --short -- data/frozen` -> empty
+
+**Commit SHA**:
+- `M3_sha`: recorded after commit in §13.1.
+
