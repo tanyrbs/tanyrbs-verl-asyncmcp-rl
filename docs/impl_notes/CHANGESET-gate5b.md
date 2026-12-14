@@ -530,5 +530,5 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 
 **Commit SHAs**:
 - `M3_sha`: `116664217697aff8cbcb898beafeb3e3f5030091`
-- `M4_sha`: recorded after commit in follow-up docs commit.
+- `M4_sha`: `f90a81fa01ece2b3a2a8ad398ab0471ca459d0b7`
 
