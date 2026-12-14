@@ -1,0 +1,49 @@
+# AsyncMCP-RL Step 0 Frozen Baseline Lockfile
+# Generated: 2026-12-14 (Independent Verification Mode per docs/DS审查意见.md)
+
+[hardware_probe_colab]
+gpu = "NVIDIA L4"
+vram_mib = 23034
+compute_capability = "8.9"
+bf16 = true
+driver_version = "580.82.07"
+cpu_cores = 12
+ram_gib = 52.96
+dev_shm_gib = 25.54
+
+[git_commits]
+verl_commit = "9cd40aac10c2412ddb31fcc1728a14d0501e83a4"
+verl_summary = "9cd40aa [hardware, sglang, ci] feat: build and publish SGLang images for Ascend A5 on CANN 9.1.0 (#9175)"
+openenv_commit = "be4c71432b20570e2748c1c940ab942850a5ee60"
+openenv_summary = "be4c714 Record the sampler's top-k log-probabilities in the capture proxy (#1840)"
+
+[verl_file_hashes]
+"verl/trainer/ppo/score_centering.py" = { lines = 610, sha256 = "5dc264927a64e18fe6f17f7bc488bdedb692e89041ef834e9b42307dcccfb03b" }
+"verl/experimental/agent_loop/agent_loop.py" = { lines = 1415, sha256 = "8b41b26915012985da8396dfda18b0ea11eca5de041a833938f1c4fd3250145d" }
+"verl/experimental/agent_loop/tool_agent_loop.py" = { lines = 538, sha256 = "de2addcda98ee51c6aa4dcf9cde58030117ceb76bcdcbe8349b5cfb2bfd31679" }
+"verl/trainer/config/_generated_ppo_trainer.yaml" = { lines = 1059, sha256 = "25161fe46e3b76c66a7e06a40c0aaaf0838d55d9cc1088516405341504f9cc64" }
+
+[packages_verl_venv]
+python = "3.12.3"
+verl = "0.11.0.dev0"
+torch = "2.14.0+cu130"
+cuda = "13.0"
+vllm_initial_lock = "0.34.0"
+vllm_installed_verified = "0.35.0"
+vllm_target_decision = "0.35.0 (verified compatible with verl 9cd40aa vllm_async_server + torch 2.14.0+cu130 + flash-attn 2.8.3; locked with model.lora.merge=true + topk_log_probs=64 + logprobs_mode=processed_logprobs)"
+peft = "0.19.1"
+transformers = "5.18.0"
+ray = "2.55.1"
+flash_attn = "2.8.3"
+
+[packages_openenv_venv]
+python = "3.12.3"
+mcp = "1.26.0"
+fastmcp = "2.12.2"
+fastapi_mcp = "0.4.0"
+sqlalchemy = "2.1.10"
+
+[packages_bfcl_venv]
+python = "3.12.3"
+bfcl_eval = "2026.3.23"
+transformers = "5.27.1"

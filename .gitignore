@@ -1,0 +1,25 @@
+# Heavy data, model weights, and local environments
+data/raw/
+hf_cache/
+models/
+.venv/
+envs/
+verl/
+OpenEnv/
+
+# Logs, caches, and temporary audit files
+*.log
+*.tmp
+docs/audit/*.tmp
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+Thumbs.db
+wandb/
+outputs/
+checkpoints/
+bfcl_res*/
+bfcl_score*/

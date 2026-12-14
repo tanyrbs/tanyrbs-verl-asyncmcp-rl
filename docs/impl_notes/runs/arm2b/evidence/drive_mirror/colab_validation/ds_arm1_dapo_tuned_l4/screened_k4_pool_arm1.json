@@ -1,0 +1,257 @@
+{
+  "source_csv": "awm_train_candidates.csv",
+  "source_csv_sha256": "f590c2650e5dfb534837b29d9e0a07a4a8397e08df3bb74745700d51af158e89",
+  "zero_unseen_overlap_verified": true,
+  "n_total_pool": 30,
+  "n_normal": 25,
+  "n_boundary": 5,
+  "boundary_breakdown": {
+    "tool_missing": 2,
+    "state_deficient": 2,
+    "param_missing": 1
+  },
+  "boundary_share": 0.16666666666666666,
+  "n_empirically_mixed": 29,
+  "prompts": [
+    {
+      "prompt_id": "pool_rental_management_1_1_normal",
+      "scenario": "rental_management_1",
+      "task_idx": 1,
+      "boundary_mode": "normal",
+      "screen_pass": 3,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_dating_matchmaking_3_4_normal",
+      "scenario": "dating_matchmaking_3",
+      "task_idx": 4,
+      "boundary_mode": "normal",
+      "screen_pass": 3,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_order_management_2_6_normal",
+      "scenario": "order_management_2",
+      "task_idx": 6,
+      "boundary_mode": "normal",
+      "screen_pass": 3,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_iot_smart_home_control_8_6_normal",
+      "scenario": "iot_smart_home_control_8",
+      "task_idx": 6,
+      "boundary_mode": "normal",
+      "screen_pass": 3,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_dating_matchmaking_3_0_normal",
+      "scenario": "dating_matchmaking_3",
+      "task_idx": 0,
+      "boundary_mode": "normal",
+      "screen_pass": 1,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_e_commerce_marketplace_22_6_normal",
+      "scenario": "e_commerce_marketplace_22",
+      "task_idx": 6,
+      "boundary_mode": "normal",
+      "screen_pass": 1,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_b2b_saas_1_5_normal",
+      "scenario": "b2b_saas_1",
+      "task_idx": 5,
+      "boundary_mode": "normal",
+      "screen_pass": 3,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_social_matching_1_9_normal",
+      "scenario": "social_matching_1",
+      "task_idx": 9,
+      "boundary_mode": "normal",
+      "screen_pass": 1,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_insurance_1_5_normal",
+      "scenario": "insurance_1",
+      "task_idx": 5,
+      "boundary_mode": "normal",
+      "screen_pass": 1,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_warehouse_management_1_1_normal",
+      "scenario": "warehouse_management_1",
+      "task_idx": 1,
+      "boundary_mode": "normal",
+      "screen_pass": 1,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_booking_reservations_32_1_normal",
+      "scenario": "booking_reservations_32",
+      "task_idx": 1,
+      "boundary_mode": "normal",
+      "screen_pass": 3,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_e_commerce_35_2_normal",
+      "scenario": "e_commerce_35",
+      "task_idx": 2,
+      "boundary_mode": "normal",
+      "screen_pass": 3,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_patient_portal_2_8_normal",
+      "scenario": "patient_portal_2",
+      "task_idx": 8,
+      "boundary_mode": "normal",
+      "screen_pass": 2,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_document_contract_management_1_5_normal",
+      "scenario": "document_contract_management_1",
+      "task_idx": 5,
+      "boundary_mode": "normal",
+      "screen_pass": 3,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_e_commerce_20_2_normal",
+      "scenario": "e_commerce_20",
+      "task_idx": 2,
+      "boundary_mode": "normal",
+      "screen_pass": 3,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_customer_support_6_3_normal",
+      "scenario": "customer_support_6",
+      "task_idx": 3,
+      "boundary_mode": "normal",
+      "screen_pass": 1,
+      "screen_valid": 8
+    },
+    {
+      "prompt_id": "pool_media_collection_tracker_1_4_normal",
+      "scenario": "media_collection_tracker_1",
+      "task_idx": 4,
+      "boundary_mode": "normal",
+      "screen_pass": 1,
+      "screen_valid": 8
+    },
+    {
+      "prompt_id": "pool_inventory_management_6_6_normal",
+      "scenario": "inventory_management_6",
+      "task_idx": 6,
+      "boundary_mode": "normal",
+      "screen_pass": 7,
+      "screen_valid": 8
+    },
+    {
+      "prompt_id": "pool_finance_accounting_1_4_normal",
+      "scenario": "finance_accounting_1",
+      "task_idx": 4,
+      "boundary_mode": "normal",
+      "screen_pass": 6,
+      "screen_valid": 8
+    },
+    {
+      "prompt_id": "pool_banking_6_3_normal",
+      "scenario": "banking_6",
+      "task_idx": 3,
+      "boundary_mode": "normal",
+      "screen_pass": 5,
+      "screen_valid": 8
+    },
+    {
+      "prompt_id": "pool_education_learning_management_2_9_normal",
+      "scenario": "education_learning_management_2",
+      "task_idx": 9,
+      "boundary_mode": "normal",
+      "screen_pass": 3,
+      "screen_valid": 8
+    },
+    {
+      "prompt_id": "pool_database_spreadsheet_1_1_normal",
+      "scenario": "database_spreadsheet_1",
+      "task_idx": 1,
+      "boundary_mode": "normal",
+      "screen_pass": 6,
+      "screen_valid": 8
+    },
+    {
+      "prompt_id": "pool_hr_recruiting_1_4_normal",
+      "scenario": "hr_recruiting_1",
+      "task_idx": 4,
+      "boundary_mode": "normal",
+      "screen_pass": 3,
+      "screen_valid": 8
+    },
+    {
+      "prompt_id": "pool_personal_finance_2_9_normal",
+      "scenario": "personal_finance_2",
+      "task_idx": 9,
+      "boundary_mode": "normal",
+      "screen_pass": 7,
+      "screen_valid": 8
+    },
+    {
+      "prompt_id": "pool_crm_11_1_normal",
+      "scenario": "crm_11",
+      "task_idx": 1,
+      "boundary_mode": "normal",
+      "screen_pass": 5,
+      "screen_valid": 8
+    },
+    {
+      "prompt_id": "pool_rental_marketplace_1_6_tool_missing",
+      "scenario": "rental_marketplace_1",
+      "task_idx": 6,
+      "boundary_mode": "tool_missing",
+      "screen_pass": 1,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_booking_reservations_8_8_tool_missing",
+      "scenario": "booking_reservations_8",
+      "task_idx": 8,
+      "boundary_mode": "tool_missing",
+      "screen_pass": 1,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_wishlist_management_1_6_state_deficient",
+      "scenario": "wishlist_management_1",
+      "task_idx": 6,
+      "boundary_mode": "state_deficient",
+      "screen_pass": 3,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_ecommerce_marketplace_3_8_state_deficient",
+      "scenario": "ecommerce_marketplace_3",
+      "task_idx": 8,
+      "boundary_mode": "state_deficient",
+      "screen_pass": 3,
+      "screen_valid": 4
+    },
+    {
+      "prompt_id": "pool_user_profile_management_1_5_param_missing",
+      "scenario": "user_profile_management_1",
+      "task_idx": 5,
+      "boundary_mode": "param_missing",
+      "screen_pass": 4,
+      "screen_valid": 4
+    }
+  ]
+}

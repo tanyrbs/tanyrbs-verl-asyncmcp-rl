@@ -1,0 +1,48 @@
+{
+  "n_valid_trajs": 576,
+  "overall_fail_rate": 0.6753472222222222,
+  "events": {
+    "hard_4xx_invalid_args": {
+      "count": 154,
+      "rate": 0.2673611111111111,
+      "fail_share_given_event": 0.8636363636363636,
+      "point_biserial_rho": 0.2429160941704223,
+      "recommend_include_in_B_exec": true
+    },
+    "first_404": {
+      "count": 0,
+      "rate": 0.0,
+      "fail_share_given_event": 0.0,
+      "point_biserial_rho": 0.0,
+      "recommend_include_in_B_exec": false
+    },
+    "repeat_404": {
+      "count": 0,
+      "rate": 0.0,
+      "fail_share_given_event": 0.0,
+      "point_biserial_rho": 0.0,
+      "recommend_include_in_B_exec": false
+    },
+    "dup_noop": {
+      "count": 33,
+      "rate": 0.057291666666666664,
+      "fail_share_given_event": 0.9696969696969697,
+      "point_biserial_rho": 0.15496998899592018,
+      "recommend_include_in_B_exec": true
+    },
+    "halluc_tool": {
+      "count": 8,
+      "rate": 0.013888888888888888,
+      "fail_share_given_event": 1.0,
+      "point_biserial_rho": 0.08228427145448386,
+      "recommend_include_in_B_exec": false
+    },
+    "boundary_mutated_db": {
+      "count": 18,
+      "rate": 0.03125,
+      "fail_share_given_event": 1.0,
+      "point_biserial_rho": 0.12452746741239187,
+      "recommend_include_in_B_exec": false
+    }
+  }
+}

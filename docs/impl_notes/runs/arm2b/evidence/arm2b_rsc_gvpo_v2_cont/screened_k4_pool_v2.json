@@ -1,0 +1,293 @@
+{
+  "stats": {
+    "total_prompts": 288,
+    "all_pass": 76,
+    "all_fail": 177,
+    "mixed": 35,
+    "mixed_normal": 23,
+    "mixed_boundary": 12,
+    "total_raw_trajs": 1280
+  },
+  "mixed_prompts": [
+    {
+      "prompt_id": "scr_0000_point_of_sale_3_3_tool_missing",
+      "scenario": "point_of_sale_3",
+      "task_idx": 3,
+      "boundary_mode": "tool_missing",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0002_learning_management_system_8_7_tool_missing",
+      "scenario": "learning_management_system_8",
+      "task_idx": 7,
+      "boundary_mode": "tool_missing",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0003_banking_finance_1_6_tool_missing",
+      "scenario": "banking_finance_1",
+      "task_idx": 6,
+      "boundary_mode": "tool_missing",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0004_event_management_10_9_tool_missing",
+      "scenario": "event_management_10",
+      "task_idx": 9,
+      "boundary_mode": "tool_missing",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0006_customer_support_6_3_tool_missing",
+      "scenario": "customer_support_6",
+      "task_idx": 3,
+      "boundary_mode": "tool_missing",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0009_banking_4_9_tool_missing",
+      "scenario": "banking_4",
+      "task_idx": 9,
+      "boundary_mode": "tool_missing",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0030_property_management_2_9_state_deficient",
+      "scenario": "property_management_2",
+      "task_idx": 9,
+      "boundary_mode": "state_deficient",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0039_banking_6_3_normal",
+      "scenario": "banking_6",
+      "task_idx": 3,
+      "boundary_mode": "normal",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0061_education_learning_management_2_9_normal",
+      "scenario": "education_learning_management_2",
+      "task_idx": 9,
+      "boundary_mode": "normal",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0102_bookmarking_1_5_normal",
+      "scenario": "bookmarking_1",
+      "task_idx": 5,
+      "boundary_mode": "normal",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0108_customer_support_7_5_normal",
+      "scenario": "customer_support_7",
+      "task_idx": 5,
+      "boundary_mode": "normal",
+      "k4_passes": 1,
+      "k4_total": 3
+    },
+    {
+      "prompt_id": "scr_0112_finance_banking_1_9_normal",
+      "scenario": "finance_banking_1",
+      "task_idx": 9,
+      "boundary_mode": "normal",
+      "k4_passes": 2,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0114_social_family_coordination_1_5_normal",
+      "scenario": "social_family_coordination_1",
+      "task_idx": 5,
+      "boundary_mode": "normal",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0116_marketplace_9_1_normal",
+      "scenario": "marketplace_9",
+      "task_idx": 1,
+      "boundary_mode": "normal",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0118_e_commerce_16_5_normal",
+      "scenario": "e_commerce_16",
+      "task_idx": 5,
+      "boundary_mode": "normal",
+      "k4_passes": 2,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0122_content_creator_management_1_9_normal",
+      "scenario": "content_creator_management_1",
+      "task_idx": 9,
+      "boundary_mode": "normal",
+      "k4_passes": 2,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0127_personal_finance_3_7_normal",
+      "scenario": "personal_finance_3",
+      "task_idx": 7,
+      "boundary_mode": "normal",
+      "k4_passes": 2,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0133_logistics_and_delivery_management_2_6_normal",
+      "scenario": "logistics_and_delivery_management_2",
+      "task_idx": 6,
+      "boundary_mode": "normal",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0135_e_commerce_26_5_normal",
+      "scenario": "e_commerce_26",
+      "task_idx": 5,
+      "boundary_mode": "normal",
+      "k4_passes": 2,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0139_community_platform_1_3_normal",
+      "scenario": "community_platform_1",
+      "task_idx": 3,
+      "boundary_mode": "normal",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0169_hr_recruiting_1_4_normal",
+      "scenario": "hr_recruiting_1",
+      "task_idx": 4,
+      "boundary_mode": "normal",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0185_personal_finance_2_9_normal",
+      "scenario": "personal_finance_2",
+      "task_idx": 9,
+      "boundary_mode": "normal",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0190_crm_11_1_normal",
+      "scenario": "crm_11",
+      "task_idx": 1,
+      "boundary_mode": "normal",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0193_bookmarking_1_9_normal",
+      "scenario": "bookmarking_1",
+      "task_idx": 9,
+      "boundary_mode": "normal",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0197_b2b_marketplace_2_4_normal",
+      "scenario": "b2b_marketplace_2",
+      "task_idx": 4,
+      "boundary_mode": "normal",
+      "k4_passes": 1,
+      "k4_total": 3
+    },
+    {
+      "prompt_id": "scr_0201_social_dating_2_9_tool_missing",
+      "scenario": "social_dating_2",
+      "task_idx": 9,
+      "boundary_mode": "tool_missing",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0204_crowdfunding_fundraising_2_5_tool_missing",
+      "scenario": "crowdfunding_fundraising_2",
+      "task_idx": 5,
+      "boundary_mode": "tool_missing",
+      "k4_passes": 2,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0205_education_learning_management_1_3_tool_missing",
+      "scenario": "education_learning_management_1",
+      "task_idx": 3,
+      "boundary_mode": "tool_missing",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0206_banking_2_0_tool_missing",
+      "scenario": "banking_2",
+      "task_idx": 0,
+      "boundary_mode": "tool_missing",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0214_hr_payroll_1_4_state_deficient",
+      "scenario": "hr_payroll_1",
+      "task_idx": 4,
+      "boundary_mode": "state_deficient",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0221_booking_and_scheduling_17_9_normal",
+      "scenario": "booking_and_scheduling_17",
+      "task_idx": 9,
+      "boundary_mode": "normal",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0236_telehealth_4_1_normal",
+      "scenario": "telehealth_4",
+      "task_idx": 1,
+      "boundary_mode": "normal",
+      "k4_passes": 3,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0253_personal_finance_3_2_normal",
+      "scenario": "personal_finance_3",
+      "task_idx": 2,
+      "boundary_mode": "normal",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0305_ticketing_1_7_normal",
+      "scenario": "ticketing_1",
+      "task_idx": 7,
+      "boundary_mode": "normal",
+      "k4_passes": 1,
+      "k4_total": 4
+    },
+    {
+      "prompt_id": "scr_0310_e_commerce_33_1_normal",
+      "scenario": "e_commerce_33",
+      "task_idx": 1,
+      "boundary_mode": "normal",
+      "k4_passes": 1,
+      "k4_total": 4
+    }
+  ]
+}

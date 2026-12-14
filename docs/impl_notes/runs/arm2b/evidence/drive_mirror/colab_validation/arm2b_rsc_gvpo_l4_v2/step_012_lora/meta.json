@@ -1,0 +1,14 @@
+{
+  "global_step": 12,
+  "kl_0": 0.0013542454908019863,
+  "hard_kill_streak": 0,
+  "coupled_kill_streak": 0,
+  "reward_peak": -0.1484375,
+  "recent_rewards": [
+    -0.1875,
+    -0.75,
+    0.1875,
+    -0.5625,
+    -0.734375
+  ]
+}

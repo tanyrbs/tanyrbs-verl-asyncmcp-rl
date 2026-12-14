@@ -1,0 +1,19 @@
+{
+  "unseen_envs": 80,
+  "unseen_tasks": 250,
+  "train_envs": 735,
+  "train_clean_tasks_after_dedup": 6107,
+  "train_tasks_dropped_for_13gram_overlap": 0,
+  "overlap_scenario_names": 0,
+  "overlap_exact_schema_ddl_sig": 0,
+  "overlap_exact_table_set": 0,
+  "overlap_exact_tool_set": 0,
+  "overlap_exact_task_text": 0,
+  "overlap_task_13gram": 0,
+  "diagnostic_shared_generic_tool_names": 777,
+  "diagnostic_unseen_unique_tool_names": 1766,
+  "diagnostic_shared_generic_table_names": 566,
+  "diagnostic_unseen_unique_table_names": 511,
+  "awm_unseen_250_csv_sha256": "546c4634111a89181b02169341431c0e6d55e67eafd4510d40f3380f1b4f9cf8",
+  "awm_train_candidates_csv_sha256": "f590c2650e5dfb534837b29d9e0a07a4a8397e08df3bb74745700d51af158e89"
+}
