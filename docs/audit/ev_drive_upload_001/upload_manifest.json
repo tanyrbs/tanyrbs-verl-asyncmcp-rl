@@ -1,0 +1,231 @@
+{
+  "bundle": "gate5b",
+  "bundle_id": "AsyncMCP-RL/local_to_colab/2026-12-14_2119_deeb3e5_stageA_r1",
+  "colab_snippet": "# DEC-009 Colab apply snippet for bundle AsyncMCP-RL/local_to_colab/2026-12-14_2119_deeb3e5_stageA_r1\n# Drive parent folder: AsyncMCP-RL\n# 1) Sync the Drive folder 2026-12-14_2119_deeb3e5_stageA_r1 locally (e.g. /content/uploaded_bundle)\ncd /content/uploaded_bundle\nsha256sum -c MANIFEST.sha256\n# 2) Copy bundle files into the repo root preserving relative paths, then validate:\n#    cp -a patches configs src scripts tests docs /content/AsyncMCP-RL-v2/\ncd /content/AsyncMCP-RL-v2\npython scripts/validate_verl_patch.py --verl-dir \"${VERL_DIR:-/content/verl-9cd40aa}\"\n# expected MANIFEST.sha256 sha256: f2cf672188323e3b81ac9acb7b477155122ecb9595055a2ae59ab0a10b9133b9\n",
+  "colab_snippet_path": "C:\\Users\\23899.THT\\.gemini\\antigravity-cli\\brain\\90bcdb76-5714-44a7-97e1-6f58e20ae7f5\\scratch\\ev_drive_upload_001_clean\\colab_apply_snippet.sh",
+  "dec_decision": "DEC-009",
+  "destination_folder": "AsyncMCP-RL/local_to_colab/2026-12-14_2119_deeb3e5_stageA_r1",
+  "drive_parent_folder": "AsyncMCP-RL",
+  "drive_root_folder": "local_to_colab",
+  "dry_run": false,
+  "files": [
+    {
+      "bytes": 1267,
+      "drive_file_id": "1AQ-JyVbYk9d7MFr9Xquxxu_0KBOilwL3",
+      "relpath": "configs/c1_prompts.jsonl",
+      "sha256": "d012a6175d5ab75ffc58bb37aa8a0c0e3aaa210ebc70efbf0522a589257b7fef"
+    },
+    {
+      "bytes": 295,
+      "drive_file_id": "16TIomeDUMqqsC796qYR2fWqEMqtmYtC9",
+      "relpath": "configs/gate5b_agent_loop.yaml",
+      "sha256": "8f44abb8bd9db5e0b0fb238160186ab3f5ad4f270c30d4c8e6db0461b2fac00f"
+    },
+    {
+      "bytes": 6644,
+      "drive_file_id": "1-5l1Kv4EkjFU9M6-ItVWsmBUTAKtbRof",
+      "relpath": "configs/gate5b_async_prod.yaml",
+      "sha256": "612f53126a3ceb8ddf292ddc6283a106e1ca5bb527cd108c8c9e42adfd190111"
+    },
+    {
+      "bytes": 5281,
+      "drive_file_id": "1w6y0hIRsq1H4_gVJtRm8zgKjALHNprsO",
+      "relpath": "configs/gate5b_autodl.yaml",
+      "sha256": "39fd39b27bfb3e19500529c9048bdd13054acce679fd62646812a7cf85bec459"
+    },
+    {
+      "bytes": 5257,
+      "drive_file_id": "1Ug-4ho_3AM9vHgaHrxwCxASllAI918eD",
+      "relpath": "configs/gate5b_colab.yaml",
+      "sha256": "e605e283b6199ecc96b326764bd1de9fa9f16dc1f06f335d918c89d303bfed5e"
+    },
+    {
+      "bytes": 6670,
+      "drive_file_id": "16rdLHsdlv2IHqonNRidoja9fn8iXqcSL",
+      "relpath": "configs/gate5b_colocate_async.yaml",
+      "sha256": "a18ad3c8a91e2d0b0217a793f8f82ded2a8dc65a51751e3a5ab122343ece7ae6"
+    },
+    {
+      "bytes": 1915,
+      "drive_file_id": "1lUNX773NbXYa3VhCVDYe1dq_CQIMui4_",
+      "relpath": "docs/audit/environment.lock",
+      "sha256": "b55c8a4a23e191d288cfb3c14b1fc8d4b04a4d621dadc57bc4fbc77705013371"
+    },
+    {
+      "bytes": 17419,
+      "drive_file_id": "1s-TbXm3kXnfw1dy7bcuABXXEdUFzNOVu",
+      "relpath": "patches/verl_9cd40aa_gate5b.patch",
+      "sha256": "63b98293c60841fce0496e8a8809601b7f63c9c94e54a0f5a9c6ac169df26cb5"
+    },
+    {
+      "bytes": 607,
+      "drive_file_id": "1D92ICMeKxU9XNjBd1lJNEL7OpDs8ZlaJ",
+      "relpath": "pyproject.toml",
+      "sha256": "fc9f45ed33bf592408b4b55e19d448b15f1fc534bbc9d6f64ccda845cd942e64"
+    },
+    {
+      "bytes": 77,
+      "drive_file_id": "1WU06gwXXtRLynJ5gXYI7N2gqNcNpXUpw",
+      "relpath": "pytest.ini",
+      "sha256": "6148e88bc12977a1d07bee0da16f4fce6809cbbcb811b6f316750bf3a1faacbf"
+    },
+    {
+      "bytes": 7359,
+      "drive_file_id": "1D9rDvCweVd-LBRcHI5Apq5z9WMbLyEjE",
+      "relpath": "scripts/bf16_merge_ulp_probe.py",
+      "sha256": "8258de935120fca026ef7e72770f74b02b9b4b5c34b0c4566aada0df3075ce39"
+    },
+    {
+      "bytes": 19960,
+      "drive_file_id": "1QiFO2yJG6urQBeVN33-MXbQ5QjfumW3W",
+      "relpath": "scripts/bootstrap_repro_env.py",
+      "sha256": "3e8b935d742cbbb739351f24690b1021146b5fc1b16de48f4dc1a474416a0a5f"
+    },
+    {
+      "bytes": 5864,
+      "drive_file_id": "1sPbln8KTNkRJvkSmWvKOI38McvKUs1C4",
+      "relpath": "scripts/colab_bootstrap_verl.sh",
+      "sha256": "52fb10be7c5eb26e32fb2b1518e15ab9d9960f5c54b6aeabbaded8cb4759488b"
+    },
+    {
+      "bytes": 16995,
+      "drive_file_id": "1ai8xRYZxtAfBGQyJXT-s67jqJcRDdYnn",
+      "relpath": "scripts/gate5b_autodl_run.py",
+      "sha256": "fd3d4f3b376e2bb08421f302e593a8255578535d48a078332460ad6db4d05753"
+    },
+    {
+      "bytes": 17099,
+      "drive_file_id": "1iwAqIGsbvu35odK_7bYQzWVOVdCKGAtB",
+      "relpath": "scripts/merge_movement_probe.py",
+      "sha256": "9d0426353629eb4c6ce554fbcc4a0ac2acfe7e0d2fba1cdbd1bfc8acfbf3b08c"
+    },
+    {
+      "bytes": 10699,
+      "drive_file_id": "1MMeflcEjraQg3sP-xdR-yPKhK4h9Th9g",
+      "relpath": "scripts/validate_verl_patch.py",
+      "sha256": "043a574fa538ba6b926357b341771bcf911bbe0c8fa8fd444cfea2f452773b4c"
+    },
+    {
+      "bytes": 61654,
+      "drive_file_id": "1s1QFJX9j1mLpF8KjozyGQ8eXpfCiq8IE",
+      "relpath": "scripts/verify_openenv_e2e_1task.py",
+      "sha256": "cc130400f40af8fb3257cf9d9977c504f4d219dea61de8b60c33e104bb25a1d8"
+    },
+    {
+      "bytes": 28332,
+      "drive_file_id": "1Pg14zSPA9HfOqinWsr1nSobDZ7tePMMW",
+      "relpath": "scripts/verl_gate5b_1step.py",
+      "sha256": "a808eb912b733f3ce851267f27538fe544d9d60c015b4090df0aada9768a5999"
+    },
+    {
+      "bytes": 19911,
+      "drive_file_id": "1ErAN0ln7V1VLb6gfpSxrfnlyqithzApw",
+      "relpath": "scripts/verl_movement_gate_3step.py",
+      "sha256": "09352bb977718720fda2e8d8dfd95bc0528e0d2f59f543d41ffbb92172b12d3b"
+    },
+    {
+      "bytes": 1756,
+      "drive_file_id": "1LSsCLFDTYYTmnQXcyojo8Ht_qxsl1q7U",
+      "relpath": "src/gate5b/__init__.py",
+      "sha256": "5b0f9eae0db07f9c9a7a171fe18c1bf0e7ad1bdbb0456d4b855c4f94db44a9ac"
+    },
+    {
+      "bytes": 49361,
+      "drive_file_id": "1pjy8szN1yQg5NOYwZau8m0EtfAbspHg7",
+      "relpath": "src/gate5b/awm_agent_loop.py",
+      "sha256": "7d666d407f0149faf3b36cba3c67da69862d3fa63d14458968e4f57ddb5d4c28"
+    },
+    {
+      "bytes": 31777,
+      "drive_file_id": "1Aq0KofBeiLUVO2UtFVTFz-BLIPniI89N",
+      "relpath": "src/gate5b/env_adapter.py",
+      "sha256": "5aa348bf28b0e2f463e4ea867c3f27daecb161d4164c253f08dc320b78503730"
+    },
+    {
+      "bytes": 5848,
+      "drive_file_id": "1I8-DYyU5KsJR0KMJsU9JvGUsn2D4iR8R",
+      "relpath": "src/gate5b/evidence_collector.py",
+      "sha256": "825ad641fb64f5ff436b7bf53bbbcf3253ede262d6d99d3cba5df667adea856d"
+    },
+    {
+      "bytes": 20175,
+      "drive_file_id": "1lYHGpLTHBnjNT3AYtB882ikA4fwB-Dnq",
+      "relpath": "src/gate5b/gvpo_taca.py",
+      "sha256": "1b6d7b2dd23d134d534588aa151fa9e2abce5ac838e4b30b0ae3537573a1458f"
+    },
+    {
+      "bytes": 54540,
+      "drive_file_id": "1HydvRWSsHGc_6KjJ7SKsNZaj7-ZX61kM",
+      "relpath": "src/gate5b/p0_contracts.py",
+      "sha256": "f2601bc40aaa657029828596207f27373417be24924162edaf885a1657d208e2"
+    },
+    {
+      "bytes": 10276,
+      "drive_file_id": "1UcxZ1EIAJqYZhS_2VZDGI8DscRfHfxoV",
+      "relpath": "src/gate5b/register.py",
+      "sha256": "ec1847217a565453cbd1ca8012af2ee55d9b885159cb053acc460fbfae50225a"
+    },
+    {
+      "bytes": 20892,
+      "drive_file_id": "1rwLr4lVm16lXaCqwP6K7QjXcoyfhj2nW",
+      "relpath": "src/gate5b/reward.py",
+      "sha256": "535830883f7f81e62326796c1e5aca1d849b37cbf912885a65c865a98ce91b05"
+    },
+    {
+      "bytes": 36107,
+      "drive_file_id": "1nUcv2wFI7A8c-dC4rpDqFKlrBVjGoYOh",
+      "relpath": "src/gate5b/rsc_tis.py",
+      "sha256": "881a4b4b959ea2797d1d8a6d72ae90e4122e12bf639f92e741277c5e7700c2ab"
+    },
+    {
+      "bytes": 18487,
+      "drive_file_id": "1krrZDsemXm4uykRsLWR0eRGECpYyHDw5",
+      "relpath": "src/gate5b/runner.py",
+      "sha256": "128e80fce7efdfab0adfa098ee2ecdfe148b6f529e99e067369d7c883d4a7a12"
+    },
+    {
+      "bytes": 7092,
+      "drive_file_id": "19FZooITMV9ORq2ijua5V9MPwdcJmQPio",
+      "relpath": "src/gate5b/telemetry.py",
+      "sha256": "1792b0c47bf07057e74a084bc958c2c6daa2dd1967b92360e8784d555bfda2cb"
+    },
+    {
+      "bytes": 178780,
+      "drive_file_id": "1RPMFOARI19i6y0nFKtmC0dAy8ahpESDe",
+      "relpath": "tests/ds_audit/gate5b_smoke.py",
+      "sha256": "c8bf2478064b968a6b4f379064394f509bf4c72843ea94febc0fb75b65625f3d"
+    },
+    {
+      "bytes": 47269,
+      "drive_file_id": "125nLJYomyCHLkWBh02CAMLUjCx2xQ-fI",
+      "relpath": "tests/ds_audit/test_r3_config_algo.py",
+      "sha256": "847d84f5666031c31e1b294960c79b21e6ca3576dcdb5438bc62757896df2eca"
+    }
+  ],
+  "folder_name": "AsyncMCP-RL/local_to_colab/2026-12-14_2119_deeb3e5_stageA_r1",
+  "folders_required": [
+    "configs",
+    "docs",
+    "patches",
+    "scripts",
+    "src",
+    "tests",
+    "docs/audit",
+    "src/gate5b",
+    "tests/ds_audit"
+  ],
+  "generated_at_utc": "2026-12-14T21:19:36Z",
+  "git_dirty": true,
+  "git_head": "deeb3e53e12404fe3cdead10938e2dc8caf93f57",
+  "git_short_sha": "deeb3e5",
+  "git_status_porcelain": "M docs/experiments/BASELINE/STATUS.md\n?? docs/impl_notes/runs/baseline/\n?? scripts/eval_base_awm_unseen.py",
+  "leaf_folder": "2026-12-14_2119_deeb3e5_stageA_r1",
+  "manifest_drive_file_id": "15I0so6e4egsJ_HBgF0KEwTYkREoSY9-3",
+  "manifest_local_path": "C:\\Users\\23899.THT\\.gemini\\antigravity-cli\\brain\\90bcdb76-5714-44a7-97e1-6f58e20ae7f5\\scratch\\ev_drive_upload_001_clean\\MANIFEST.sha256",
+  "manifest_sha256": "f2cf672188323e3b81ac9acb7b477155122ecb9595055a2ae59ab0a10b9133b9",
+  "max_file_bytes": 583680,
+  "num_files": 32,
+  "schema_version": "gate5b_drive_upload_v1",
+  "tag": "stageA_r1",
+  "total_bytes": 715665
+}

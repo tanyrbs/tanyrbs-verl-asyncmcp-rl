@@ -9,7 +9,7 @@
 
 | Track | 最新 Dispatch ID | Task ID | Agent / Model / Effort | 当前状态 | 负责范围 |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| **Gate 5b 工程收口轨（独立新总控 `run_1bcf8ce2af54`）** | `ctx_eced34b8a05f`（M8b 热修已审通过；M0a–M8b 全部验收完成） | `task_be15130574b7` | `opencode` / `opencode-go/deepseek-v4.1-flash` (`effort=max`, 省略 `--effort` 继承) | `completed (approved)` | `M0a–M8b`（79 passed）全部验收提交；正在执行洁净版 `[8]` `DEC-009` 首次真 Drive 上传（`EV-DRIVE-UPLOAD-001`） |
+| **Gate 5b 工程收口轨（独立新总控 `run_1bcf8ce2af54`）** | `ctx_eced34b8a05f`（`M0a–M8b` 全部验收完毕并释放） | `task_be15130574b7` | `opencode` / `opencode-go/deepseek-v4.1-flash` (`effort=max`, 省略 `--effort` 继承) | `completed (closure ready for Stage A)` | `[0]–[8]` 全部本地收口（79 passed）+ **`EV-DRIVE-UPLOAD-001` 首次真 Drive 上传实测通过**（`AsyncMCP-RL/local_to_colab/2026-12-14_2119_deeb3e5_stageA_r1`，32 互异 file IDs）；具备 Stage A 非 `colab-mcp-2` 单卡 1-step 放行条件，AutoDL 80 步维持 NO-GO |
 | **Gate 5b 代码与加固轨（历史）** | `ctx_a5f9cf664f87`（已验收释放；后续工程收口移交独立新总控） | `task_ed5ee334437a` | `opencode` / `opencode-go/deepseek-v4.1-flash` | `completed (released)` | 已收口 Step 1.5 + `DEC-010` + `问题5`（裸跑 `pytest` 58 passed、`PATCH_APPLY_CHECK: PASS_VERL_9CD40AA`、bundle 26 files max 134.2 KB）；旧 worker 上下文满载已按令释放 |
 | **并行 Base 基线评测轨** | `ctx_7d408f13e371` | `task_138ed74bd07d` | `opencode` / `opencode-go/deepseek-v4.1-flash` (`effort=max`, `keptOpen=true`) | `running` | `baseline_eval_base_w0`（`colab-mcp-2`：BFCL v4 Path B `≥32K` + AWM-Unseen 250 Avg@4，数据增量落 Drive） |
 
