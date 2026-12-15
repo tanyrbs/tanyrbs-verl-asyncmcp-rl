@@ -36,7 +36,6 @@ from gate5b.runner import (  # noqa: E402
     build_main_ppo_cmd,
     compose_verl_config,
     find_verl_dir,
-    resolve_model_path_info,
     run_logged_command,
     subprocess_env,
     write_run_manifest,
@@ -95,9 +94,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         key, value = _parse_override(item)
         overrides[key] = value
 
-    model_info = resolve_model_path_info(args.model_path)
-    model_path = str(model_info["model_path"])
-    overrides.setdefault("actor_rollout_ref.model.path", model_path)
     try:
         config_path = compose_verl_config(
             verl_dir,
@@ -105,7 +101,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             overrides,
             hardware=args.hardware,
             arm=args.arm,
-            model_path=model_path,
+            model_path=args.model_path,
             max_gpus=args.max_gpus,
         )
     except RunnerError as exc:
@@ -119,7 +115,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stage": "train_verl",
             "hardware": args.hardware,
             "arm": args.arm,
-            "model_path_source": model_info["model_path_source"],
             "status": "dry_run" if args.dry_run else "running",
         },
     )
@@ -153,7 +148,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stage": "train_verl",
             "hardware": args.hardware,
             "arm": args.arm,
-            "model_path_source": model_info["model_path_source"],
             "status": "completed" if run["returncode"] == 0 else "failed",
             "returncode": run["returncode"],
             "timed_out": bool(run["timed_out"]),

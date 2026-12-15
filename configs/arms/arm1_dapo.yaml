@@ -4,6 +4,7 @@
 # score_centering=true. TIS semantics are carried by the clipped ratio itself;
 # gate5b loss_mode=ppo_clip adds zero extra KL hook term (native only).
 gate5b:
+  init_model_path: runs/arm0_sft/model/merged
   loss_mode: ppo_clip
 
 actor_rollout_ref:

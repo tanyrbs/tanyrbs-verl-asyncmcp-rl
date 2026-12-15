@@ -16,6 +16,43 @@ VALIDATOR = REPO_ROOT / "scripts" / "validate_verl_patch.py"
 MODEL_HF_ID = "Qwen/Qwen3-4B-Instruct-2507"
 ALLOWED_DATA_FILE_SUFFIXES = (".jsonl", ".parquet")
 
+_SEED_PATHS: tuple[str, ...] = (
+    "seed",
+    "actor_rollout_ref.actor.fsdp_config.seed",
+    "actor_rollout_ref.actor.data_loader_seed",
+    "actor_rollout_ref.ref.fsdp_config.seed",
+    "critic.fsdp.seed",
+    "critic.data_loader_seed",
+    "reward.reward_model.rollout.seed",
+    "reward_model.rollout.seed",
+    "actor_rollout_ref.rollout.seed",
+    "data.seed",
+)
+_RC_FIELD_TO_GATE5B: dict[str, str] = {
+    "gate5b_loss_mode": "loss_mode",
+    "rsc_beta": "beta",
+    "rsc_lambda_leak": "lambda_leak",
+    "sfc_beta_0": "sfc_beta_0",
+}
+_RC_TYPED_FIELDS_BY_LOSS_MODE: dict[str, tuple[str, ...]] = {
+    "rsc_tis": ("gate5b_loss_mode", "rsc_beta", "rsc_lambda_leak"),
+    "sfc_kl": ("gate5b_loss_mode", "sfc_beta_0"),
+    "ppo_clip": ("gate5b_loss_mode",),
+}
+_RC_ALL_TYPED_FIELDS: tuple[str, ...] = (
+    "gate5b_loss_mode",
+    "rsc_beta",
+    "rsc_lambda_leak",
+    "sfc_beta_0",
+)
+_RC_COMMON_MANIFEST_FIELDS: tuple[str, ...] = (
+    "rollout_is",
+    "rollout_is_threshold",
+    "rollout_is_batch_normalize",
+    "loss_type",
+    "score_centering",
+)
+
 
 class RunnerError(RuntimeError):
     pass
@@ -161,14 +198,175 @@ def load_recipe_config(
     return merged
 
 
-def _mirror_rollout_correction(cfg: dict[str, Any]) -> None:
-    """Project RSC fields and mirror rollout_correction into the scopes workers read.
+def _apply_overrides_plain(cfg: dict[str, Any], overrides: dict[str, Any]) -> None:
+    for dotted, value in overrides.items():
+        parts = dotted.split(".")
+        node = cfg
+        for part in parts[:-1]:
+            if not isinstance(node.get(part), dict):
+                node[part] = {}
+            node = node[part]
+        node[parts[-1]] = value
 
-    The root ``gate5b`` block stays the recipe-level source for loss_mode/beta/
-    lambda_leak/sfc_beta_0; only declared RolloutCorrectionConfig typed fields
-    are projected into ``actor.policy_loss.rollout_correction`` so verl's
-    structured ActorConfig conversion preserves them. TIS cap has one source:
-    ``rollout_correction.rollout_is_threshold`` (``gate5b.tis_cap`` is
+
+def _explicit_lookup(mapping: Any, dotted: str) -> tuple[bool, Any]:
+    """Return (found, value) for an explicit dotted/nested key in a mapping."""
+    if not isinstance(mapping, dict):
+        return False, None
+    if dotted in mapping:
+        return True, mapping[dotted]
+    node: Any = mapping
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return False, None
+        node = node[part]
+    return True, node
+
+
+def _resolve_seed_resolution(
+    recipe: dict[str, Any], overrides: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Resolve seed values/sources from recipe layers, CLI overrides, and default.
+
+    Explicit config values only come from base/hardware/arm layers (``recipe``);
+    upstream ppo_trainer defaults are never treated as explicit config sources.
+    Unset dependent paths inherit the resolved root seed and record the root's
+    effective source plus ``inherited_from: "seed"``.
+    """
+    root_ov_found, root_ov = _explicit_lookup(overrides, "seed")
+    root_cfg_found, root_cfg = _explicit_lookup(recipe, "seed")
+    if root_ov_found and root_ov is not None:
+        root_value, root_source = root_ov, "cli override"
+    elif root_cfg_found and root_cfg is not None:
+        root_value, root_source = root_cfg, "config"
+    else:
+        root_value, root_source = 2026, "default"
+    resolution: dict[str, dict[str, Any]] = {}
+    for path in _SEED_PATHS:
+        if path == "seed":
+            resolution[path] = {"value": root_value, "source": root_source}
+            continue
+        ov_found, ov_value = _explicit_lookup(overrides, path)
+        cfg_found, cfg_value = _explicit_lookup(recipe, path)
+        if ov_found and ov_value is not None:
+            resolution[path] = {"value": ov_value, "source": "cli override"}
+        elif cfg_found and cfg_value is not None:
+            resolution[path] = {"value": cfg_value, "source": "config"}
+        else:
+            resolution[path] = {
+                "value": root_value,
+                "source": root_source,
+                "inherited_from": "seed",
+            }
+    return resolution
+
+
+def _is_local_model_path_shape(value: str) -> bool:
+    """Fixed local-shape rule from the M2 contract (absolute/drive/./../runs/)."""
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if text.startswith(("./", "../", "runs/")):
+        return True
+    if len(text) >= 3 and text[0].isalpha() and text[1] == ":" and text[2] in ("/", "\\"):
+        return True
+    return Path(text).expanduser().is_absolute()
+
+
+def _local_model_dir_exists(value: str) -> bool:
+    try:
+        return Path(value).expanduser().is_dir()
+    except OSError:
+        return False
+
+
+def _resolve_init_model_resolution(
+    merged: dict[str, Any],
+    overrides: dict[str, Any],
+    model_path_arg: str | None,
+) -> dict[str, Any]:
+    """Resolve initialization model path/priority: CLI > config > base default.
+
+    CLI explicit covers both ``--model-path`` (``model_path_arg``) and
+    ``--override actor_rollout_ref.model.path=...``; conflicting non-empty
+    values fail closed. ``gate5b.init_model_path`` local-shaped values must be
+    an existing directory at compose time, while CLI explicit paths retain the
+    existing lenient behavior.
+    """
+    cli_arg = str(model_path_arg).strip() if model_path_arg not in (None, "") else None
+    ov_found, ov_value = _explicit_lookup(overrides, "actor_rollout_ref.model.path")
+    cli_override = (
+        str(ov_value).strip()
+        if ov_found and ov_value is not None and str(ov_value).strip() != ""
+        else None
+    )
+    if cli_arg is not None and cli_override is not None and cli_arg != cli_override:
+        raise RunnerError(
+            "conflicting explicit model paths: --model-path="
+            f"{cli_arg!r} vs --override actor_rollout_ref.model.path={cli_override!r}"
+        )
+    cli_path = cli_arg or cli_override
+    if cli_path is not None:
+        if cli_arg is not None and cli_override is not None:
+            detail = "--model-path + --override actor_rollout_ref.model.path"
+        elif cli_arg is not None:
+            detail = "--model-path"
+        else:
+            detail = "--override actor_rollout_ref.model.path"
+        is_local = _is_local_model_path_shape(cli_path)
+        return {
+            "path": cli_path,
+            "source": "cli",
+            "detail": detail,
+            "is_local": bool(is_local),
+            "exists": bool(_local_model_dir_exists(cli_path)) if is_local else False,
+        }
+
+    gate5b_cfg = merged.get("gate5b") if isinstance(merged.get("gate5b"), dict) else {}
+    raw_cfg = gate5b_cfg.get("init_model_path")
+    if isinstance(raw_cfg, str) and raw_cfg.strip():
+        raw = raw_cfg.strip()
+        if _is_local_model_path_shape(raw):
+            raw_path = Path(raw).expanduser()
+            resolved = raw_path.resolve() if raw_path.is_absolute() else (REPO_ROOT / raw_path).resolve()
+            if not resolved.is_dir():
+                raise RunnerError(
+                    "gate5b.init_model_path local path does not exist or is not a directory: "
+                    f"{raw} -> {resolved}; 请先跑 Arm0 SFT 或显式 --model-path"
+                )
+            return {
+                "path": str(resolved),
+                "source": "config",
+                "detail": "gate5b.init_model_path",
+                "is_local": True,
+                "exists": True,
+            }
+        return {
+            "path": raw,
+            "source": "config",
+            "detail": "gate5b.init_model_path",
+            "is_local": False,
+            "exists": False,
+        }
+
+    model_info = resolve_model_path_info(None)
+    path = str(model_info["model_path"])
+    is_local = _is_local_model_path_shape(path) or bool(model_info.get("model_path_is_local", False))
+    return {
+        "path": path,
+        "source": "base",
+        "detail": f"base default ({model_info.get('model_path_source', 'unknown')})",
+        "is_local": bool(is_local),
+        "exists": bool(_local_model_dir_exists(path)) if is_local else False,
+    }
+
+
+def _mirror_rollout_correction(cfg: dict[str, Any]) -> None:
+    """Project only loss_mode-active RSC/SFC fields and mirror to algorithm scope.
+
+    Root ``gate5b`` remains the single source; inactive typed fields are removed
+    from the actor rollout_correction block and never mirrored. TIS cap has one
+    source: ``rollout_correction.rollout_is_threshold`` (``gate5b.tis_cap`` is
     rejected if it conflicts).
     """
     actor = cfg.get("actor_rollout_ref", {}).get("actor", {})
@@ -182,19 +380,26 @@ def _mirror_rollout_correction(cfg: dict[str, Any]) -> None:
     gate5b_cfg = cfg.get("gate5b")
     if not isinstance(gate5b_cfg, dict):
         raise RunnerError("composed config missing root gate5b mapping; cannot project RSC settings")
-    projection = (
-        ("gate5b_loss_mode", "loss_mode"),
-        ("rsc_beta", "beta"),
-        ("rsc_lambda_leak", "lambda_leak"),
-        ("sfc_beta_0", "sfc_beta_0"),
-    )
-    for rc_field, gate5b_field in projection:
+    raw_mode = gate5b_cfg.get("loss_mode")
+    if raw_mode is None or str(raw_mode).strip() == "":
+        raise RunnerError("composed gate5b.loss_mode missing; cannot project RSC/Arm settings")
+    mode = str(raw_mode).strip().lower()
+    if mode not in _RC_TYPED_FIELDS_BY_LOSS_MODE:
+        raise RunnerError(
+            f"unsupported gate5b.loss_mode={raw_mode!r}; expected one of "
+            f"{sorted(_RC_TYPED_FIELDS_BY_LOSS_MODE)}"
+        )
+    active_fields = _RC_TYPED_FIELDS_BY_LOSS_MODE[mode]
+    for field in _RC_ALL_TYPED_FIELDS:
+        rc.pop(field, None)
+    for rc_field in active_fields:
+        gate5b_field = _RC_FIELD_TO_GATE5B[rc_field]
         if gate5b_field not in gate5b_cfg or gate5b_cfg.get(gate5b_field) is None:
             raise RunnerError(
-                f"composed gate5b.{gate5b_field} missing; cannot project to "
-                f"rollout_correction.{rc_field}"
+                f"composed gate5b.{gate5b_field} missing for loss_mode={mode}; cannot project "
+                f"to rollout_correction.{rc_field}"
             )
-        rc[rc_field] = gate5b_cfg[gate5b_field]
+        rc[rc_field] = mode if rc_field == "gate5b_loss_mode" else gate5b_cfg[gate5b_field]
     if "tis_cap" in gate5b_cfg and gate5b_cfg.get("tis_cap") is not None:
         threshold = rc.get("rollout_is_threshold")
         if threshold is None or isinstance(threshold, bool):
@@ -213,15 +418,26 @@ def _mirror_rollout_correction(cfg: dict[str, Any]) -> None:
     cfg.setdefault("algorithm", {})["rollout_correction"] = dict(rc)
 
 
-def _apply_overrides_plain(cfg: dict[str, Any], overrides: dict[str, Any]) -> None:
-    for dotted, value in overrides.items():
-        parts = dotted.split(".")
-        node = cfg
-        for part in parts[:-1]:
-            if not isinstance(node.get(part), dict):
-                node[part] = {}
-            node = node[part]
-        node[parts[-1]] = value
+def _manifest_rollout_correction(cfg: dict[str, Any]) -> dict[str, Any]:
+    arr = cfg.get("actor_rollout_ref") or {}
+    actor = arr.get("actor") or {}
+    rc = (actor.get("policy_loss") or {}).get("rollout_correction") or {}
+    gate5b_cfg = cfg.get("gate5b") or {}
+    raw_mode = gate5b_cfg.get("loss_mode")
+    if raw_mode is None:
+        raw_mode = rc.get("gate5b_loss_mode")
+    mode = str(raw_mode).strip().lower() if raw_mode is not None else None
+    active_names = _RC_TYPED_FIELDS_BY_LOSS_MODE.get(mode, ()) if mode else ()
+    active_fields = {name: rc.get(name) for name in active_names}
+    inactive_fields = [name for name in _RC_ALL_TYPED_FIELDS if name not in active_names]
+    out: dict[str, Any] = {
+        "loss_mode": mode if mode is not None else raw_mode,
+        "active_fields": active_fields,
+        "inactive_fields": inactive_fields,
+    }
+    for name in _RC_COMMON_MANIFEST_FIELDS:
+        out[name] = rc.get(name)
+    return out
 
 
 def build_runtime_env(
@@ -239,7 +455,6 @@ def build_runtime_env(
     env = {
         "PYTHONPATH": os.pathsep.join(dict.fromkeys(paths)),
         "GATE5B_ENABLE_PLUGIN": "1",
-        "GATE5B_PLUGIN_MODULE": "gate5b.register",
     }
     # Ray workers do not reliably inherit driver env vars; propagate the AWM server
     # endpoint (and optional shm override) explicitly into runtime_env.
@@ -358,23 +573,18 @@ def compose_verl_config(
         raise RunnerError("composed verl config is not a mapping")
     recipe = load_recipe_config(configs_dir=configs_dir, hardware=hardware, arm=arm)
     merged = deep_merge(plain, recipe)
-    _apply_overrides_plain(merged, overrides or {})
-    if model_path:
-        _apply_overrides_plain(merged, {"actor_rollout_ref.model.path": str(model_path)})
-    # Keep a single rollout seed across actor/ref/critic/reward/data paths.
-    for dotted in (
-        "seed",
-        "actor_rollout_ref.actor.fsdp_config.seed",
-        "actor_rollout_ref.actor.data_loader_seed",
-        "actor_rollout_ref.ref.fsdp_config.seed",
-        "critic.fsdp.seed",
-        "critic.data_loader_seed",
-        "reward.reward_model.rollout.seed",
-        "reward_model.rollout.seed",
-        "actor_rollout_ref.rollout.seed",
-        "data.seed",
-    ):
-        _apply_overrides_plain(merged, {dotted: 2026})
+    overrides_dict = dict(overrides or {})
+    _apply_overrides_plain(merged, overrides_dict)
+    seed_resolution = _resolve_seed_resolution(recipe, overrides_dict)
+    for seed_path, entry in seed_resolution.items():
+        _apply_overrides_plain(merged, {seed_path: entry["value"]})
+    init_model_resolution = _resolve_init_model_resolution(merged, overrides_dict, model_path)
+    _apply_overrides_plain(merged, {"actor_rollout_ref.model.path": init_model_resolution["path"]})
+    gate5b_meta = merged.get("gate5b")
+    if not isinstance(gate5b_meta, dict):
+        raise RunnerError("composed config missing root gate5b mapping; cannot record resolutions")
+    gate5b_meta["seed_resolution"] = seed_resolution
+    gate5b_meta["init_model_resolution"] = init_model_resolution
     _mirror_rollout_correction(merged)
     merged_oc = OmegaConf.create(merged)
     resolved = OmegaConf.to_container(merged_oc, resolve=True)
@@ -391,8 +601,15 @@ def compose_verl_config(
         resolved["data"].update(validated_paths)
     # DEC-010: Ray workers may run with cwd != repo_root; force absolute paths
     # for reward and agent loop config modules.
+    reward_cfg = resolved.get("reward") if isinstance(resolved.get("reward"), dict) else {}
+    reward_fn_cfg = (
+        reward_cfg.get("custom_reward_function")
+        if isinstance(reward_cfg.get("custom_reward_function"), dict)
+        else {}
+    )
+    if not isinstance(reward_fn_cfg.get("path"), str) or not reward_fn_cfg.get("path").strip():
+        raise RunnerError("composed config missing reward.custom_reward_function.path")
     for dotted in (
-        "custom_reward_function.path",
         "reward.custom_reward_function.path",
         "actor_rollout_ref.rollout.agent.agent_loop_config_path",
     ):
@@ -461,6 +678,14 @@ def write_run_manifest(
         rollout = arr.get("rollout") or {}
         trainer_cfg = resolved_cfg.get("trainer") or {}
         gate5b_cfg = resolved_cfg.get("gate5b") or {}
+        reward_cfg = resolved_cfg.get("reward") or {}
+        reward_fn_cfg = (
+            reward_cfg.get("custom_reward_function")
+            if isinstance(reward_cfg.get("custom_reward_function"), dict)
+            else {}
+        )
+        seed_resolution = gate5b_cfg.get("seed_resolution")
+        init_model_resolution = gate5b_cfg.get("init_model_resolution")
         key_params = {
             "hardware": {
                 "nnodes": trainer_cfg.get("nnodes"),
@@ -469,6 +694,12 @@ def write_run_manifest(
                 "total_training_steps": trainer_cfg.get("total_training_steps"),
             },
             "model": model.get("path"),
+            "init_model": dict(init_model_resolution) if isinstance(init_model_resolution, dict) else {},
+            "seeds": dict(seed_resolution) if isinstance(seed_resolution, dict) else {},
+            "reward": {
+                "path": reward_fn_cfg.get("path"),
+                "name": reward_fn_cfg.get("name"),
+            },
             "lora": {
                 "rank": model.get("lora_rank"),
                 "alpha": model.get("lora_alpha"),
@@ -477,19 +708,7 @@ def write_run_manifest(
             "loss_scale_factor": actor.get("loss_scale_factor"),
             "loss_mode": gate5b_cfg.get("loss_mode"),
             "advantage_mode": gate5b_cfg.get("advantage_mode"),
-            "rollout_correction": {
-                key: ((actor.get("policy_loss") or {}).get("rollout_correction") or {}).get(key)
-                for key in (
-                    "gate5b_loss_mode",
-                    "rsc_beta",
-                    "rsc_lambda_leak",
-                    "sfc_beta_0",
-                    "rollout_is",
-                    "rollout_is_threshold",
-                    "loss_type",
-                    "score_centering",
-                )
-            },
+            "rollout_correction": _manifest_rollout_correction(resolved_cfg),
             "rollout_n": rollout.get("n"),
             "batch": {
                 "train_batch_size": (resolved_cfg.get("data") or {}).get("train_batch_size"),

@@ -3,6 +3,7 @@
 # + score_centering; closed-form support-guarded reverse KL added by
 # gate5b.rsc_tis.mount_support_guarded_kl (beta=0.01, lambda_leak=0.5).
 gate5b:
+  init_model_path: runs/arm0_sft/model/merged
   loss_mode: rsc_tis
   beta: 0.01
   lambda_leak: 0.5

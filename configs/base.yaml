@@ -4,6 +4,8 @@
 # arm/hardware-specific overrides live only in their own files; do not copy this
 # file into per-experiment overlays.
 
+# Single config seed source for RL compose; runner propagates it to dependent
+# seed paths unless a path is explicitly overridden.
 seed: 2026
 
 actor_rollout_ref:
@@ -83,7 +85,6 @@ actor_rollout_ref:
     topk_log_probs: 64
     calculate_log_probs: true
     logprobs_mode: processed_logprobs
-    seed: 2026
     n: 8
     tensor_model_parallel_size: 1
     data_parallel_size: 1
@@ -104,7 +105,6 @@ actor_rollout_ref:
       enable: true
       format: hermes
       max_assistant_turns: 8
-      max_user_turns: 8
       max_parallel_calls: 1
       max_tool_response_length: 1200
     agent:
@@ -123,14 +123,9 @@ data:
   max_prompt_length: 8192
   max_response_length: 2048
   shuffle: true
-  seed: 2026
   dataloader_num_workers: 0
   return_raw_chat: true
   truncation: error
-
-custom_reward_function:
-  path: src/gate5b/reward.py
-  name: compute_score
 
 reward:
   num_workers: 2
@@ -161,9 +156,9 @@ algorithm:
     max_inflight_gen_batches: 1
 
 gate5b:
-  plugin_module: gate5b.register
-  shm_dir: /dev/shm
-  reward_metric: r_task
+  # Initialization checkpoint override: null uses Base/default model path;
+  # main-matrix Arm 1/2a/2b overlays point to the Arm 0 SFT merged checkpoint.
+  init_model_path: null
   # Arm selector: rsc_tis (Arm 2b, default) | sfc_kl (Arm 2a) | ppo_clip (Arm 1).
   loss_mode: rsc_tis
   # group_centered (default) | gvpo_taca (optional research switch).
@@ -173,9 +168,9 @@ gate5b:
   c_hard: 0.25
   b_max: 0.20
   a_clip: 2.5
-  # RSC numeric fields are projected by runner.compose_verl_config into the
-  # typed actor.policy_loss.rollout_correction fields (rsc_beta,
-  # rsc_lambda_leak, sfc_beta_0); TIS cap is single-sourced from
+  # RSC numeric defaults are shared in base; runner.compose_verl_config projects
+  # only fields active for the selected loss_mode into typed
+  # actor.policy_loss.rollout_correction fields. TIS cap is single-sourced from
   # rollout_correction.rollout_is_threshold.
   beta: 0.01
   lambda_leak: 0.5
