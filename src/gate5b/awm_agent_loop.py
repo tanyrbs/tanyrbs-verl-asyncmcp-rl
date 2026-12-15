@@ -11,13 +11,16 @@ tool_records, verifier_invoked, error_classifier_version, ...).
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import inspect
 import json
 import logging
 import math
+import time
 from dataclasses import asdict, is_dataclass
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
@@ -59,6 +62,7 @@ from .awm_prompt import (
 from .env_adapter import AWMEnvClient
 from .gvpo_taca import ToolCallRecord, TurnSpan, trajectory_to_dict
 from .p0_contracts import ERROR_CLASSIFIER_VERSION
+from .tool_env import ensure_async_tool_env
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +90,58 @@ def _json_safe_copy(value: Any) -> Any:
     except (TypeError, ValueError):
         return None
     return copy.deepcopy(value)
+
+
+def _json_safe_recursive(value: Any, depth: int = 0) -> Any:
+    if depth > 20:
+        return str(value)
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {
+            str(k): _json_safe_recursive(v, depth + 1) for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe_recursive(v, depth + 1) for v in value]
+    if hasattr(value, "item"):
+        try:
+            return _json_safe_recursive(value.item(), depth + 1)
+        except Exception:  # noqa: BLE001
+            pass
+    if hasattr(value, "tolist"):
+        try:
+            return _json_safe_recursive(value.tolist(), depth + 1)
+        except Exception:  # noqa: BLE001
+            pass
+    if is_dataclass(value):
+        try:
+            return _json_safe_recursive(asdict(value), depth + 1)
+        except Exception:  # noqa: BLE001
+            pass
+    return str(value)
+
+
+def _json_safe_full(value: Any) -> Any:
+    """Return a JSON-safe deep copy or None when value cannot be serialized."""
+    safe = _json_safe_copy(value)
+    if safe is not None or value is None:
+        return safe
+    try:
+        return _json_safe_recursive(value)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _optional_int(value: Any) -> int | None:
+    """Coerce optional turn metadata to int while preserving 0 (never use `or`)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _messages_digest(messages: list[dict[str, Any]]) -> str:
@@ -192,6 +248,7 @@ class AWMMCPAgentLoop(_Base):
         max_parallel_calls: int | None = None,
         max_tool_response_length: int | None = None,
         env_client_factory: Any = None,
+        env_executor: Any = None,
         generator: Any = None,
         shm_root: Any = None,
         base_url: str | None = None,
@@ -281,6 +338,18 @@ class AWMMCPAgentLoop(_Base):
             or _cfg_get(_cfg_get(self.config, "data", None), "max_response_length", None)
             or 2048
         )
+        gate5b_cfg = _cfg_get(self.config, "gate5b", None)
+        raw_max_tokens_per_turn = (
+            _cfg_get(gate5b_cfg, "max_tokens_per_turn", None)
+            if gate5b_cfg is not None
+            else None
+        )
+        if raw_max_tokens_per_turn is None:
+            self.max_tokens_per_turn = 512
+        else:
+            self.max_tokens_per_turn = _coerce_int_limit(
+                "gate5b.max_tokens_per_turn", raw_max_tokens_per_turn, min_value=1
+            )
         self.prompt_token_cap = int(budget["prompt_token_cap"])
         self.prompt_token_cap_source = str(budget["prompt_token_cap_source"])
         self.prompt_length_source = str(budget["prompt_length_source"])
@@ -295,6 +364,7 @@ class AWMMCPAgentLoop(_Base):
             "schema_compaction_level": "none",
         }
         self.env_client_factory = env_client_factory or AWMEnvClient
+        self.env_executor = env_executor
         self.generator = generator
         self.shm_root = shm_root
         self.base_url = base_url
@@ -513,8 +583,11 @@ class AWMMCPAgentLoop(_Base):
         return ids
 
     async def _build_initial_prompt(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[int]:
+        loop = asyncio.get_running_loop()
         if hasattr(self, "ct_build_initial_tokens"):
-            preview_text, rendered_ok, renderer = self._render_messages_text(messages, tools)
+            preview_text, rendered_ok, renderer = await loop.run_in_executor(
+                None, self._render_messages_text, messages, tools
+            )
             effective_tools = getattr(self, "_last_rendered_tools", tools)
             try:
                 ids = await self.ct_build_initial_tokens(messages, tools=effective_tools)
@@ -535,7 +608,7 @@ class AWMMCPAgentLoop(_Base):
             self._last_tools_injected = bool(effective_tools) and bool(rendered_ok)
             self._last_prompt_renderer = f"verl_ct_build_initial_tokens:{renderer}"
             return [int(x) for x in ids]
-        return self._encode_messages_fallback(messages, tools)
+        return await loop.run_in_executor(None, self._encode_messages_fallback, messages, tools)
 
     # ------------------------------------------------------------------
     # Generation and top-k head accumulation
@@ -567,19 +640,20 @@ class AWMMCPAgentLoop(_Base):
             res = await res
         return res
 
-    @staticmethod
     def _sampling_params_with_budget(
-        sampling_params: dict[str, Any], remaining: int
+        self, sampling_params: dict[str, Any], remaining: int
     ) -> dict[str, Any]:
-        """Return a per-call sampling-params copy capped to the remaining budget.
+        """Return a per-call sampling-params copy capped to remaining + per-turn limit.
 
         The worker may share one sampling_params dict across concurrent sessions;
         never mutate it. Prefer an existing max_tokens key, then max_new_tokens,
-        otherwise add max_tokens, and cap a positive existing limit with remaining.
+        otherwise add max_tokens, and cap a positive existing limit with
+        min(remaining, self.max_tokens_per_turn).
         """
         remaining_i = int(remaining)
         if remaining_i <= 0:
             raise ValueError(f"remaining response budget must be positive, got {remaining!r}")
+        cap_i = min(remaining_i, int(self.max_tokens_per_turn))
         call_params = dict(sampling_params or {})
         if "max_tokens" in call_params:
             limit_key = "max_tokens"
@@ -596,21 +670,25 @@ class AWMMCPAgentLoop(_Base):
                     existing = parsed
             except (TypeError, ValueError):
                 existing = None
-        call_params[limit_key] = remaining_i if existing is None else min(existing, remaining_i)
+        call_params[limit_key] = cap_i if existing is None else min(existing, cap_i)
         return call_params
 
-    def _normalize_generation(self, res: Any) -> dict[str, Any]:
+    def _normalize_generation_parts(
+        self, res: Any
+    ) -> tuple[list[int], list[float], dict[str, Any], str | None, int | None]:
         missing = object()
         if isinstance(res, dict):
             raw_token_ids = res.get("token_ids", missing)
             log_probs = res.get("log_probs", missing)
             raw_extra = res.get("extra_fields", None)
             text = res.get("text", None)
+            raw_num_preempted = res.get("num_preempted", None)
         else:
             raw_token_ids = getattr(res, "token_ids", missing)
             log_probs = getattr(res, "log_probs", missing)
             raw_extra = getattr(res, "extra_fields", None)
             text = getattr(res, "text", None)
+            raw_num_preempted = getattr(res, "num_preempted", None)
         if raw_token_ids is missing or raw_token_ids is None:
             raise RuntimeError("gate5b fail-closed: generator output missing token_ids")
         if hasattr(raw_token_ids, "tolist"):
@@ -662,6 +740,21 @@ class AWMMCPAgentLoop(_Base):
             )
         if text is None:
             text = extra.get("text")
+        if not isinstance(text, str) and text is not None:
+            raise RuntimeError(
+                f"gate5b fail-closed: generation text must be str, got {type(text).__name__}"
+            )
+        num_preempted: int | None = None
+        if (
+            isinstance(raw_num_preempted, int)
+            and not isinstance(raw_num_preempted, bool)
+            and raw_num_preempted >= 0
+        ):
+            num_preempted = int(raw_num_preempted)
+        return token_ids, clean_log_probs, extra, text, num_preempted
+
+    def _normalize_generation(self, res: Any) -> dict[str, Any]:
+        token_ids, clean_log_probs, extra, text, num_preempted = self._normalize_generation_parts(res)
         if text is None:
             text = self._decode_ids(token_ids)
         if not isinstance(text, str):
@@ -673,6 +766,24 @@ class AWMMCPAgentLoop(_Base):
             "log_probs": clean_log_probs,
             "extra_fields": extra,
             "text": text,
+            "num_preempted": num_preempted,
+        }
+
+    async def _normalize_generation_async(self, res: Any) -> dict[str, Any]:
+        token_ids, clean_log_probs, extra, text, num_preempted = self._normalize_generation_parts(res)
+        if text is None:
+            loop = asyncio.get_running_loop()
+            text = await loop.run_in_executor(None, self._decode_ids, token_ids)
+        if not isinstance(text, str):
+            raise RuntimeError(
+                f"gate5b fail-closed: generation text must be str, got {type(text).__name__}"
+            )
+        return {
+            "token_ids": token_ids,
+            "log_probs": clean_log_probs,
+            "extra_fields": extra,
+            "text": text,
+            "num_preempted": num_preempted,
         }
 
     def _extract_gen_head_rows(
@@ -848,6 +959,13 @@ class AWMMCPAgentLoop(_Base):
                     end_tok=min(sp.end_tok, surviving),
                     is_tool_turn=sp.is_tool_turn,
                     tool_records=sp.tool_records,
+                    protocol_error=sp.protocol_error,
+                    budget_truncated=sp.budget_truncated,
+                    gen_global_steps=sp.gen_global_steps,
+                    min_global_steps=sp.min_global_steps,
+                    max_global_steps=sp.max_global_steps,
+                    state_anchor=sp.state_anchor,
+                    turn_signals=dict(sp.turn_signals or {}),
                 )
             )
         self._turns = clipped_turns
@@ -953,6 +1071,13 @@ class AWMMCPAgentLoop(_Base):
                     end_tok=min(sp.end_tok, limit),
                     is_tool_turn=sp.is_tool_turn,
                     tool_records=sp.tool_records,
+                    protocol_error=sp.protocol_error,
+                    budget_truncated=sp.budget_truncated,
+                    gen_global_steps=sp.gen_global_steps,
+                    min_global_steps=sp.min_global_steps,
+                    max_global_steps=sp.max_global_steps,
+                    state_anchor=sp.state_anchor,
+                    turn_signals=dict(sp.turn_signals or {}),
                 )
             )
         self._turns = clipped_turns
@@ -967,6 +1092,7 @@ class AWMMCPAgentLoop(_Base):
         }
 
     async def _run_loop(self, sampling_params: dict[str, Any], priority: int, kwargs: dict[str, Any]) -> Any:
+        loop = asyncio.get_running_loop()
         extra_info = dict(kwargs.get("extra_info") or {})
         scenario = extra_info.get("scenario") or kwargs.get("scenario")
         task_idx = extra_info.get("task_idx", kwargs.get("task_idx", 0))
@@ -981,11 +1107,18 @@ class AWMMCPAgentLoop(_Base):
             or kwargs.get("uid")
             or f"{scenario}:{task_idx}"
         )
-        traj_id = str(
-            kwargs.get("traj_id")
-            or extra_info.get("traj_id")
-            or kwargs.get("session_id")
-            or f"{scenario}:{task_idx}:0"
+        session_id_raw = kwargs.get("session_id")
+        if session_id_raw is None:
+            session_id_raw = extra_info.get("session_id")
+        traj_id_raw = kwargs.get("traj_id")
+        if traj_id_raw is None or traj_id_raw == "":
+            traj_id_raw = extra_info.get("traj_id")
+        if traj_id_raw is None or traj_id_raw == "":
+            traj_id_raw = session_id_raw
+        traj_id = (
+            str(traj_id_raw)
+            if traj_id_raw is not None and traj_id_raw != ""
+            else f"{scenario}:{task_idx}:0"
         )
         uid_raw = kwargs.get("uid") or extra_info.get("uid")
         uid = str(uid_raw) if uid_raw not in (None, "") else f"{prompt_id}:{traj_id}"
@@ -1015,6 +1148,10 @@ class AWMMCPAgentLoop(_Base):
         infra_flag = inject_5xx
         verifier_invoked = False
         verify_result: dict[str, Any] = {}
+        verify_attempted = False
+        state_check_attempted = False
+        boundary_verify_skipped = False
+        state_check_result: dict[str, Any] = {}
         protocol_errors: list[str] = []
         parse_errors_record: list[str] = []
         tool_calls_seen = 0
@@ -1022,13 +1159,18 @@ class AWMMCPAgentLoop(_Base):
         traj_min_global_steps: int | None = None
         traj_max_global_steps: int | None = None
         traj_global_steps: int | None = None
+        turn_gen_global_steps: int | None = None
+        turn_min_global_steps: int | None = None
+        turn_max_global_steps: int | None = None
+        num_preempted_acc: int | None = None
+        # tool_calls accumulates call_tool + verify/state_check wall seconds.
         metrics: dict[str, Any] = {
             "generate_sequences": 0.0,
             "tool_calls": 0.0,
             "compute_score": 0.0,
             "num_preempted": -1,
         }
-        env: AWMEnvClient | None = None
+        env: Any = None
         try:
             factory_kwargs: dict[str, Any] = {}
             for key, val in (
@@ -1041,6 +1183,27 @@ class AWMMCPAgentLoop(_Base):
             env = self.env_client_factory(**_call_kwargs_for(self.env_client_factory, factory_kwargs))
             if hasattr(env, "max_obs_chars") and self.max_tool_response_length > 0:
                 env.max_obs_chars = int(self.max_tool_response_length)
+            env = ensure_async_tool_env(env, executor=self.env_executor)
+            raw_env = getattr(env, "_env", env)
+            is_wrapped_env = raw_env is not env
+
+            async def _env_call(raw_name: str, async_name: str, *args: Any, **kwargs: Any) -> Any:
+                afn = getattr(env, async_name, None)
+                raw_fn = getattr(raw_env, raw_name, None)
+                raw_supported = callable(raw_fn)
+                if callable(afn) and (not is_wrapped_env or raw_supported):
+                    return await afn(*args, **kwargs)
+                if not raw_supported:
+                    raise AttributeError(raw_name)
+                fn = partial(raw_fn, **kwargs) if kwargs else raw_fn
+                return await loop.run_in_executor(None, fn, *args)
+
+            def _env_supports(raw_name: str, async_name: str) -> bool:
+                if is_wrapped_env:
+                    return callable(getattr(raw_env, raw_name, None))
+                return callable(getattr(raw_env, raw_name, None)) or callable(
+                    getattr(env, async_name, None)
+                )
             boundary_spec = (
                 dict(extra_info.get("boundary_spec"))
                 if isinstance(extra_info.get("boundary_spec"), dict)
@@ -1074,8 +1237,11 @@ class AWMMCPAgentLoop(_Base):
                 reset_kwargs["task"] = boundary_task_variant
             if offered_tools:
                 reset_kwargs["tools"] = list(offered_tools)
-            reset_kwargs_for_call = _call_kwargs_for(env.reset, reset_kwargs)
-            reset_resp = env.reset(**reset_kwargs_for_call)
+            raw_reset_fn = getattr(raw_env, "reset", None)
+            if not callable(raw_reset_fn) and not is_wrapped_env:
+                raw_reset_fn = getattr(raw_env, "areset", None)
+            reset_kwargs_for_call = _call_kwargs_for(raw_reset_fn, reset_kwargs)
+            reset_resp = await _env_call("reset", "areset", **reset_kwargs_for_call)
             if not isinstance(reset_resp, dict):
                 raise RuntimeError(
                     "gate5b fail-closed: env.reset() must return a dict, got "
@@ -1086,10 +1252,9 @@ class AWMMCPAgentLoop(_Base):
             # fail-closed except for the intentional tool_missing boundary.
             tools_schema: list[dict[str, Any]] = []
             tools_error: str | None = None
-            list_tools_fn = getattr(env, "list_tools", None)
-            if callable(list_tools_fn):
+            if _env_supports("list_tools", "alist_tools"):
                 try:
-                    tools_schema = list(list_tools_fn() or [])
+                    tools_schema = list(await _env_call("list_tools", "alist_tools") or [])
                 except Exception as exc:  # noqa: BLE001
                     tools_error = f"{type(exc).__name__}: {exc}"
                     logger.warning("env.list_tools() failed", exc_info=True)
@@ -1152,19 +1317,55 @@ class AWMMCPAgentLoop(_Base):
                         break
                     request_id = f"gate5b-{prompt_id}-{traj_id}-{turn_idx}-{uuid4().hex[:8]}"
                     call_sampling_params = self._sampling_params_with_budget(sampling_params, remaining)
-                    gen_res = await self._call_generator(
-                        request_id=request_id,
-                        prompt_ids=runtime_token_ids,
-                        sampling_params=call_sampling_params,
-                        priority=priority,
-                    )
-                    norm = self._normalize_generation(gen_res)
+                    gen_started = time.perf_counter()
+                    try:
+                        gen_res = await self._call_generator(
+                            request_id=request_id,
+                            prompt_ids=runtime_token_ids,
+                            sampling_params=call_sampling_params,
+                            priority=priority,
+                        )
+                    finally:
+                        gen_elapsed = time.perf_counter() - gen_started
+                        if math.isfinite(gen_elapsed) and gen_elapsed >= 0.0:
+                            metrics["generate_sequences"] = (
+                                float(metrics["generate_sequences"]) + gen_elapsed
+                            )
+                    norm = await self._normalize_generation_async(gen_res)
+                    turn_preempted = norm.get("num_preempted")
+                    if (
+                        isinstance(turn_preempted, int)
+                        and not isinstance(turn_preempted, bool)
+                        and turn_preempted >= 0
+                    ):
+                        num_preempted_acc = (
+                            int(turn_preempted)
+                            if num_preempted_acc is None
+                            else num_preempted_acc + int(turn_preempted)
+                        )
                     gen_extra = norm.get("extra_fields") or {}
-                    gen_global_steps = gen_extra.get("global_steps")
-                    gen_min_steps = gen_extra.get("min_global_steps", gen_global_steps)
-                    gen_max_steps = gen_extra.get("max_global_steps", gen_global_steps)
-                    if gen_global_steps is not None:
-                        traj_global_steps = int(gen_global_steps)
+                    gen_global_steps_raw = _optional_int(gen_extra.get("global_steps"))
+                    gen_min_steps_raw = _optional_int(gen_extra.get("min_global_steps"))
+                    gen_max_steps_raw = _optional_int(gen_extra.get("max_global_steps"))
+                    turn_gen_global_steps = (
+                        gen_global_steps_raw
+                        if gen_global_steps_raw is not None
+                        else gen_max_steps_raw
+                    )
+                    turn_min_global_steps = gen_min_steps_raw
+                    turn_max_global_steps = gen_max_steps_raw
+                    gen_min_steps = (
+                        gen_min_steps_raw
+                        if gen_min_steps_raw is not None
+                        else gen_global_steps_raw
+                    )
+                    gen_max_steps = (
+                        gen_max_steps_raw
+                        if gen_max_steps_raw is not None
+                        else gen_global_steps_raw
+                    )
+                    if gen_global_steps_raw is not None:
+                        traj_global_steps = int(gen_global_steps_raw)
                     if gen_min_steps is not None:
                         gen_min_int = int(gen_min_steps)
                         traj_min_global_steps = (
@@ -1309,6 +1510,11 @@ class AWMMCPAgentLoop(_Base):
                                 end_tok=assistant_end,
                                 is_tool_turn=False,
                                 tool_records=[],
+                                protocol_error=True,
+                                budget_truncated=False,
+                                gen_global_steps=turn_gen_global_steps,
+                                min_global_steps=turn_min_global_steps,
+                                max_global_steps=turn_max_global_steps,
                             )
                         )
                         if text:
@@ -1339,6 +1545,13 @@ class AWMMCPAgentLoop(_Base):
                             "tool_calls": tool_calls_json,
                         }
                     if budget_exhausted:
+                        budget_truncation = {
+                            "reason": "assistant_budget_exhausted",
+                            "response_budget": int(response_budget),
+                            "merged_response_len": int(new_len),
+                            "remaining_tokens": int(max(0, response_budget - new_len)),
+                            "selected_tool_calls": int(len(selected)),
+                        }
                         if selected:
                             # Budget is exhausted after assistant merge: keep assistant tokens
                             # and message evidence, but do not execute tools or merge observations.
@@ -1351,6 +1564,11 @@ class AWMMCPAgentLoop(_Base):
                                     end_tok=assistant_end,
                                     is_tool_turn=False,
                                     tool_records=[],
+                                    protocol_error=False,
+                                    budget_truncated=True,
+                                    gen_global_steps=turn_gen_global_steps,
+                                    min_global_steps=turn_min_global_steps,
+                                    max_global_steps=turn_max_global_steps,
                                 )
                             )
                             final_text = ""
@@ -1362,6 +1580,11 @@ class AWMMCPAgentLoop(_Base):
                                     end_tok=assistant_end,
                                     is_tool_turn=False,
                                     tool_records=[],
+                                    protocol_error=False,
+                                    budget_truncated=True,
+                                    gen_global_steps=turn_gen_global_steps,
+                                    min_global_steps=turn_min_global_steps,
+                                    max_global_steps=turn_max_global_steps,
                                 )
                             )
                             if text:
@@ -1385,7 +1608,17 @@ class AWMMCPAgentLoop(_Base):
                         tool_messages: list[dict[str, Any]] = []
                         for j, (name, args) in enumerate(selected):
                             cid = f"call_{turn_idx}_{j}"
-                            call_res = env.call_tool(name, args, turn_idx=turn_idx)
+                            call_started = time.perf_counter()
+                            try:
+                                call_res = await _env_call(
+                                    "call_tool", "acall_tool", name, args, turn_idx=turn_idx
+                                )
+                            finally:
+                                call_elapsed = time.perf_counter() - call_started
+                                if math.isfinite(call_elapsed) and call_elapsed >= 0.0:
+                                    metrics["tool_calls"] = (
+                                        float(metrics["tool_calls"]) + call_elapsed
+                                    )
                             rec = call_res["record"]
                             turn_records.append(rec)
                             self._tool_records.append(rec)
@@ -1535,6 +1768,11 @@ class AWMMCPAgentLoop(_Base):
                                 end_tok=assistant_end,
                                 is_tool_turn=True,
                                 tool_records=turn_records,
+                                protocol_error=False,
+                                budget_truncated=bool(budget_rollback_stop),
+                                gen_global_steps=turn_gen_global_steps,
+                                min_global_steps=turn_min_global_steps,
+                                max_global_steps=turn_max_global_steps,
                             )
                         )
                         final_text = ""
@@ -1548,6 +1786,11 @@ class AWMMCPAgentLoop(_Base):
                             end_tok=assistant_end,
                             is_tool_turn=False,
                             tool_records=[],
+                            protocol_error=False,
+                            budget_truncated=False,
+                            gen_global_steps=turn_gen_global_steps,
+                            min_global_steps=turn_min_global_steps,
+                            max_global_steps=turn_max_global_steps,
                         )
                     )
                     if text:
@@ -1564,40 +1807,111 @@ class AWMMCPAgentLoop(_Base):
                 verifier_mode = str(verifier_spec["verifier_mode"])
             verify_attempted = False
             if not infra_flag:
-                verify_attempted = True
-                try:
-                    verify_fn = getattr(env, "verify", None)
-                    if callable(verify_fn):
-                        verify_result = verify_fn(verifier_mode=verifier_mode, final_answer=final_text)
-                    else:
-                        verify_result = env.verify_terminal(final_answer=final_text)
-                    verifier_invoked = bool(verify_result.get("verifier_invoked", True))
-                    if verify_result.get("is_infra_5xx"):
-                        infra_flag = True
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("verify failed: %s", exc)
-                    infra_flag = True
+                if boundary_mode != "normal":
+                    # Track B: never invoke the Track A task verifier; run only
+                    # a read-only state_check for DB/session health.
+                    boundary_verify_skipped = True
+                    verifier_mode = "state_only"
                     verifier_invoked = False
                     verify_result = {}
-            # Official OpenEnv lifecycle: verify() -> done(keep_session=False)
-            # inside the outer try ... finally: env.close().
-            if verify_attempted:
-                done_fn = getattr(env, "done", None)
-                if callable(done_fn):
+                    state_check_attempted = True
+                    has_state_check = _env_supports("state_check", "astate_check")
+                    if has_state_check:
+                        sc_started = time.perf_counter()
+                        try:
+                            sc_raw = await _env_call("state_check", "astate_check")
+                            state_check_result = dict(sc_raw) if isinstance(sc_raw, dict) else {}
+                            if state_check_result.get("is_infra_5xx"):
+                                infra_flag = True
+                                verify_result = {}
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("state_check failed: %s", exc)
+                            infra_flag = True
+                            verify_result = {}
+                            state_check_result = {}
+                        finally:
+                            sc_elapsed = time.perf_counter() - sc_started
+                            if math.isfinite(sc_elapsed) and sc_elapsed >= 0.0:
+                                metrics["tool_calls"] = (
+                                    float(metrics["tool_calls"]) + sc_elapsed
+                                )
+                else:
+                    verify_attempted = True
+                    boundary_verify_skipped = False
+                    verify_started = time.perf_counter()
                     try:
-                        done_fn(keep_session=False)
+                        raw_verify_fn = getattr(raw_env, "verify", None)
+                        raw_verify_terminal_fn = getattr(raw_env, "verify_terminal", None)
+                        env_averify_fn = getattr(env, "averify", None)
+                        if callable(raw_verify_fn) or (
+                            not is_wrapped_env and callable(env_averify_fn)
+                        ):
+                            verify_result = await _env_call(
+                                "verify",
+                                "averify",
+                                verifier_mode=verifier_mode,
+                                final_answer=final_text,
+                            )
+                        elif callable(raw_verify_terminal_fn):
+                            vt_kwargs = _call_kwargs_for(
+                                raw_verify_terminal_fn,
+                                {"verifier_mode": verifier_mode, "final_answer": final_text},
+                            )
+                            verify_result = await loop.run_in_executor(
+                                None, partial(raw_verify_terminal_fn, **vt_kwargs)
+                            )
+                        else:
+                            raise AttributeError(
+                                "env does not define verify/verify_terminal/averify"
+                            )
+                        if not isinstance(verify_result, dict):
+                            raise RuntimeError(
+                                "env.verify must return a dict, got "
+                                f"{type(verify_result).__name__}"
+                            )
+                        verifier_invoked = bool(verify_result.get("verifier_invoked", True))
+                        if verify_result.get("is_infra_5xx"):
+                            infra_flag = True
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("verify failed: %s", exc)
+                        infra_flag = True
+                        verifier_invoked = False
+                        verify_result = {}
+                    finally:
+                        verify_elapsed = time.perf_counter() - verify_started
+                        if math.isfinite(verify_elapsed) and verify_elapsed >= 0.0:
+                            metrics["tool_calls"] = (
+                                float(metrics["tool_calls"]) + verify_elapsed
+                            )
+            # Official OpenEnv lifecycle: verify()/state_check() -> done(keep_session=False)
+            # inside the outer try ... finally: env.aclose().
+            if verify_attempted or state_check_attempted:
+                if _env_supports("done", "adone"):
+                    try:
+                        await _env_call("done", "adone", keep_session=False)
                     except Exception:  # noqa: BLE001
-                        logger.warning("env.done(keep_session=False) failed; finally close() still runs", exc_info=True)
+                        logger.warning(
+                            "env.done(keep_session=False) failed; finally aclose() still runs",
+                            exc_info=True,
+                        )
             r_task_evidence = _finite_float(verify_result.get("r_task")) if verify_result else None
             r_task_val = float(r_task_evidence) if r_task_evidence is not None else 0.0
-            ever_mutated = bool(
-                verify_result.get("ever_mutated_db", getattr(env, "ever_mutated_db", False))
-                if verify_result
-                else getattr(env, "ever_mutated_db", False)
-            )
-            record_fn = getattr(env, "record", None)
-            if callable(record_fn):
-                traj = record_fn(
+            if verify_result:
+                ever_mutated = bool(
+                    verify_result.get("ever_mutated_db", getattr(env, "ever_mutated_db", False))
+                )
+            elif state_check_result:
+                ever_mutated = bool(
+                    state_check_result.get(
+                        "ever_mutated_db", getattr(env, "ever_mutated_db", False)
+                    )
+                )
+            else:
+                ever_mutated = bool(getattr(env, "ever_mutated_db", False))
+            if _env_supports("record", "arecord"):
+                traj = await _env_call(
+                    "record",
+                    "arecord",
                     prompt_id=prompt_id,
                     traj_id=traj_id,
                     boundary_mode=boundary_mode,
@@ -1634,6 +1948,11 @@ class AWMMCPAgentLoop(_Base):
             tool_records_payload = [asdict(r) if is_dataclass(r) else dict(r) for r in self._tool_records]
             had_halluc = bool(
                 (verify_result.get("had_hallucinated_tool", False) if verify_result else False)
+                or (
+                    state_check_result.get("had_hallucinated_tool", False)
+                    if state_check_result
+                    else False
+                )
                 or getattr(env, "had_hallucinated_tool", False)
                 or any(getattr(r, "reward_type", "") == "tool_not_found" for r in self._tool_records)
             )
@@ -1684,6 +2003,31 @@ class AWMMCPAgentLoop(_Base):
             verify_result_for_evidence = (
                 raw_verify_result_safe if raw_verify_result_safe else safe_verify_result_payload
             )
+            raw_full_dump = (
+                verify_result.get("verify_dump") if isinstance(verify_result, dict) else None
+            )
+            if isinstance(raw_full_dump, dict) and raw_full_dump:
+                safe_full_dump = _json_safe_full(raw_full_dump)
+            elif verify_result:
+                safe_full_dump = _json_safe_full(verify_result)
+            else:
+                safe_full_dump = {}
+            if not isinstance(safe_full_dump, dict):
+                safe_full_dump = {}
+            safe_state_check = _json_safe_full(state_check_result) if state_check_result else {}
+            if not isinstance(safe_state_check, dict):
+                safe_state_check = {}
+            version_span = (
+                int(traj_max_global_steps - traj_min_global_steps)
+                if (traj_min_global_steps is not None and traj_max_global_steps is not None)
+                else None
+            )
+            trajectory_spans = int(version_span + 1) if version_span is not None else None
+            num_preempted_value = int(num_preempted_acc) if num_preempted_acc is not None else -1
+            metrics["num_preempted"] = num_preempted_value
+            session_id_safe = _json_safe_full(session_id_raw) if session_id_raw is not None else None
+            if session_id_raw is not None and session_id_safe is None:
+                session_id_safe = str(session_id_raw)
             # Canonical Qwen3/Hermes messages: structured assistant tool_calls,
             # cleaned assistant content, role="tool" observations without a
             # pre-applied <tool_response> wrapper (template wraps exactly once).
@@ -1728,6 +2072,7 @@ class AWMMCPAgentLoop(_Base):
                 "evidence_uid": evidence_uid,
                 "prompt_id": prompt_id,
                 "traj_id": traj_id,
+                "session_id": session_id_safe,
                 "scenario": str(scenario),
                 "task_idx": int(task_idx),
                 "task": task_used,
@@ -1738,8 +2083,12 @@ class AWMMCPAgentLoop(_Base):
                 "ever_mutated_db": bool(ever_mutated),
                 "terminal_state_ok": terminal_state_ok,
                 "verify_passed": verify_passed,
+                "verify_dump": copy.deepcopy(safe_full_dump),
                 "verify_result": safe_verify_result_payload,
+                "verifier_mode": verifier_mode,
                 "verifier_invoked": verifier_invoked_bool,
+                "boundary_verify_skipped": bool(boundary_verify_skipped),
+                "state_check": copy.deepcopy(safe_state_check),
                 "awm_tool_calls_total": len(tool_records_payload),
                 "infra_5xx": infra_5xx_bool,
                 "injected_5xx": injected_5xx_bool,
@@ -1765,8 +2114,11 @@ class AWMMCPAgentLoop(_Base):
                 "truncation_receipt": copy.deepcopy(truncation_receipt),
                 "error_classifier_version": ERROR_CLASSIFIER_VERSION,
                 "gate5b_traj": trajectory_to_dict(traj),
+                # Structured turn labels live in TurnSpan and reward_extra_info["turn_labels"]; keep legacy lists empty to avoid dual-source ambiguity.
                 "turn_scores": [],
                 "tool_rewards": [],
+                "version_span": version_span,
+                "num_preempted": int(num_preempted_value),
                 "metrics": metrics,
             }
             if traj_min_global_steps is not None:
@@ -1783,58 +2135,77 @@ class AWMMCPAgentLoop(_Base):
                 extra_fields["response_support_complete"] = np.asarray(
                     self._response_support_complete, dtype=np.bool_
                 )
-            topk_check_summary = self._summarize_topk_check()
+            topk_check_summary = await loop.run_in_executor(None, self._summarize_topk_check)
             try:
                 from .evidence_collector import append_trajectory_evidence
 
-                append_trajectory_evidence(
-                    {
-                        "uid": uid,
-                        "evidence_uid": evidence_uid,
-                        "prompt_id": prompt_id,
-                        "traj_id": traj_id,
-                        "scenario": str(scenario),
-                        "task_idx": int(task_idx),
-                        "task": task_used,
-                        "schema_sig": schema_sig,
-                        "tools": copy.deepcopy(tools_schema_for_evidence),
-                        "boundary_mode": boundary_mode,
-                        "tool_calls_count": len(tool_records_payload),
-                        "tool_records": tool_records_payload,
-                        "gate5b_traj_present": isinstance(extra_fields.get("gate5b_traj"), dict),
-                        "gate5b_traj": extra_fields.get("gate5b_traj"),
-                        "verifier_invoked": verifier_invoked_bool,
-                        "verify_passed": verify_passed,
-                        "terminal_state_ok": terminal_state_ok,
-                        "had_hallucinated_tool": had_halluc,
-                        "verified": verified,
-                        "infra_5xx": infra_5xx_bool,
-                        "injected_5xx": injected_5xx_bool,
-                        "r_task": r_task_evidence,
-                        "verify_result": copy.deepcopy(verify_result_for_evidence),
-                        "tools_schema_count": int(tools_schema_count),
-                        "tools_schema_sha256": str(tools_schema_sha256),
-                        "tools_injected_into_chat_template": bool(tools_injected),
-                        "rendered_prompt_preview": rendered_prompt_preview,
-                        "prompt_compaction": prompt_compaction,
-                        "boundary_spec": effective_boundary_spec,
-                        "messages": copy.deepcopy(messages),
-                        "arm0_messages": arm0_messages,
-                        "messages_count": messages_count,
-                        "arm0_messages_count": arm0_messages_count,
-                        "messages_sha256": messages_sha256,
-                        "arm0_messages_sha256": arm0_messages_sha256,
-                        "evidence_alignment": alignment_receipt,
-                        "protocol_errors": list(protocol_errors),
-                        "parse_errors": list(parse_errors_record),
-                        "tool_calls_seen": int(tool_calls_seen),
-                        "max_parallel_calls": int(self.max_parallel_calls),
-                        "budget_truncation": copy.deepcopy(budget_truncation),
-                        "truncation_receipt": copy.deepcopy(truncation_receipt),
-                        "topk_check": topk_check_summary,
-                        "error_classifier_version": ERROR_CLASSIFIER_VERSION,
-                    }
-                )
+                evidence_payload: dict[str, Any] = {
+                    "uid": uid,
+                    "evidence_uid": evidence_uid,
+                    "prompt_id": prompt_id,
+                    "traj_id": traj_id,
+                    "session_id": session_id_safe,
+                    "scenario": str(scenario),
+                    "task_idx": int(task_idx),
+                    "task": task_used,
+                    "schema_sig": schema_sig,
+                    "tools": copy.deepcopy(tools_schema_for_evidence),
+                    "boundary_mode": boundary_mode,
+                    "tool_calls_count": len(tool_records_payload),
+                    "tool_records": tool_records_payload,
+                    "gate5b_traj_present": isinstance(extra_fields.get("gate5b_traj"), dict),
+                    "gate5b_traj": extra_fields.get("gate5b_traj"),
+                    "verifier_invoked": verifier_invoked_bool,
+                    "verify_passed": verify_passed,
+                    "terminal_state_ok": terminal_state_ok,
+                    "had_hallucinated_tool": had_halluc,
+                    "verified": verified,
+                    "infra_5xx": infra_5xx_bool,
+                    "injected_5xx": injected_5xx_bool,
+                    "r_task": r_task_evidence,
+                    "verify_dump": copy.deepcopy(safe_full_dump),
+                    "verifier_mode": verifier_mode,
+                    "boundary_verify_skipped": bool(boundary_verify_skipped),
+                    "state_check": copy.deepcopy(safe_state_check),
+                    "verify_result": copy.deepcopy(verify_result_for_evidence),
+                    "tools_schema_count": int(tools_schema_count),
+                    "tools_schema_sha256": str(tools_schema_sha256),
+                    "tools_injected_into_chat_template": bool(tools_injected),
+                    "rendered_prompt_preview": rendered_prompt_preview,
+                    "prompt_compaction": prompt_compaction,
+                    "boundary_spec": effective_boundary_spec,
+                    "messages": copy.deepcopy(messages),
+                    "arm0_messages": arm0_messages,
+                    "messages_count": messages_count,
+                    "arm0_messages_count": arm0_messages_count,
+                    "messages_sha256": messages_sha256,
+                    "arm0_messages_sha256": arm0_messages_sha256,
+                    "evidence_alignment": alignment_receipt,
+                    "protocol_errors": list(protocol_errors),
+                    "parse_errors": list(parse_errors_record),
+                    "tool_calls_seen": int(tool_calls_seen),
+                    "max_parallel_calls": int(self.max_parallel_calls),
+                    "budget_truncation": copy.deepcopy(budget_truncation),
+                    "truncation_receipt": copy.deepcopy(truncation_receipt),
+                    "topk_check": topk_check_summary,
+                    "version_span": version_span,
+                    "trajectory_spans": trajectory_spans,
+                    "num_preempted": int(num_preempted_value),
+                    "metrics": copy.deepcopy(metrics),
+                    "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+                }
+                if traj_min_global_steps is not None:
+                    evidence_payload["min_global_steps"] = int(traj_min_global_steps)
+                if traj_max_global_steps is not None:
+                    evidence_payload["max_global_steps"] = int(traj_max_global_steps)
+                if traj_global_steps is not None:
+                    evidence_payload["global_steps"] = int(traj_global_steps)
+                env_metrics_raw = getattr(env, "env_metrics", None)
+                if isinstance(env_metrics_raw, dict):
+                    safe_env_metrics = _json_safe_full(env_metrics_raw)
+                    if isinstance(safe_env_metrics, dict):
+                        evidence_payload["env_metrics"] = safe_env_metrics
+                await loop.run_in_executor(None, append_trajectory_evidence, evidence_payload)
             except Exception:  # noqa: BLE001
                 logger.warning("trajectory evidence append failed", exc_info=True)
             num_turns = len(self._turns) + 1
@@ -1881,12 +2252,31 @@ class AWMMCPAgentLoop(_Base):
         finally:
             if env is not None:
                 try:
-                    env.close()
-                finally:
-                    try:
-                        self.last_shm_clean = env.assert_clean()
-                    except Exception:  # noqa: BLE001
-                        self.last_shm_clean = {"clean": False}
+                    aclose_fn = getattr(env, "aclose", None)
+                    if callable(aclose_fn):
+                        await aclose_fn()
+                    else:
+                        raw_close_fn = getattr(getattr(env, "_env", env), "close", None)
+                        if callable(raw_close_fn):
+                            await loop.run_in_executor(None, raw_close_fn)
+                except Exception:  # noqa: BLE001
+                    logger.warning("env cleanup aclose() failed", exc_info=True)
+                try:
+                    aassert_clean_fn = getattr(env, "aassert_clean", None)
+                    if callable(aassert_clean_fn):
+                        self.last_shm_clean = await aassert_clean_fn()
+                    else:
+                        raw_assert_clean_fn = getattr(
+                            getattr(env, "_env", env), "assert_clean", None
+                        )
+                        if callable(raw_assert_clean_fn):
+                            self.last_shm_clean = await loop.run_in_executor(
+                                None, raw_assert_clean_fn
+                            )
+                        else:
+                            self.last_shm_clean = {"clean": False}
+                except Exception:  # noqa: BLE001
+                    self.last_shm_clean = {"clean": False}
 
     async def run(self, sampling_params: dict[str, Any], priority: int = 0, **kwargs: Any) -> Any:
         return await self._run_loop(sampling_params, priority, kwargs)
