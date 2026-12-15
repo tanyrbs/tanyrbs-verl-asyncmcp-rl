@@ -193,6 +193,27 @@ def _python_matches(actual: str, expected: str) -> tuple[bool, bool]:
     return actual_mm == expected_mm, exact
 
 
+def _package_version_matches(installed: str | None, expected: str) -> bool:
+    """Match locked versions while tolerating compatible local build tags.
+
+    Prebuilt wheels such as ``flash_attn-2.8.3+cu130torch2.14`` expose dist
+    metadata version ``2.8.3+cu130torch2.14`` while the lockfile records the
+    public version ``2.8.3``.  PEP 440 local labels (``+...``) are compatible
+    build metadata, not a different public release.
+    """
+    if installed is None:
+        return False
+    actual = str(installed).strip()
+    want = str(expected).strip()
+    if actual == want:
+        return True
+    if actual.lower().startswith(want.lower() + "+"):
+        return True
+    # Also accept an explicit local label on the expected side while ignoring
+    # the installed local label (same public version).
+    return actual.split("+", 1)[0] == want.split("+", 1)[0] and "+" in actual
+
+
 def check_current_env(
     profile: str = "all",
     *,
@@ -218,11 +239,11 @@ def check_current_env(
         all_pkgs_ok = True
         for pkg, expected_version in spec["packages"].items():
             installed = query_fn(pkg)
-            ok = installed == expected_version
+            ok = _package_version_matches(installed, expected_version)
             if installed is None:
                 status = "missing"
             elif ok:
-                status = "ok"
+                status = "ok" if installed == expected_version else "ok_local_version_tag"
             else:
                 status = "mismatch"
             if not ok:

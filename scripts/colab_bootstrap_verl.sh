@@ -128,6 +128,41 @@ fi
 export GATE5B_MODEL_PATH="$MODEL_DIR"
 AWM_SERVER_URL_ENV="${GATE5B_AWM_SERVER_URL:-}"
 echo "model_path_resolved=$MODEL_DIR"
+
+# Stage A AWM server lifecycle: start the DEC-008 compatible server when no
+# external URL is supplied and real awm_data is present.
+if [ -z "$AWM_SERVER_URL_ENV" ] && [ -d "$AWM_DATA_DIR" ] && [ -f "$REPO_DIR/scripts/awm_env_server.py" ]; then
+  mkdir -p "$REPO_DIR/runs/awm_server"
+  AWM_SERVER_LOG="$REPO_DIR/runs/awm_server/server.log"
+  AWM_SERVER_PID="$REPO_DIR/runs/awm_server/server.pid"
+  echo "Starting DEC-008 AWM server on 127.0.0.1:18900 (openenv=$OPENENV_DIR awm_data=$AWM_DATA_DIR) ..."
+  "$PYTHON_BIN" "$REPO_DIR/scripts/awm_env_server.py" \
+    --openenv-dir "$OPENENV_DIR" \
+    --awm-data-dir "$AWM_DATA_DIR" \
+    --host 127.0.0.1 \
+    --port 18900 \
+    --shm-root /dev/shm >"$AWM_SERVER_LOG" 2>&1 &
+  echo $! > "$AWM_SERVER_PID"
+  "$PYTHON_BIN" - <<'PY'
+import json, time, urllib.request
+last = None
+for _ in range(60):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:18900/health", timeout=2) as r:
+            data = json.loads(r.read().decode("utf-8"))
+            if data.get("ok"):
+                print("AWM server healthy:", json.dumps(data))
+                raise SystemExit(0)
+    except Exception as exc:  # noqa: BLE001
+        last = exc
+        time.sleep(1)
+raise SystemExit(f"ERROR: AWM server failed health check: {last}")
+PY
+  AWM_SERVER_URL_ENV="http://127.0.0.1:18900"
+  export GATE5B_AWM_SERVER_URL="$AWM_SERVER_URL_ENV"
+  echo "AWM server pid=$(cat "$AWM_SERVER_PID" 2>/dev/null || echo unknown) log=$AWM_SERVER_LOG"
+fi
+
 if [ "$RUN_OPENENV_PREFLIGHT" = "1" ]; then
   echo "Running OpenEnv live pre-flight (verify_openenv_e2e_1task.py --mode live_openenv) ..."
   PREFLIGHT_ARGS=(--mode live_openenv --out-dir "$OPENENV_PREFLIGHT_OUT")

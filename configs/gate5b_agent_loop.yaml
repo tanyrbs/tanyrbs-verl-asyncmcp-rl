@@ -2,5 +2,5 @@
 # Each list item is registered by OmegaConf `name`; `_target_` is instantiated by hydra.
 - name: awm_mcp_agent
   _target_: gate5b.awm_agent_loop.AWMMCPAgentLoop
-  max_assistant_turns: 6
+  max_assistant_turns: 8
   max_parallel_calls: 1

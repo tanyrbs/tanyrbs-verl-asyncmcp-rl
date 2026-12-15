@@ -270,9 +270,17 @@ def emit_screening_candidates(
         _make_normal_candidate(row, idx=i, seed=seed, source_sha=source_sha)
         for i, row in enumerate(normal_rows)
     ]
+    normal_base_pairs = {
+        (str(c["scenario"]), int(c["task_idx"])) for c in normal_candidates
+    }
+    boundary_base_pool = [
+        r
+        for r in clean_rows
+        if (str(r.get("scenario", "")), int(r.get("task_idx", 0))) not in normal_base_pairs
+    ]
     try:
         boundary_candidates = generate_boundary_candidates(
-            clean_rows,
+            boundary_base_pool,
             count=boundary_count,
             seed=seed,
             subclass_counts=subclass_counts,
@@ -292,9 +300,29 @@ def emit_screening_candidates(
 
     candidates = normal_candidates + boundary_candidates
     candidates.sort(key=lambda c: str(c["prompt_id"]))
-    # Assert unique prompt ids and zero overlap fail-closed.
+    # Assert unique prompt ids, no cross-track (scenario, task_idx) reuse, and
+    # no identical normalized task text across Track A / Track B.
     if len({c["prompt_id"] for c in candidates}) != len(candidates):
         raise PoolBuildError("duplicate prompt_id in screening candidates")
+    all_base_pairs = [(str(c["scenario"]), int(c["task_idx"])) for c in candidates]
+    if len(set(all_base_pairs)) != len(all_base_pairs):
+        seen_pairs: dict[tuple[str, int], str] = {}
+        for cand in candidates:
+            key = (str(cand["scenario"]), int(cand["task_idx"]))
+            if key in seen_pairs:
+                raise PoolBuildError(
+                    "cross-track duplicate (scenario, task_idx) in screening candidates: "
+                    f"{key} ({seen_pairs[key]} vs {cand['prompt_id']})"
+                )
+            seen_pairs[key] = str(cand["prompt_id"])
+    normal_texts = {normalize_task_text(c.get("task", "")) for c in normal_candidates}
+    boundary_texts = {normalize_task_text(c.get("task", "")) for c in boundary_candidates}
+    cross_text = sorted(t for t in (normal_texts & boundary_texts) if t)
+    if cross_text:
+        raise PoolBuildError(
+            "cross-track identical task text in screening candidates: "
+            f"count={len(cross_text)} sample={cross_text[:2]!r}"
+        )
     try:
         overlap = assert_zero_unseen_overlap(candidates, unseen_rows, label="screening candidates")
     except BoundaryGenError as exc:
@@ -733,9 +761,23 @@ def build_from_outcomes(
         )
     selected.sort(key=lambda r: str(r["prompt_id"]))
 
-    # Strict composition checks (fail closed).
+    # Strict composition checks (fail closed), including cross-track reuse.
     boundary_rows = [r for r in selected if r["boundary_mode"] != "normal"]
     normal_rows = [r for r in selected if r["boundary_mode"] == "normal"]
+    normal_keys = {(str(r["scenario"]), int(r["task_idx"])) for r in normal_rows}
+    boundary_keys = {(str(r["scenario"]), int(r["task_idx"])) for r in boundary_rows}
+    overlap_keys = sorted(normal_keys & boundary_keys)
+    if overlap_keys:
+        raise PoolBuildError(
+            f"cross-track duplicate (scenario, task_idx) in selected pool: {overlap_keys[:5]}"
+        )
+    normal_text_keys = {normalize_task_text(r.get("task", "")) for r in normal_rows}
+    boundary_text_keys = {normalize_task_text(r.get("task", "")) for r in boundary_rows}
+    overlap_texts = sorted(t for t in (normal_text_keys & boundary_text_keys) if t)
+    if overlap_texts:
+        raise PoolBuildError(
+            f"cross-track identical task text in selected pool: count={len(overlap_texts)} sample={overlap_texts[:2]!r}"
+        )
     boundary_total = len(boundary_rows)
     actual_share = boundary_total / len(selected)
     if not (BOUNDARY_SHARE_RANGE[0] <= actual_share <= BOUNDARY_SHARE_RANGE[1]):
@@ -776,6 +818,7 @@ def build_from_outcomes(
                 "task_idx": row["task_idx"],
                 "boundary_mode": mode,
                 "boundary_subclass": boundary_subclass,
+                "boundary_spec": row.get("boundary_spec") or {},
                 "track": "A" if mode == "normal" else "B",
                 "candidate_class": "mixed",
                 "pass_count": row["pass_count"],

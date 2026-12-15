@@ -799,12 +799,17 @@ def run_one_trajectory(
             prompt_text = bytes(int(x) & 0xFF for x in prompt_ids).decode("utf-8", errors="replace")
         except Exception:  # noqa: BLE001
             prompt_text = ""
+    required_tool_names = (
+        ("list_tables", "get_task")
+        if boundary_mode == "tool_missing"
+        else ("list_tables", "complete_task")
+    )
     tools_block_ok = bool(
         "<tools>" in prompt_text
         and "</tools>" in prompt_text
-        and "list_tables" in prompt_text
-        and "complete_task" in prompt_text
+        and all(name in prompt_text for name in required_tool_names)
         and "parameters" in prompt_text
+        and (boundary_mode != "tool_missing" or "complete_task" not in prompt_text)
     )
     row: dict[str, Any] = {
         "group": group,
@@ -1116,10 +1121,19 @@ def run_local_http_sqlite(
 
     # Tool schema provenance from server schemas (canonical fingerprint).
     srv_count, srv_sha = tool_schema_fingerprint(normalize_tool_schemas(tools_200))
-    all_trajs_tools_match = all(
-        row["tools_schema_count"] == srv_count and row["tools_schema_sha256"] == srv_sha
-        for row in rows
-    )
+    def _row_tools_match(row: dict[str, Any]) -> bool:
+        if row.get("boundary_mode") == "tool_missing":
+            # Track-B tool_missing legitimately removes a real mutating tool
+            # from the runtime schema; it must still inject the remaining real
+            # schemas and have fewer tools than the full server set.
+            return (
+                0 < row["tools_schema_count"] < srv_count
+                and row["tools_injected_into_chat_template"] is True
+                and row["prompt_contains_tools_block"] is True
+            )
+        return row["tools_schema_count"] == srv_count and row["tools_schema_sha256"] == srv_sha
+
+    all_trajs_tools_match = all(_row_tools_match(row) for row in rows)
 
     pass_tool_records = pass_r["row"]["tool_records"]
     write_mutated = any(

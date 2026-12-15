@@ -245,6 +245,10 @@ def v1_advantage_hook(
     _ADV_HOOK_STATS["success_count"] += 1
     _ADV_HOOK_STATS["last_metrics"] = dict(metrics)
     _ADV_HOOK_STATS["last_error"] = None
+    advantages_finite = bool(all(torch.isfinite(a).all().item() for a in adv_list))
+    advantages_abs_sum = float(sum(float(a.abs().sum().item()) for a in adv_list))
+    r_tasks = [float(t.r_task) for t in trajs]
+    degenerate_all_equal = bool(r_tasks) and len(set(r_tasks)) == 1
     try:
         from .evidence_collector import append_adv_hook_evidence
 
@@ -254,6 +258,10 @@ def v1_advantage_hook(
                 "metrics": dict(metrics),
                 "num_records": len(trajs),
                 "kept_records": len(kept),
+                "kept_groups": float(metrics.get("kept_groups", 0.0) or 0.0),
+                "advantages_finite": advantages_finite,
+                "advantages_abs_sum": advantages_abs_sum,
+                "degenerate_all_equal": degenerate_all_equal,
             }
         )
     except Exception:  # noqa: BLE001

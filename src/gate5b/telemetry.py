@@ -68,21 +68,35 @@ def write_sha256_manifest(
     *,
     manifest_name: str = "MANIFEST.sha256",
 ) -> Path:
-    """Write ``<sha256>  <relpath>`` manifest covering JSON/JSONL artifacts.
+    """Write ``<sha256>  <relpath>`` manifest covering evidence + adapter weights.
 
-    Covers all emitted ``*.json`` / ``*.jsonl`` (including ``adapter_config.json``)
-    files under ``out_dir`` recursively, excluding the manifest itself.
+    Covers ``*.json`` / ``*.jsonl`` (including ``adapter_config.json``) and
+    LoRA/adapter binary weight files (``*.safetensors`` / ``*.bin`` / ``*.pt``
+    / ``*.pth`` / ``*.ckpt`` / ``*.npy`` / ``*.npz``) recursively, excluding
+    the manifest itself.  Adapter exports are therefore cryptographically
+    bound to their manifest, not only their config JSON.
     """
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
     manifest = root / manifest_name
+    covered_suffixes = {
+        ".json",
+        ".jsonl",
+        ".safetensors",
+        ".bin",
+        ".pt",
+        ".pth",
+        ".ckpt",
+        ".npy",
+        ".npz",
+    }
     entries: list[tuple[str, str]] = []
     for p in sorted(root.rglob("*")):
         if not p.is_file() or p == manifest:
             continue
         if p.name == manifest_name:
             continue
-        if p.suffix.lower() in {".json", ".jsonl"} or p.name == "adapter_config.json":
+        if p.suffix.lower() in covered_suffixes or p.name == "adapter_config.json":
             rel = p.relative_to(root).as_posix()
             entries.append((sha256_file(p), rel))
     entries.sort(key=lambda item: item[1])

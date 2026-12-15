@@ -20,6 +20,7 @@ import json
 import math
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from gate5b.p0_contracts import (  # noqa: E402
     get_shm_root,
     list_shm_entries,
     route_trajectory_partitions,
+    validate_adapter_weight_files,
     validate_lora_alpha_metadata,
     validate_topk_rows,
 )
@@ -94,6 +96,12 @@ def evaluate_1step_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
         check("sampling_contract", True)
     except Gate5bContractError as exc:
         check("sampling_contract", False, str(exc))
+    seed_val = cfg.get("seed", None)
+    check(
+        "config_seed_2026",
+        seed_val is not None and not isinstance(seed_val, bool) and int(seed_val) == 2026,
+        f"config.seed={seed_val!r}",
+    )
 
     try:
         # Fail-closed: runtime LoRA metadata only; NEVER fall back to composed_cfg.lora_alpha.
@@ -179,12 +187,28 @@ def evaluate_1step_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
     # GVPO-TACA hook invocation, real verifier execution, and non-unverified all -1.
     awm = evidence.get("awm", {}) or {}
     awm_tool_calls_total = int(awm.get("awm_tool_calls_total", 0) or 0)
+    tool_records_total = int(awm.get("tool_records_total", 0) or 0)
     awm_verifier_invoked = bool(awm.get("verifier_invoked", False))
     tool_calls_positive = awm_tool_calls_total > 0
     check(
         "awm_tool_calls_positive",
         tool_calls_positive,
         f"awm_tool_calls_total={awm_tool_calls_total}",
+    )
+    check(
+        "tool_records_positive",
+        tool_records_total > 0,
+        f"tool_records_total={tool_records_total}",
+    )
+    check(
+        "tool_calls_match_records",
+        tool_records_total > 0 and awm_tool_calls_total == tool_records_total,
+        f"tool_records_total={tool_records_total} awm_tool_calls_total={awm_tool_calls_total}",
+    )
+    check(
+        "trajectory_consistency",
+        bool(awm.get("trajectory_consistency_ok", False)),
+        f"trajectory_consistency_ok={awm.get('trajectory_consistency_ok')}",
     )
     check(
         "gate5b_traj_present_all",
@@ -195,6 +219,25 @@ def evaluate_1step_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
         "gvpo_taca_invoked",
         bool(awm.get("gvpo_taca_invoked", False)),
         f"gvpo_taca_invoked={awm.get('gvpo_taca_invoked')}",
+    )
+    adv_records_total = int(awm.get("adv_hook_num_records", 0) or 0)
+    adv_kept_records = int(awm.get("adv_hook_kept_records", 0) or 0)
+    adv_finite = bool(awm.get("adv_hook_finite", False))
+    adv_degenerate = bool(awm.get("adv_hook_degenerate_all_equal", False))
+    check(
+        "gvpo_taca_records_positive",
+        adv_records_total > 0 and int(awm.get("num_adv_hook_calls", 0) or 0) > 0,
+        f"adv_hook_num_records={adv_records_total} num_adv_hook_calls={awm.get('num_adv_hook_calls')}",
+    )
+    check(
+        "gvpo_taca_finite",
+        adv_finite,
+        f"adv_hook_finite={awm.get('adv_hook_finite')}",
+    )
+    check(
+        "gvpo_taca_kept_or_degenerate",
+        adv_kept_records > 0 or adv_degenerate,
+        f"adv_hook_kept_records={adv_kept_records} degenerate_all_equal={adv_degenerate}",
     )
     check(
         "awm_verifier_invoked",
@@ -329,6 +372,10 @@ def _extract_lora_alpha_meta(lora_alpha_meta: Any, cfg: dict[str, Any] | None = 
         }
     try:
         validated = validate_lora_alpha_metadata(raw)
+        if source == "runtime_adapter_config":
+            # adapter_config.json alone is not a completed PEFT export.
+            weight_info = validate_adapter_weight_files(p.parent, require=True)
+            validated = {**validated, "adapter_weight_files": weight_info["weight_files"]}
         raw = {**raw, **validated}
         runtime_verified = True
     except Exception as exc:  # noqa: BLE001
@@ -343,21 +390,44 @@ def _extract_lora_alpha_meta(lora_alpha_meta: Any, cfg: dict[str, Any] | None = 
     }
 
 
-def discover_lora_alpha_meta(out_dir: str | Path) -> Path | None:
-    """Locate merged/adapter LoRA metadata produced by the real run."""
+def discover_lora_alpha_meta(
+    out_dir: str | Path,
+    *,
+    since: float | None = None,
+    exclude: set[Path] | None = None,
+) -> Path | None:
+    """Locate runtime LoRA metadata produced by *this* run.
+
+    ``since`` filters out pre-existing files from a reused out_dir and
+    ``exclude`` removes candidates snapshotted before launch.  Metadata is
+    accepted only when the runtime adapter config has real weight files.
+    """
     root = Path(out_dir)
     candidates: list[Path] = []
     for pattern in ("**/adapter_config.json", "**/lora_train_meta.json", "**/gate5b_merge_meta.json"):
         candidates.extend(sorted(root.glob(pattern)))
     seen: set[Path] = set()
     unique = [p for p in candidates if not (p in seen or seen.add(p))]
+    excluded = {p.resolve() for p in (exclude or set())}
     first_found: Path | None = None
     for path in unique:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved in excluded:
+            continue
+        if since is not None:
+            try:
+                if resolved.stat().st_mtime < float(since):
+                    continue
+            except OSError:
+                continue
         if first_found is None:
             first_found = path
         try:
-            validate_lora_alpha_metadata(path)
-            return path
+            if _extract_lora_alpha_meta(path, None).get("lora_alpha_runtime_verified") is True:
+                return path
         except Exception:  # noqa: BLE001
             continue
     return first_found
@@ -400,6 +470,16 @@ def assemble_1step_evidence(
         "logprobs_mode": rollout.get("logprobs_mode", gate5b.get("logprobs_mode")),
         "lora_alpha": model.get("lora_alpha", gate5b.get("lora_alpha")),
         "lora_rank": model.get("lora_rank", gate5b.get("lora_rank")),
+        "seed": _nested_get(cfg, "data.seed", rollout.get("seed", gate5b.get("seed"))),
+        "rollout_seed": rollout.get("seed", gate5b.get("seed")),
+        "actor_fsdp_seed": _nested_get(cfg, "actor_rollout_ref.actor.fsdp_config.seed"),
+        "actor_data_loader_seed": _nested_get(cfg, "actor_rollout_ref.actor.data_loader_seed"),
+        "ref_fsdp_seed": _nested_get(cfg, "actor_rollout_ref.ref.fsdp_config.seed"),
+        "critic_fsdp_seed": _nested_get(cfg, "critic.fsdp.seed"),
+        "critic_data_loader_seed": _nested_get(cfg, "critic.data_loader_seed"),
+        "reward_model_rollout_seed": _nested_get(cfg, "reward.reward_model.rollout.seed"),
+        "arm_preset": gate5b.get("arm_preset"),
+        "loss_mode": gate5b.get("loss_mode"),
     }
     lora_info = _extract_lora_alpha_meta(lora_alpha_meta, cfg)
     lora_alpha = lora_info["lora_alpha"]
@@ -495,15 +575,9 @@ def assemble_1step_evidence(
 
     non_infra_trajs = [t for t in trajectories if isinstance(t, dict) and not t.get("infra_5xx")]
 
-    def _traj_tool_count(t: dict[str, Any]) -> int:
-        # Explicit tool_records list is authoritative: empty tool_records fails closed.
-        if "tool_records" in t and isinstance(t.get("tool_records"), list):
-            return len(t["tool_records"])
-        return int(_safe_float(t.get("tool_calls_count", 0), 0.0))
-
-    tool_calls_total = int(
-        sum(max(0, _traj_tool_count(t)) for t in trajectories if isinstance(t, dict))
-    )
+    # Explicit tool_records list is authoritative.  Never fall back to reward
+    # counters or tool_calls_count: an empty/missing record list is a producer
+    # failure even if another stream claims calls happened.
     tool_records_total = int(
         sum(
             len(t.get("tool_records") or [])
@@ -511,19 +585,76 @@ def assemble_1step_evidence(
             if isinstance(t, dict) and isinstance(t.get("tool_records"), list)
         )
     )
-    if tool_calls_total == 0 and rewards:
-        tool_calls_total = int(
-            sum(
-                int(_safe_float(r.get("awm_tool_calls_total", 0), 0.0))
-                for r in rewards
-                if isinstance(r, dict)
-            )
-        )
+    tool_calls_total = int(tool_records_total)
     traj_present_all = bool(trajectories) and all(
         bool(t.get("gate5b_traj_present", False)) for t in trajectories if isinstance(t, dict)
     )
+    trajectory_consistency = bool(trajectories)
+    if trajectory_consistency:
+        for idx, t in enumerate(trajectories):
+            if not isinstance(t, dict):
+                trajectory_consistency = False
+                break
+            traj = t.get("gate5b_traj")
+            if not (
+                isinstance(traj, dict)
+                and isinstance(traj.get("prompt_id"), str)
+                and isinstance(traj.get("traj_id"), str)
+                and "r_task" in traj
+                and isinstance(traj.get("turns"), list)
+                and isinstance(traj.get("response_mask"), list)
+            ):
+                trajectory_consistency = False
+                break
+            if not isinstance(t.get("tool_records"), list):
+                trajectory_consistency = False
+                break
+            if not bool(t.get("gate5b_traj_present", False)):
+                trajectory_consistency = False
+                break
+            traj_r = t.get("r_task")
+            if traj_r is not None:
+                try:
+                    if not math.isfinite(float(traj_r)):
+                        trajectory_consistency = False
+                        break
+                except (TypeError, ValueError):
+                    trajectory_consistency = False
+                    break
+                try:
+                    if not math.isfinite(float(traj["r_task"])) or abs(float(traj_r) - float(traj["r_task"])) > 1e-9:
+                        trajectory_consistency = False
+                        break
+                except (TypeError, ValueError):
+                    trajectory_consistency = False
+                    break
+            uid = str(t.get("uid") or "")
+            if uid and uid in reward_by_key:
+                rec_r = reward_by_key[uid].get("r_task")
+                if rec_r is not None and traj_r is not None:
+                    try:
+                        if abs(float(rec_r) - float(traj_r)) > 1e-9:
+                            trajectory_consistency = False
+                            break
+                    except (TypeError, ValueError):
+                        trajectory_consistency = False
+                        break
     gvpo_taca_invoked = bool(adv_records) and any(
         r.get("gvpo_taca_invoked") is True for r in adv_records if isinstance(r, dict)
+    )
+    adv_num_records = int(
+        sum(int(_safe_float(r.get("num_records", 0), 0.0)) for r in adv_records if isinstance(r, dict))
+    )
+    adv_kept_records = int(
+        sum(int(_safe_float(r.get("kept_records", 0), 0.0)) for r in adv_records if isinstance(r, dict))
+    )
+    adv_finite = bool(adv_records) and all(
+        r.get("advantages_finite") is True for r in adv_records if isinstance(r, dict)
+    )
+    adv_degenerate = bool(adv_records) and all(
+        r.get("degenerate_all_equal") is True
+        for r in adv_records
+        if isinstance(r, dict) and int(_safe_float(r.get("num_records", 0), 0.0)) > 0
     )
     verifier_invoked = bool(non_infra_trajs) and all(
         bool(t.get("verifier_invoked", False)) for t in non_infra_trajs
@@ -544,7 +675,12 @@ def assemble_1step_evidence(
         "awm_tool_calls_total": tool_calls_total,
         "tool_records_total": tool_records_total,
         "gate5b_traj_present_all": traj_present_all,
+        "trajectory_consistency_ok": bool(trajectory_consistency),
         "gvpo_taca_invoked": gvpo_taca_invoked,
+        "adv_hook_num_records": adv_num_records,
+        "adv_hook_kept_records": adv_kept_records,
+        "adv_hook_finite": adv_finite,
+        "adv_hook_degenerate_all_equal": adv_degenerate,
         "verifier_invoked": verifier_invoked,
         "r_task_values": r_task_values,
         "all_minus_one_verified_by_real_tool_calls": all_minus_one_verified,
@@ -591,6 +727,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "runs" / "gate5b_colab" / "1step"))
     ap.add_argument("--no-inject-5xx", action="store_true")
     ap.add_argument("--model-path", default=None, help="Override base model path (else GATE5B_MODEL_PATH/local/HF id)")
+    ap.add_argument(
+        "--arm-preset",
+        default=None,
+        help="Select gate5b.arm_presets entry (arm2b|arm1|arm2a); default uses overlay gate5b.loss_mode",
+    )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(
         "--evaluate-only",
@@ -626,6 +767,16 @@ def main(argv: list[str] | None = None) -> int:
     if verl_dir is None:
         print("ERROR: --verl-dir (or GATE5B_VERL_DIR) is required to compose/launch verl", file=sys.stderr)
         return 2
+    from gate5b.evidence_collector import reset_runtime_evidence
+
+    if not args.dry_run:
+        reset_runtime_evidence(out_dir)
+    preexisting_adapters = {
+        p.resolve()
+        for pattern in ("**/adapter_config.json", "**/lora_train_meta.json", "**/gate5b_merge_meta.json")
+        for p in out_dir.glob(pattern)
+    }
+    run_started_at = time.time()
     overrides = build_1step_overrides(out_dir, inject_5xx=not args.no_inject_5xx)
     prompt_info = prepare_gate5b_prompt_jsonl(out_dir, limit=16, inject_5xx=not args.no_inject_5xx)
     overrides["data.train_files"] = prompt_info["path"]
@@ -633,7 +784,14 @@ def main(argv: list[str] | None = None) -> int:
     model_info = resolve_model_path_info(args.model_path)
     model_path = model_info["model_path"]
     overrides["actor_rollout_ref.model.path"] = model_path
-    config_path = compose_verl_config(verl_dir, args.config, out_dir, overrides, model_path=model_path)
+    config_path = compose_verl_config(
+        verl_dir,
+        args.config,
+        out_dir,
+        overrides,
+        model_path=model_path,
+        arm_preset=args.arm_preset,
+    )
     cmd = build_main_ppo_cmd(config_path)
     meta: dict[str, Any] = {
         "script": "scripts/verl_gate5b_1step.py",
@@ -663,7 +821,11 @@ def main(argv: list[str] | None = None) -> int:
 
     shm_root = get_shm_root()
     shm_before = list_shm_entries(shm_root)
-    proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=subprocess_env(verl_dir))
+    proc = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=subprocess_env(verl_dir, composed_config=config_path),
+    )
     meta["returncode"] = proc.returncode
     evidence_path = out_dir / "evidence.json"
     if proc.returncode != 0:
@@ -676,7 +838,11 @@ def main(argv: list[str] | None = None) -> int:
         after = sorted(list_shm_entries(shm_root) - set(shm_before))
         shm_result = {"clean": False, "residual": after, "error": str(exc)}
     meta["shm_check"] = shm_result
-    lora_meta_path = discover_lora_alpha_meta(out_dir)
+    lora_meta_path = discover_lora_alpha_meta(
+        out_dir,
+        since=run_started_at,
+        exclude=preexisting_adapters,
+    )
     meta["lora_alpha_meta_path"] = str(lora_meta_path) if lora_meta_path else None
     # P0-1 producer: always assemble evidence.json from runtime streams right after main_ppo exits 0.
     evidence = assemble_1step_evidence(

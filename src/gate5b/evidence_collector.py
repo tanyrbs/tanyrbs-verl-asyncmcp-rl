@@ -169,6 +169,32 @@ def read_evidence_jsonl(
     return rows
 
 
+def reset_runtime_evidence(out_dir: str | os.PathLike[str]) -> dict[str, Any]:
+    """Remove previous run's appended streams before launching a new run.
+
+    ``_runtime_evidence/*.jsonl`` is append-only during a run, so a reused
+    ``out_dir`` would otherwise mix stale trajectories/rewards/actor metrics
+    into the new evidence.  Only the four known stream files are removed;
+    unrelated artifacts are never deleted.
+    """
+    evidence_dir = Path(out_dir) / "_runtime_evidence"
+    removed: list[str] = []
+    if evidence_dir.exists():
+        for name in (_TRAJ_STREAM, _REWARD_STREAM, _ADV_STREAM, _ACTOR_STREAM):
+            path = evidence_dir / name
+            try:
+                if path.is_file() or path.is_symlink():
+                    path.unlink()
+                    removed.append(str(path))
+            except OSError:
+                raise RuntimeError(f"failed to reset stale runtime evidence stream: {path}")
+    return {
+        "evidence_dir": str(evidence_dir),
+        "removed": removed,
+        "clean": not any((evidence_dir / name).exists() for name in (_TRAJ_STREAM, _REWARD_STREAM, _ADV_STREAM, _ACTOR_STREAM)),
+    }
+
+
 def collect_runtime_evidence(out_dir: str | os.PathLike[str]) -> dict[str, list[dict[str, Any]]]:
     """Collect all runtime evidence streams from ``<out_dir>/_runtime_evidence``."""
     evidence_dir = Path(out_dir) / "_runtime_evidence"
@@ -190,4 +216,5 @@ __all__ = [
     "collect_runtime_evidence",
     "get_evidence_dir",
     "read_evidence_jsonl",
+    "reset_runtime_evidence",
 ]

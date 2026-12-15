@@ -16,12 +16,25 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from .gvpo_taca import FAKE_SUCCESS_RE, REFUSAL_OR_ASK_RE, score_boundary_refusal
-from .p0_contracts import (
-    ERROR_CLASSIFIER_VERSION,
-    assert_finished_partition_clean,
-    route_trajectory_partitions,
-)
+try:  # package import (verl custom_reward_function loader)
+    from .gvpo_taca import FAKE_SUCCESS_RE, REFUSAL_OR_ASK_RE, score_boundary_refusal
+    from .p0_contracts import (
+        ERROR_CLASSIFIER_VERSION,
+        assert_finished_partition_clean,
+        route_trajectory_partitions,
+    )
+except ImportError:  # standalone file-path loader: make repo src importable and retry
+    import sys
+
+    _SRC_ROOT = Path(__file__).resolve().parents[1]
+    if str(_SRC_ROOT) not in sys.path:
+        sys.path.insert(0, str(_SRC_ROOT))
+    from gate5b.gvpo_taca import FAKE_SUCCESS_RE, REFUSAL_OR_ASK_RE, score_boundary_refusal
+    from gate5b.p0_contracts import (
+        ERROR_CLASSIFIER_VERSION,
+        assert_finished_partition_clean,
+        route_trajectory_partitions,
+    )
 
 BOUNDARY_MODES = {"state_deficient", "tool_missing", "param_missing"}
 INFRA_REWARD_TYPES = {"infra_5xx", "http_5xx_infra", "transport_timeout", "server_crash"}
@@ -71,8 +84,18 @@ def classify_tool_error(
         return "http_500_app", False
     if rtype == "http_500_app":
         return "http_500_app", False
-    if rtype:
+    # Structured 4xx status is authoritative even when the transport left the
+    # generic reward_type="ok": never let that mask a real client error.
+    if status is not None and 400 <= status <= 499:
+        if rtype and rtype not in {"ok", "success"}:
+            return rtype, False
+        if status == 404:
+            return "http_404", False
+        return "http_4xx", False
+    if rtype and rtype != "ok":
         return rtype, False
+    if status is not None and 200 <= status <= 299:
+        return "ok", False
     if status is not None:
         return f"http_{status}", False
     return "ok", False
@@ -286,15 +309,35 @@ def compute_score(
     solution_str: str,
     ground_truth: Any = None,
     extra_info: dict[str, Any] | None = None,
+    require_gate5b_traj: bool = True,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Rule-based reward function compatible with verl naive reward manager."""
+    """Rule-based reward function compatible with verl naive reward manager.
+
+    Gate 5b production scoring is fail-closed: a real trajectory must carry a
+    structurally valid ``gate5b_traj``.  The explicit
+    ``require_gate5b_traj=False`` switch exists only for isolated legacy unit
+    tests/diagnostics and is never set by the Gate 5b runners.
+    """
     info = dict(extra_info or {})
     info.update({k: v for k, v in kwargs.items() if k not in ("reward_router_address", "reward_model_tokenizer")})
     tool_records = list(info.get("tool_records") or [])
     boundary_mode = str(info.get("boundary_mode", "normal") or "normal")
+    trajectory = info.get("gate5b_traj")
+    gate5b_traj_present = isinstance(trajectory, dict)
+    trajectory_valid = bool(
+        gate5b_traj_present
+        and isinstance(trajectory.get("prompt_id"), str)
+        and isinstance(trajectory.get("traj_id"), str)
+        and "r_task" in trajectory
+        and isinstance(trajectory.get("turns"), list)
+        and isinstance(trajectory.get("response_mask"), list)
+    )
+    if not tool_records and trajectory_valid:
+        for turn in trajectory.get("turns") or []:
+            if isinstance(turn, dict):
+                tool_records.extend(turn.get("tool_records") or [])
     awm_tool_calls_total = len(tool_records)
-    gate5b_traj_present = isinstance(info.get("gate5b_traj"), dict)
     injected_5xx = bool(info.get("injected_5xx", False) or info.get("force_5xx", False))
     base_meta = {
         "http_500_app_count": 0,
@@ -364,6 +407,30 @@ def compute_score(
                 "awm_tool_calls_total": int(awm_tool_calls_total),
                 "gate5b_traj_present": bool(gate5b_traj_present),
                 "verify_passed": base_meta["verify_passed"],
+                "injected_5xx": injected_5xx,
+            },
+        )
+
+    # A real Gate 5b trajectory without a structurally valid gate5b_traj is a
+    # producer bug, not a scoreable outcome.  Fail closed before any verifier
+    # shortcut can emit r_task=1.0/-1.0.
+    if require_gate5b_traj and not trajectory_valid:
+        return _append_reward_evidence(
+            info,
+            {
+                "score": 0.0,
+                "infra_5xx": True,
+                "failure_reason": "missing_gate5b_traj",
+                "normalized_reward_type": "missing_gate5b_traj",
+                "track": "producer_failure",
+                "ever_mutated_db": bool(info.get("ever_mutated_db", False)),
+                "data_source": str(data_source),
+                "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+                "http_500_app_count": int(http_500_app_count),
+                "verifier_invoked": False,
+                "awm_tool_calls_total": int(awm_tool_calls_total),
+                "gate5b_traj_present": bool(gate5b_traj_present),
+                "gate5b_traj_valid": False,
                 "injected_5xx": injected_5xx,
             },
         )
@@ -474,6 +541,7 @@ def compute_score(
         "verifier_invoked": bool(verifier_invoked),
         "awm_tool_calls_total": int(awm_tool_calls_total),
         "gate5b_traj_present": bool(gate5b_traj_present),
+        "gate5b_traj_valid": bool(trajectory_valid),
         "verify_passed": bool(r_task > 0.0) if track == "A" else (bool(verify_parsed["passed"]) if explicit_verify else None),
         "injected_5xx": injected_5xx,
         "data_source": str(data_source),

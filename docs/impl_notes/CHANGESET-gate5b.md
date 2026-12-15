@@ -666,3 +666,46 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 - `python scripts/drive_upload_bundle.py --bundle gate5b --parent-folder "AsyncMCP-RL" --tag stageA_r1 --dry-run --out-dir "$env:TEMP\gate5b_bundle_check_m8b"` -> exit 0; `ok=true`; `num_files=32`; `max_observed_file_bytes=178780 <= 583680`; `bundle_id=AsyncMCP-RL/local_to_colab/2026-12-14_2114_4de75a5_stageA_r1`; `manifest_sha256=f2cf672188323e3b81ac9acb7b477155122ecb9595055a2ae59ab0a10b9133b9`
 - `git status --short -- data/frozen` -> empty (exit 0); zero live `orca drive` mutation / zero GPU-h.
 
+## 16. M9 Code Repair — Fail-Closed Evidence, Runtime Classification, Config/Pool/Env Hardening (2026-12-15)
+
+**M9 changes (code-only maintenance; Base eval track untouched)**:
+1. **Fail-closed evidence (`P0-2`)**: `gate5b_adv_est` now rejects missing turn records unless explicit `allow_generic_fallback=True` (unit diagnostic only); `verl_gate5b_1step` removes reward-counter fallback, requires `tool_records_total > 0` == `awm_tool_calls_total`, validates trajectory/gate5b_traj consistency + adv-hook num_records/finite/kept-or-degenerate, records `seed`/all seed fields and arm preset/loss mode in `config`; `reward.compute_score` fails closed on missing/invalid `gate5b_traj`; stale `_runtime_evidence` streams are reset before launch and pre-existing adapter candidates are excluded by mtime; adapter config requires real weight files.
+2. **Stage B / movement (`P0-3`)**: `gate5b_autodl_run` removes hardcoded `stage_b_1step.ok`/`nccl_ok`/`weight_sync_ok` and 0.0 telemetry defaults; requires real metrics (`nccl_ok`, `weight_sync_ok`, `kv_blocks > 0`, `8 <= staleness_age <= 14`, `kl_0 > 0`, 4 GPUs/FSDP=4) and uses separate 1-step/10-step evidence dirs; `verl_movement_gate_3step` requires adapter weight files and records weight SHA256; `telemetry.write_sha256_manifest` covers `.safetensors/.bin/.pt/.pth/.ckpt/.npy/.npz` weights.
+3. **Gate 7 / cleaning / contracts (`P0-4`/`P1-6`/`P1-7`)**: `audit_gate7_reproducible` explicitly outputs `null_action_fp_count=1387`, `verifier_error_count=2`, `malformed_short_task_count=1`, reclassifies malformed `Ident` out of old clean list -> unique clean `6,760 = 6,104 + 656` (partition sum `8,150`), and `clean_awm_stage12` summary includes malformed in `stage2_tasks_checked` accounting; `assert_topk_contract` uses the same `1e-6` tolerance as evaluator; `compose_verl_config` preserves Hydra interpolations until after overlay/overrides (fixes `prompt_length=512` freeze), propagates seed `2026` to all actor/ref/critic/reward seed paths, requires data files to exist, and wires `gate5b.arm_presets` into composed config + runtime env (`GATE5B_LOSS_MODE`/`GATE5B_SFC_BETA_0`/`GATE5B_EFFECTIVE_LAG`/`GATE5B_L_NORM`).
+4. **Runtime patch / env / boundary**: patch `score_centering_ppo_loss` passes runtime loss_mode/l_norm/effective_lag/sfc_beta_0 env values to `mount_support_guarded_kl` (works even when verl passes `ActorConfig`); `mount_support_guarded_kl` no longer silently skips KL on import failure (explicit `GATE5B_ALLOW_TEST_FALLBACK=1` only); `reward.py` standalone file-path import fallback; `classify_tool_error`/`AWMEnvClient` preserve real HTTP 400/404/422 -> `http_4xx` and HTTP 500 -> `http_500_app` (only 502/503/504/transport -> `infra_5xx`); official in-process env discovers DB path or propagates DB hashes/`ever_mutated_db`; boundary `tool_missing` removes+blocks a real mutating tool from runtime schema; list_tools failure/empty fails closed; prompt cap `3840` deterministic Hermes schema compaction + overflow fail-closed; `max_assistant_turns=8` aligned config/class; `awm_agent_loop` emits `arm0_messages` (tool observations wrapped `<tool_response>`) for SFT; new `scripts/awm_env_server.py` (DEC-008 HTTP server wrapping official OpenEnv, `/reset/list_tools/call_tool/verify/verify_and_close/done/close/health`, tmp under shm, correct status classes), started by `colab_bootstrap_verl.sh` when no external URL; new `scripts/export_arm0_messages.py` and `scripts/merge_pool_outcomes.py`; `pool_builder` prevents cross-track `(scenario,task_idx)` / identical-text duplicates and puts `boundary_spec` into `extra_info`; `bootstrap_repro_env.py` accepts compatible local build tags such as `flash-attn 2.8.3+cu130torch2.14`.
+5. **Tests**: new `tests/ds_audit/test_m9_repair.py` (12 regressions: HTTP 400/500 classification, official DB hash/boundary removal, prompt cap/compaction/overflow, list_tools fail-closed, Hydra interpolation+seed+arm preset, AutoDL telemetry gates+manifest weights, flash-attn local tag, outcome merge/Arm0 export, cross-track duplicates, server help/compile, topk tolerance); updated M1/M2/M4/M6 tests for strict evidence and weight files.
+
+**Updated file SHA256 (M9)**:
+| Path | SHA256 |
+|---|---|
+| `patches/verl_9cd40aa_gate5b.patch` | `d58df98b0a6b975b9d246f9b63737797275597edc3945bbd60728399bd21eb5a` |
+| `configs/gate5b_agent_loop.yaml` | `72deaca523bf516d769193f054933662d7fd6ef8edad191d6231d925a0bccd57` |
+| `src/gate5b/awm_agent_loop.py` | `1f91d0f02aff70de984b14f515f030e3e422150d55bbba593bcc04b885c86537` |
+| `src/gate5b/env_adapter.py` | `6100379727d53d8fe7f1d1a5243db67bb60ad396c3801711067063d52309d35e` |
+| `src/gate5b/reward.py` | `d2fa16408ad0db7d953232739aa1e5409bdbd5a23d74cc52b1dfb2c6a342b615` |
+| `src/gate5b/gvpo_taca.py` | `98d91bd3469ec9cca47c9d2c505a491c4a30bff372d0d8ff3afad4fb745eb453` |
+| `src/gate5b/runner.py` | `c20acf8e630f015c474f90aea898fb7925e8fd1dba523a5cc1a3e44a7d20f184` |
+| `src/gate5b/p0_contracts.py` | `9e7789b42f64cab9892e60c3a06fe6b39c7c5486c43c68637b84ce091e34840c` |
+| `src/gate5b/rsc_tis.py` | `520cb3b045ed04e450019232ed5d0feedd45329b728746152ebfe0fdbca366b3` |
+| `src/gate5b/pool_builder.py` | `8a1b82cd707bef57747bd4b242423673ce082fd22f63c399b8128d7a3bfd06ae` |
+| `scripts/verl_gate5b_1step.py` | `8f5c48a16029037bd6be53de48ede2caba29bdab3f5406bd18f218e0d24c0556` |
+| `scripts/gate5b_autodl_run.py` | `8618c327963c32ebaf1277d747400eead2cf2fcfc7df5429c0123362fae20948` |
+| `scripts/verl_movement_gate_3step.py` | `3d46d4ff18de8c36bc669b32db9867564ee9ca44c7f9445c5716f1587f911968` |
+| `scripts/audit_gate7_reproducible.py` | `a512cb2a7b7d6885976e5dbb03a82e4d403b4ddc233829e60353c0a1a48f8a5d` |
+| `scripts/clean_awm_stage12.py` | `875057da28889db4a4c6c2400a4cd952ab4a61c7f033dd3572eaad3a1d03b8b8` |
+| `scripts/bootstrap_repro_env.py` | `b7a1ba6b11c36da1640e926ea743e57357c69baae95a336361c5d796c125017a` |
+| `scripts/awm_env_server.py` | `5b78f417610ff882f4b60ffdbb0cbb0cfd8afffcad5e9af1d9126009086b024f` |
+| `scripts/colab_bootstrap_verl.sh` | `db18e71c7ee8deb72c50679a6d2c2d5def8cfe6ffd96f2fbaae0e95492d4dfe7` |
+| `scripts/eval_arm0_gates.py` | `fd8366ddefd3ae5856faed97a00bb2003c357fb45a4ee76d58f6680c963a8d2f` |
+| `tests/ds_audit/test_m9_repair.py` | `bb302d84adc44a18a39eb9e752e5991e20a6c17977dc3b10be48adbcda9a415d` |
+| `docs/impl_notes/runs/gate7_audit/evidence/gate7_repro_audit.json` | `0b7e4021914618a2b0d36afe9ec7f304595c783a6c35ced34cebd49bc56c50fb` |
+| `docs/impl_notes/runs/gate7_audit/evidence/MANIFEST.sha256` | `86888037634486e239ef02532d13bb5563f4004bbebf8054639bd32c410650d1` |
+
+**Verification (M9, verbatim)**:
+- `python -m pytest tests/ds_audit/ -q -p no:cacheprovider` -> `91 passed in 148.48s`
+- `python scripts/validate_verl_patch.py --verl-dir <locked verl@9cd40aa>` -> `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA` (`score_centering.py` hunks=6 +112/-1)
+- `python scripts/audit_gate7_reproducible.py --out-dir docs/impl_notes/runs/gate7_audit/evidence` -> `ok=true`, `unique_clean_tasks=6760`, `null_action_fp=1387`, `verifier_errors=2`, `malformed_short_tasks=1`, manifest verify ok count=2
+- `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_bundle_check_m9"` -> exit 0; `num_files=33`; `max_observed_file_bytes=185143 <= 583680`
+- `python scripts/drive_upload_bundle.py --bundle step4_data --dry-run --out-dir "$env:TEMP\step4_bundle_check_m9"` -> exit 0; `num_files=20`; `max_observed_file_bytes=57111 <= 583680`
+- `python scripts/bootstrap_repro_env.py --print-install-commands` -> exit 0; `git status --short -- data/frozen` -> empty; zero GPU / zero live Drive mutation / Base eval track untouched.
+

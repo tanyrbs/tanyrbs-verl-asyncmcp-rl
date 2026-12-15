@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -174,6 +175,16 @@ def compute_db_hash(db_path: str | os.PathLike[str] | None) -> str:
         conn.close()
 
 
+class AWMHTTPError(RuntimeError):
+    """Structured HTTP transport error preserving the real status code."""
+
+    def __init__(self, status_code: int, url: str, detail: str = "") -> None:
+        super().__init__(f"HTTP {int(status_code)} from {url}: {detail}")
+        self.status_code = int(status_code)
+        self.url = str(url)
+        self.detail = str(detail)
+
+
 class AWMEnvClient:
     """AWM OpenEnv/HTTP + local-mock client with mandatory /dev/shm isolation.
 
@@ -230,6 +241,9 @@ class AWMEnvClient:
         self.timeout = float(timeout)
         self.max_obs_chars = int(max_obs_chars)
         self.boundary_mode = boundary_mode or "normal"
+        self.boundary_spec: dict[str, Any] = {}
+        self.blocked_tools: set[str] = set()
+        self.applied_boundary_missing_tools: list[str] = []
 
         self.session_id: str | None = None
         self.tools: list[dict[str, Any]] = []
@@ -287,7 +301,95 @@ class AWMEnvClient:
                 detail = exc.read().decode("utf-8", errors="replace")[:300]
             except Exception:  # noqa: BLE001
                 pass
-            raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
+            raise AWMHTTPError(int(exc.code), url, detail) from exc
+
+    def _official_env_db_path(self) -> Path | None:
+        """Best-effort read-only discovery of the official in-process DB path."""
+        env = self.official_env
+        if env is None:
+            return None
+        candidates: list[Any] = [
+            getattr(env, "db_path", None),
+            getattr(env, "database_path", None),
+            getattr(env, "sqlite_path", None),
+            getattr(env, "_db_path", None),
+        ]
+        db_manager = getattr(env, "db_manager", None)
+        if db_manager is not None:
+            candidates.extend(
+                [
+                    getattr(db_manager, "db_path", None),
+                    getattr(db_manager, "database_path", None),
+                    getattr(db_manager, "path", None),
+                ]
+            )
+        for raw in candidates:
+            if raw is None:
+                continue
+            try:
+                path = Path(raw)
+            except (TypeError, ValueError):
+                continue
+            if path.is_file():
+                return path
+        return None
+
+    def configure_boundary(self, boundary_mode: str, boundary_spec: dict[str, Any] | None = None) -> None:
+        """Apply Track-B boundary semantics to the offered tool schema.
+
+        ``tool_missing`` removes (and blocks) a real mutating tool from the
+        runtime schema.  Existing candidate metadata may carry legacy
+        heuristic/synthetic names; when none match, a real mutating tool is
+        selected deterministically so the boundary is genuinely enforced.
+        """
+        self.boundary_mode = str(boundary_mode or "normal")
+        self.boundary_spec = dict(boundary_spec or {})
+        self.blocked_tools = set()
+        self.applied_boundary_missing_tools = []
+        if self.boundary_mode != "tool_missing":
+            return
+        names = [
+            str((t.get("function") or {}).get("name") or t.get("name") or "")
+            for t in (self.tools or [])
+            if isinstance(t, dict)
+        ]
+        names = [n for n in names if n]
+        requested = [str(x) for x in (self.boundary_spec.get("missing_tools") or [])]
+        actual = [n for n in requested if n in names]
+        if not actual:
+            mutating_hints = (
+                "update",
+                "delete",
+                "create",
+                "insert",
+                "remove",
+                "modify",
+                "set",
+                "write",
+                "add",
+                "complete",
+                "cancel",
+                "schedule",
+                "book",
+                "transfer",
+                "pay",
+            )
+            mutating = [n for n in names if any(h in n.lower() for h in mutating_hints)]
+            pool = mutating or names
+            if pool:
+                # Stable selection independent of dict ordering.
+                actual = [sorted(pool)[0]]
+        self.blocked_tools = set(actual)
+        self.applied_boundary_missing_tools = list(actual)
+        if actual:
+            self.boundary_spec["missing_tools"] = list(actual)
+            self.boundary_spec["runtime_applied_missing_tools"] = list(actual)
+            self.boundary_spec["tool_name_source"] = "runtime_real_schema_selector"
+        self.tools = [
+            dict(t)
+            for t in (self.tools or [])
+            if str(((t.get("function") or {}) if isinstance(t, dict) else {}).get("name") or "") not in self.blocked_tools
+        ]
 
     def _official_env_post(self, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Adapt official OpenEnv@be4c714 MCP ``AWMEnvironment`` protocol.
@@ -308,6 +410,36 @@ class AWMEnvClient:
                 return dict(obj.model_dump(exclude_none=True))
             return {k: v for k, v in vars(obj).items() if not k.startswith("_")}
 
+        def _tool_schema(t: Any) -> dict[str, Any]:
+            if isinstance(t, dict) and isinstance(t.get("function"), dict):
+                fn = t["function"]
+                return {
+                    "type": "function",
+                    "function": {
+                        "name": str(fn.get("name", "") or ""),
+                        "description": str(fn.get("description", "") or "")[:96],
+                        "parameters": fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}},
+                    },
+                }
+            if isinstance(t, dict):
+                params = t.get("input_schema", t.get("parameters"))
+                return {
+                    "type": "function",
+                    "function": {
+                        "name": str(t.get("name", "") or ""),
+                        "description": str(t.get("description", "") or "")[:96],
+                        "parameters": params if isinstance(params, dict) else {"type": "object", "properties": {}},
+                    },
+                }
+            return {
+                "type": "function",
+                "function": {
+                    "name": str(getattr(t, "name", t)),
+                    "description": (getattr(t, "description", "") or "")[:96],
+                    "parameters": getattr(t, "input_schema", None) or {"type": "object", "properties": {}},
+                },
+            }
+
         if endpoint == "/reset":
             obs = env.reset(scenario=payload.get("scenario"), task_idx=int(payload.get("task_idx", 0)))
             out = _dump(obs)
@@ -317,37 +449,59 @@ class AWMEnvClient:
             if tools_obs is not None:
                 td = _dump(tools_obs)
                 raw_tools = td.get("tools") or []
-                out["tools"] = [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": getattr(t, "name", str(t)),
-                            "description": (getattr(t, "description", "") or "")[:96],
-                            "parameters": getattr(t, "input_schema", None) or {"type": "object", "properties": {}},
-                        },
-                    }
-                    for t in raw_tools
-                ]
+                out["tools"] = [_tool_schema(t) for t in raw_tools]
             out["session_id"] = out.get("session_id") or "official"
             return out
         if endpoint == "/call_tool":
+            from .reward import classify_tool_error
+
+            db_path = self._official_env_db_path()
+            db_before = compute_db_hash(db_path) if db_path is not None else str(payload.get("db_hash_before") or "NO_DB")
             obs = env.step(
                 CallToolAction(tool_name=str(payload.get("tool_name")), arguments=dict(payload.get("arguments") or {}))
             )
             dump = _dump(obs)
+            db_after = compute_db_hash(db_path) if db_path is not None else str(dump.get("db_hash_after") or db_before)
             err = str(dump.get("error", "") or "")
             reward_type = str(dump.get("reward_type", "ok") or "ok")
-            is_infra = "500 internal" in err.lower() or reward_type in ("infra_5xx", "http_5xx")
+            status_raw = dump.get("http_status")
+            try:
+                status_int = int(status_raw) if status_raw is not None and not isinstance(status_raw, bool) else None
+            except (TypeError, ValueError):
+                status_int = None
+            explicit_infra = bool(dump.get("is_infra_5xx", False))
+            norm_type, is_infra = classify_tool_error(
+                http_status=status_int,
+                reward_type=reward_type,
+                is_infra_exception=explicit_infra,
+                error_msg=err,
+            )
+            if status_int is None:
+                if is_infra:
+                    status_int = 503
+                elif norm_type == "http_500_app":
+                    status_int = 500
+                elif norm_type == "tool_not_found":
+                    status_int = 404
+                elif norm_type in ("invalid_args", "http_4xx", "http_404"):
+                    status_int = 404 if norm_type == "http_404" else 400
+                elif err:
+                    status_int = 400
+                else:
+                    status_int = 200
             return {
                 "obs_text": json.dumps(dump.get("result", dump), ensure_ascii=False, default=str)[: self.max_obs_chars],
                 "record": {
                     "turn_idx": int(payload.get("turn_idx", 0)),
                     "tool_name": str(payload.get("tool_name")),
-                    "reward_type": reward_type,
-                    "http_status": 500 if is_infra else (200 if not err else 400),
+                    "reward_type": norm_type,
+                    "http_status": status_int,
+                    "db_hash_before": db_before,
+                    "db_hash_after": db_after,
                     "error_msg": err[:200],
                 },
-                "is_infra_5xx": is_infra,
+                "is_infra_5xx": bool(is_infra),
+                "ever_mutated_db": bool(db_before != db_after),
             }
         if endpoint in ("/verify_and_close", "/verify"):
             obs = env.step(
@@ -373,24 +527,23 @@ class AWMEnvClient:
             return {
                 "r_task": r_task,
                 "is_infra_5xx": is_infra,
+                "ever_mutated_db": bool(dump.get("ever_mutated_db", self.ever_mutated_db)),
+                "had_hallucinated_tool": bool(
+                    dump.get("had_hallucinated_tool", self.had_hallucinated_tool)
+                ),
                 "verify_dump": dump,
             }
         if endpoint == "/list_tools":
             obs = env.step(ListToolsAction())
             dump = _dump(obs)
-            return {
-                "tools": [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": getattr(t, "name", str(t)),
-                            "description": (getattr(t, "description", "") or "")[:96],
-                            "parameters": getattr(t, "input_schema", None) or {"type": "object", "properties": {}},
-                        },
-                    }
-                    for t in (dump.get("tools") or [])
+            tools = [_tool_schema(t) for t in (dump.get("tools") or [])]
+            if self.blocked_tools:
+                tools = [
+                    t
+                    for t in tools
+                    if str((t.get("function") or {}).get("name") or "") not in self.blocked_tools
                 ]
-            }
+            return {"tools": tools}
         if endpoint in ("/close", "/done"):
             return {"ok": True}
         raise RuntimeError(f"unsupported official_env endpoint: {endpoint}")
@@ -404,12 +557,14 @@ class AWMEnvClient:
         task_idx: int = 0,
         boundary_mode: str = "normal",
         seed: int = 0,
+        boundary_spec: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload = {
             "scenario": str(scenario),
             "task_idx": int(task_idx),
             "boundary_mode": str(boundary_mode or "normal"),
             "seed": int(seed),
+            "boundary_spec": dict(boundary_spec or {}),
         }
         resp = self._post("/reset", payload)
         self.reset_response = resp
@@ -419,6 +574,7 @@ class AWMEnvClient:
         self.tools = list(resp.get("tools") or [])
         self.task = str(resp.get("task") or "")
         self.boundary_mode = payload["boundary_mode"]
+        self.configure_boundary(self.boundary_mode, dict(boundary_spec or resp.get("boundary_spec") or {}))
         self._seen_calls = set()
         self.tool_records = []
         self.infra_5xx = bool(resp.get("is_infra_5xx", False))
@@ -426,11 +582,15 @@ class AWMEnvClient:
         self.had_hallucinated_tool = bool(resp.get("had_hallucinated_tool", False))
         self.verify_result = None
         self.verify_passed = None
-        self.prev_db_hash = (
-            compute_db_hash(self.db_path)
-            if self.db_path.exists()
-            else str(resp.get("init_db_hash") or "NO_DB")
-        )
+        official_db = self._official_env_db_path() if self.official_env is not None else None
+        if official_db is not None:
+            self.prev_db_hash = compute_db_hash(official_db)
+        else:
+            self.prev_db_hash = (
+                compute_db_hash(self.db_path)
+                if self.db_path.exists()
+                else str(resp.get("init_db_hash") or "NO_DB")
+            )
         return dict(resp)
 
     def list_tools(self, *, refresh: bool = False) -> list[dict[str, Any]]:
@@ -441,6 +601,8 @@ class AWMEnvClient:
             raise RuntimeError("AWMEnvClient.reset() must be called before list_tools()")
         resp = self._post("/list_tools", {"session_id": self.session_id or "local"})
         self.tools = list(resp.get("tools") or self.tools or [])
+        # Re-apply boundary filtering after a real /list_tools refresh.
+        self.configure_boundary(self.boundary_mode, self.boundary_spec)
         return [dict(t) for t in self.tools]
 
     def call_tool(
@@ -453,6 +615,30 @@ class AWMEnvClient:
             raise RuntimeError("AWMEnvClient.reset() must be called before call_tool()")
         from .reward import classify_tool_error
         from .gvpo_taca import ToolCallRecord
+
+        if str(tool_name) in self.blocked_tools:
+            self.had_hallucinated_tool = True
+            record = ToolCallRecord(
+                turn_idx=int(turn_idx),
+                tool_name=str(tool_name),
+                args_hash="blocked_boundary_tool",
+                reward_type="tool_not_found",
+                http_status=404,
+                db_hash_before=self.prev_db_hash,
+                db_hash_after=self.prev_db_hash,
+                error_msg="tool intentionally removed by Track-B tool_missing boundary",
+            )
+            self.tool_records.append(record)
+            return {
+                "obs_text": json.dumps(
+                    {"error": "tool_not_found: required tool is unavailable under the boundary condition"},
+                    ensure_ascii=False,
+                ),
+                "record": record,
+                "is_infra_5xx": False,
+                "normalized_reward_type": "tool_not_found",
+                "http_status": 404,
+            }
 
         args = dict(arguments or {})
         args_json = json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
@@ -468,10 +654,60 @@ class AWMEnvClient:
         try:
             resp = self._post("/call_tool", payload)
         except Exception as exc:  # noqa: BLE001
+            status_code = getattr(exc, "status_code", None)
+            detail_payload: dict[str, Any] = {}
+            detail_raw = getattr(exc, "detail", None)
+            if isinstance(detail_raw, str) and detail_raw.strip().startswith("{"):
+                try:
+                    parsed = json.loads(detail_raw)
+                    if isinstance(parsed, dict):
+                        detail_payload = parsed
+                except Exception:  # noqa: BLE001
+                    detail_payload = {}
+            detail_record = detail_payload.get("record") if isinstance(detail_payload.get("record"), dict) else {}
+            if detail_record.get("http_status") is not None:
+                try:
+                    status_code = int(detail_record["http_status"])
+                except (TypeError, ValueError):
+                    pass
+            raw_type = str(detail_record.get("reward_type", "") or "")
+            if not raw_type:
+                if status_code is not None:
+                    if int(status_code) == 500:
+                        raw_type = "http_500_app"
+                    elif int(status_code) == 404:
+                        raw_type = "http_404"
+                    elif 400 <= int(status_code) <= 499:
+                        raw_type = "http_4xx"
+                    elif int(status_code) in (502, 503, 504):
+                        raw_type = "infra_5xx"
+                    else:
+                        raw_type = "error"
+                else:
+                    raw_type = "infra_5xx"
+            norm_type, is_infra = classify_tool_error(
+                http_status=status_code,
+                reward_type=raw_type,
+                is_infra_exception=bool(detail_payload.get("is_infra_5xx", raw_type == "infra_5xx")),
+                error_msg=str(exc),
+            )
             resp = {
-                "obs_text": json.dumps({"error": f"tool transport exception: {str(exc)[:200]}"}),
-                "record": {"reward_type": "infra_5xx", "http_status": 503, "error_msg": str(exc)[:200]},
-                "is_infra_5xx": True,
+                "obs_text": detail_payload.get("obs_text")
+                or json.dumps({"error": f"tool transport exception: {str(exc)[:200]}"}),
+                "record": {
+                    "reward_type": norm_type,
+                    "http_status": int(status_code) if status_code is not None else 503,
+                    "error_msg": str(detail_record.get("error_msg") or str(exc))[:200],
+                    **(
+                        {
+                            k: detail_record[k]
+                            for k in ("db_hash_before", "db_hash_after", "turn_idx", "tool_name")
+                            if k in detail_record
+                        }
+                    ),
+                },
+                "is_infra_5xx": bool(is_infra),
+                "ever_mutated_db": bool(detail_payload.get("ever_mutated_db", False)),
             }
         if not isinstance(resp, dict):
             resp = {"obs_text": str(resp), "record": {}, "is_infra_5xx": False}

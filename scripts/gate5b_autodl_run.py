@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -58,26 +59,42 @@ def check_autodl_gates(
     gate10 = report.get("step_time_gate", {}) or {}
     failures: list[str] = []
 
+    def _finite_num(value: Any) -> float | None:
+        if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        out = float(value)
+        return out if math.isfinite(out) else None
+
     if int(stage_b.get("fsdp_size", 0) or 0) != 4:
         failures.append("stage_b_1step.fsdp_size != 4")
-    if int(stage_b.get("n_gpus_per_node", 4) or 4) != 4:
+    if int(stage_b.get("n_gpus_per_node", 0) or 0) != 4:
         failures.append("stage_b_1step.n_gpus_per_node != 4")
     if not bool(stage_b.get("nccl_ok", False)):
-        failures.append("stage_b_1step.nccl_ok is false")
+        failures.append("stage_b_1step.nccl_ok is false/missing")
     if not bool(stage_b.get("weight_sync_ok", False)):
-        failures.append("stage_b_1step.weight_sync_ok is false")
+        failures.append("stage_b_1step.weight_sync_ok is false/missing")
     if not bool(stage_b.get("ok", False)):
-        failures.append("stage_b_1step.ok is false")
+        failures.append("stage_b_1step.ok is false/missing")
+    kv_blocks = int(stage_b.get("kv_blocks", 0) or 0)
+    if kv_blocks <= 0:
+        failures.append("stage_b_1step.kv_blocks missing/non-positive")
+    stage_b_peak = _finite_num(stage_b.get("peak_vram_gib"))
+    if stage_b_peak is None or stage_b_peak <= 0:
+        failures.append("stage_b_1step.peak_vram_gib missing/non-positive")
+    elif stage_b_peak > max_vram_gib:
+        failures.append(f"stage_b_1step.peak_vram_gib={stage_b_peak:.2f} > {max_vram_gib}")
 
     steps = int(gate10.get("steps", 0) or 0)
-    n_gpus = int(gate10.get("n_gpus", 4) or 4)
+    n_gpus = int(gate10.get("n_gpus", 0) or 0)
     wall_seconds = float(gate10.get("wall_seconds", 0.0) or 0.0)
     batch = gate10.get("batch", [16, 8])
-    peak_vram = float(gate10.get("peak_vram_gib", float("inf")))
+    peak_vram = _finite_num(gate10.get("peak_vram_gib"))
     if steps != MAX_STEPS:
         failures.append(f"step_time_gate.steps={steps} != {MAX_STEPS}")
     if steps > MAX_STEPS:
         failures.append("step_time_gate launches more than the 10-step gate (80-step is forbidden)")
+    if n_gpus != 4:
+        failures.append(f"step_time_gate.n_gpus={n_gpus} != 4")
     if list(batch) != [16, 8]:
         failures.append(f"step_time_gate.batch={batch} != [16, 8]")
     if wall_seconds <= 0:
@@ -88,17 +105,20 @@ def check_autodl_gates(
         failures.append(f"gpu_hours_per_step={gpu_hours_per_step:.4f} > {max_gpu_hours_per_step}")
     if gpu_hours > max_total_gpu_hours:
         failures.append(f"total_gpu_hours={gpu_hours:.4f} > {max_total_gpu_hours}")
-    if peak_vram > max_vram_gib:
+    if peak_vram is None or peak_vram <= 0:
+        failures.append("step_time_gate.peak_vram_gib missing/non-positive")
+    elif peak_vram > max_vram_gib:
         failures.append(f"peak_vram_gib={peak_vram:.2f} > {max_vram_gib}")
-    stage_b_peak = stage_b.get("peak_vram_gib")
-    if stage_b_peak is not None and float(stage_b_peak) > max_vram_gib:
-        failures.append(f"stage_b_1step.peak_vram_gib={float(stage_b_peak):.2f} > {max_vram_gib}")
-    staleness = gate10.get("staleness_age")
-    kl0 = gate10.get("kl_0")
-    if staleness is None or not isinstance(staleness, (int, float)):
+    staleness = _finite_num(gate10.get("staleness_age"))
+    kl0 = _finite_num(gate10.get("kl_0"))
+    if staleness is None:
         failures.append("step_time_gate.staleness_age missing/non-numeric")
-    if kl0 is None or not isinstance(kl0, (int, float)):
+    elif not (8.0 <= staleness <= 14.0):
+        failures.append(f"step_time_gate.staleness_age={staleness:.3f} outside locked [8,14]")
+    if kl0 is None:
         failures.append("step_time_gate.kl_0 missing/non-numeric")
+    elif kl0 <= 0.0:
+        failures.append(f"step_time_gate.kl_0={kl0!r} must be > 0")
 
     return {
         "passed": not failures,
@@ -165,12 +185,15 @@ def assemble_autodl_report(
     step_wall_secs: float,
     peak_vram_gib: float,
     kv_blocks: int,
+    stage_b_metrics: dict[str, Any] | None = None,
+    step_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble ``out_dir/autodl_report.json`` after successful Stage B main_ppo.
+    """Assemble ``out_dir/autodl_report.json`` from measured Stage B evidence.
 
-    Produces the report consumed by ``check_autodl_gates()`` from the composed
-    config, measured wall time / peak VRAM / KV blocks, and runtime actor
-    telemetry (``_runtime_evidence/actor_metrics.jsonl``) when present.
+    Never hardcodes NCCL/weight-sync success and never coerces missing
+    staleness/kl_0/kv_blocks to 0.0.  Missing telemetry stays missing (and the
+    gate fails closed); ``stage_b_metrics``/``step_metrics`` let the runner use
+    separate 1-step and 10-step evidence directories instead of mixing streams.
     """
     from gate5b.evidence_collector import collect_runtime_evidence
 
@@ -179,67 +202,89 @@ def assemble_autodl_report(
     cfg = _as_mapping(composed_cfg)
     runtime = collect_runtime_evidence(out_path)
     actor_metrics = runtime["actor_metrics"]
+    stage_metrics = dict(stage_b_metrics or (actor_metrics[0] if actor_metrics else {}) or {})
+    final_metrics = dict(step_metrics or (actor_metrics[-1] if actor_metrics else {}) or {})
 
-    fsdp_size = int(_safe_float(_nested_get(cfg, "actor_rollout_ref.actor.fsdp_config.fsdp_size", 4), 4))
-    n_gpus_per_node = int(_safe_float(_nested_get(cfg, "trainer.n_gpus_per_node", 4), 4))
+    fsdp_size = int(_safe_float(_nested_get(cfg, "actor_rollout_ref.actor.fsdp_config.fsdp_size", 0), 0))
+    n_gpus_per_node = int(_safe_float(_nested_get(cfg, "trainer.n_gpus_per_node", 0), 0))
     nnodes = int(_safe_float(_nested_get(cfg, "trainer.nnodes", 1), 1))
-    train_batch_size = int(_safe_float(_nested_get(cfg, "data.train_batch_size", 16), 16))
-    rollout_n = int(_safe_float(_nested_get(cfg, "actor_rollout_ref.rollout.n", 8), 8))
-    steps = int(_safe_float(_nested_get(cfg, "trainer.total_training_steps", MAX_STEPS), MAX_STEPS))
+    train_batch_size = int(_safe_float(_nested_get(cfg, "data.train_batch_size", 0), 0))
+    rollout_n = int(_safe_float(_nested_get(cfg, "actor_rollout_ref.rollout.n", 0), 0))
+    steps = int(_safe_float(_nested_get(cfg, "trainer.total_training_steps", 0), 0))
 
-    staleness_age: Any = None
-    kl_0: Any = None
+    def _metric_float(source: dict[str, Any], *keys: str) -> float | None:
+        for key in keys:
+            if key in source and source[key] is not None:
+                value = _safe_float(source[key], float("nan"))
+                if math.isfinite(value):
+                    return value
+        return None
+
     env_staleness = os.environ.get("GATE5B_STALENESS_AGE")
     env_kl0 = os.environ.get("GATE5B_KL_0")
-    if env_staleness not in (None, ""):
-        staleness_age = _safe_float(env_staleness, 0.0)
-    if env_kl0 not in (None, ""):
-        kl_0 = _safe_float(env_kl0, 0.0)
-    if actor_metrics:
-        latest = actor_metrics[-1]
-        if staleness_age is None:
-            if "staleness_age" in latest:
-                staleness_age = _safe_float(latest["staleness_age"], 0.0)
-            else:
-                staleness_age = 0.0
-        if kl_0 is None:
-            first = actor_metrics[0]
-            if "kl_0" in first:
-                kl_0 = _safe_float(first["kl_0"], 0.0)
-            elif "d_kl_ps_q" in first:
-                kl_0 = _safe_float(first["d_kl_ps_q"], 0.0)
-            else:
-                kl_0 = 0.0
-    if staleness_age is None:
-        staleness_age = 0.0
-    if kl_0 is None:
-        kl_0 = 0.0
+    staleness_age = (
+        _safe_float(env_staleness, float("nan"))
+        if env_staleness not in (None, "")
+        else _metric_float(final_metrics, "staleness_age")
+    )
+    kl_0 = (
+        _safe_float(env_kl0, float("nan"))
+        if env_kl0 not in (None, "")
+        else _metric_float(stage_metrics, "kl_0", "d_kl_ps_q")
+    )
+    if staleness_age is not None and not math.isfinite(float(staleness_age)):
+        staleness_age = None
+    if kl_0 is not None and not math.isfinite(float(kl_0)):
+        kl_0 = None
 
     peak_vram = _safe_float(peak_vram_gib, 0.0)
+    if peak_vram <= 0:
+        measured_peak = _metric_float(final_metrics, "peak_vram_gib") or _metric_float(stage_metrics, "peak_vram_gib")
+        if measured_peak is not None:
+            peak_vram = float(measured_peak)
+    effective_kv_blocks = int(kv_blocks or 0)
+    if effective_kv_blocks <= 0:
+        measured_blocks = _metric_float(stage_metrics, "kv_blocks") or _metric_float(final_metrics, "kv_blocks")
+        if measured_blocks is not None:
+            effective_kv_blocks = int(measured_blocks)
+    nccl_ok = bool(stage_metrics.get("nccl_ok", False))
+    weight_sync_ok = bool(stage_metrics.get("weight_sync_ok", False))
+    stage_b_ok = bool(
+        fsdp_size == 4
+        and n_gpus_per_node == 4
+        and nccl_ok
+        and weight_sync_ok
+        and effective_kv_blocks > 0
+        and peak_vram > 0
+        and peak_vram <= MAX_VRAM_GIB
+    )
+
     git_prov = collect_git_provenance()
     report: dict[str, Any] = {
-        "schema": "gate5b_autodl_report_v1",
+        "schema": "gate5b_autodl_report_v2",
         "git_head": git_prov["git_head"],
         "git_head_short": git_prov["git_head_short"],
         "git_dirty": git_prov["git_dirty"],
         "git_error": git_prov["git_error"],
         "stage_b_1step": {
-            "ok": True,
+            "ok": bool(stage_b_ok),
             "fsdp_size": fsdp_size,
             "n_gpus_per_node": n_gpus_per_node,
-            "nccl_ok": True,
-            "weight_sync_ok": True,
-            "kv_blocks": int(kv_blocks or 0),
-            "peak_vram_gib": peak_vram,
+            "nccl_ok": bool(nccl_ok),
+            "weight_sync_ok": bool(weight_sync_ok),
+            "kv_blocks": int(effective_kv_blocks),
+            "peak_vram_gib": float(peak_vram),
+            "telemetry_present": bool(stage_metrics),
         },
         "step_time_gate": {
             "steps": steps,
             "n_gpus": n_gpus_per_node * max(1, nnodes),
             "batch": [train_batch_size, rollout_n],
             "wall_seconds": _safe_float(step_wall_secs, 0.0),
-            "peak_vram_gib": peak_vram,
-            "staleness_age": _safe_float(staleness_age, 0.0),
-            "kl_0": _safe_float(kl_0, 0.0),
+            "peak_vram_gib": float(peak_vram),
+            "staleness_age": (float(staleness_age) if staleness_age is not None else None),
+            "kl_0": (float(kl_0) if kl_0 is not None else None),
+            "telemetry_present": bool(final_metrics),
         },
         "runtime_evidence_dir": runtime["evidence_dir"],
         "counts": {
@@ -277,6 +322,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--verl-dir", default=None)
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "runs" / "gate5b_autodl"))
     ap.add_argument("--model-path", default=None, help="Override base model path")
+    ap.add_argument(
+        "--arm-preset",
+        default=None,
+        help="Select gate5b.arm_presets entry (arm2b|arm1|arm2a)",
+    )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(
         "--evaluate-only",
@@ -323,8 +373,26 @@ def main(argv: list[str] | None = None) -> int:
     ov_10["data.train_files"] = prompt_info["path"]
     ov_10["data.val_files"] = prompt_info["path"]
     ov_10["actor_rollout_ref.model.path"] = model_path
-    cfg_1step_path = compose_verl_config(verl_dir, args.config, out_dir, ov_1, config_name="composed_1step", model_path=model_path)
-    cfg_10step_path = compose_verl_config(verl_dir, args.config, out_dir, ov_10, config_name="composed_10step", model_path=model_path)
+    stage_b_dir = out_dir / "1step"
+    step_dir = out_dir / "10step"
+    cfg_1step_path = compose_verl_config(
+        verl_dir,
+        args.config,
+        stage_b_dir,
+        ov_1,
+        config_name="composed_1step",
+        model_path=model_path,
+        arm_preset=args.arm_preset,
+    )
+    cfg_10step_path = compose_verl_config(
+        verl_dir,
+        args.config,
+        step_dir,
+        ov_10,
+        config_name="composed_10step",
+        model_path=model_path,
+        arm_preset=args.arm_preset,
+    )
     cmd_1step = build_main_ppo_cmd(cfg_1step_path)
     cmd_10step = build_main_ppo_cmd(cfg_10step_path)
     meta: dict[str, Any] = {
@@ -353,17 +421,22 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(meta, ensure_ascii=False, indent=2))
         return 0
 
-    env = subprocess_env(verl_dir)
+    from gate5b.evidence_collector import collect_runtime_evidence, reset_runtime_evidence
+
+    reset_runtime_evidence(stage_b_dir)
+    env1 = subprocess_env(verl_dir, composed_config=cfg_1step_path)
     t1 = time.perf_counter()
-    proc1 = subprocess.run(cmd_1step, cwd=str(REPO_ROOT), env=env)
+    proc1 = subprocess.run(cmd_1step, cwd=str(REPO_ROOT), env=env1)
     meta["returncode_1step"] = proc1.returncode
     meta["wall_seconds_1step"] = time.perf_counter() - t1
     if proc1.returncode != 0:
         meta["status"] = "stage_b_1step_failed"
         write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_autodl"})
         return proc1.returncode
+    reset_runtime_evidence(step_dir)
+    env10 = subprocess_env(verl_dir, composed_config=cfg_10step_path)
     t10 = time.perf_counter()
-    proc10 = subprocess.run(cmd_10step, cwd=str(REPO_ROOT), env=env)
+    proc10 = subprocess.run(cmd_10step, cwd=str(REPO_ROOT), env=env10)
     meta["returncode_10step"] = proc10.returncode
     wall_10 = time.perf_counter() - t10
     meta["wall_seconds_10step"] = wall_10
@@ -371,25 +444,28 @@ def main(argv: list[str] | None = None) -> int:
         meta["status"] = "step_time_gate_failed"
         write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_autodl"})
         return proc10.returncode
-    from gate5b.evidence_collector import collect_runtime_evidence
-
-    runtime_ev = collect_runtime_evidence(out_dir)
+    stage_b_ev = collect_runtime_evidence(stage_b_dir)
+    step_ev = collect_runtime_evidence(step_dir)
+    stage_b_metrics = dict(stage_b_ev["actor_metrics"][0]) if stage_b_ev["actor_metrics"] else {}
+    step_metrics = dict(step_ev["actor_metrics"][-1]) if step_ev["actor_metrics"] else {}
     peak_from_metrics = [
         _safe_float(m.get("peak_vram_gib", 0.0), 0.0)
-        for m in runtime_ev["actor_metrics"]
+        for m in (stage_b_ev["actor_metrics"] + step_ev["actor_metrics"])
         if isinstance(m, dict)
     ]
     peak_vram = max(peak_from_metrics) if peak_from_metrics else 0.0
     if os.environ.get("GATE5B_PEAK_VRAM_GIB") not in (None, ""):
         peak_vram = _safe_float(os.environ["GATE5B_PEAK_VRAM_GIB"], peak_vram)
     kv_blocks = int(_safe_float(os.environ.get("GATE5B_KV_BLOCKS", "0"), 0.0))
-    # P0-1 producer: always assemble report.json right after main_ppo exits 0 before gate check.
+    # P0-1 producer: assemble report from separate 1-step/10-step evidence dirs.
     report = assemble_autodl_report(
         out_dir,
         composed_cfg=cfg_10step_path,
         step_wall_secs=wall_10,
         peak_vram_gib=peak_vram,
         kv_blocks=kv_blocks,
+        stage_b_metrics=stage_b_metrics,
+        step_metrics=step_metrics,
     )
     report_path = out_dir / "autodl_report.json"
     meta["report_path"] = str(report_path)

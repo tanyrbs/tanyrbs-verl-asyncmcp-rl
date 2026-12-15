@@ -278,6 +278,10 @@ def build_tool_missing_candidate(row: Mapping[str, Any], *, seed: int = BOUNDARY
         "dropped_tool_count": len(missing_tools),
         "tool_name_source": source,
         "offered_tool_count": offered_num_tools,
+        # When frozen CSV carries no tool name list, the environment adapter
+        # selects and removes a real mutating tool from list_tools() at
+        # runtime; the heuristic name above is provenance only.
+        "missing_tool_selector": "first_mutating_tool",
     }
     return {
         "scenario": str(row.get("scenario", "")),

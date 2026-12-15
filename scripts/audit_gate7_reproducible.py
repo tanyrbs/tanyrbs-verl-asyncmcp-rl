@@ -440,13 +440,44 @@ def compute_table_tool_overlap(
 # ---------------------------------------------------------------------------
 
 
-def _strict_clean_task_ids(detail: Mapping[str, Any]) -> tuple[set[int], set[int]]:
-    """Return (strict_clean_ids, excluded_ids) from one awm_clean detail."""
+def _task_text_lookup(
+    train_rows: Sequence[Mapping[str, Any]],
+    unseen_rows: Sequence[Mapping[str, Any]],
+) -> dict[tuple[str, int], str]:
+    lookup: dict[tuple[str, int], str] = {}
+    for row in list(train_rows) + list(unseen_rows):
+        try:
+            idx = int(row.get("task_idx"))
+        except (TypeError, ValueError):
+            continue
+        lookup[(str(row.get("scenario", "")), idx)] = str(row.get("task", row.get("task_text", "")) or "")
+    return lookup
+
+
+def _strict_clean_task_ids(
+    detail: Mapping[str, Any],
+    *,
+    text_by_pair: Mapping[tuple[str, int], str] | None = None,
+) -> tuple[set[int], set[int]]:
+    """Return (strict_clean_ids, excluded_ids) from one awm_clean detail.
+
+    The old ``awm_clean_1000.json`` predates the malformed-short-task
+    partition, so clean task IDs are rechecked against frozen task text when
+    available and moved into the malformed exclusion set.
+    """
+    scenario = str(detail.get("scenario", ""))
     clean = {int(x) for x in (detail.get("clean_tasks") or [])}
+    detected_malformed: set[int] = set()
+    if text_by_pair:
+        for idx in clean:
+            text = text_by_pair.get((scenario, idx))
+            if text is not None and len(str(text).strip()) < 20:
+                detected_malformed.add(idx)
     excluded = (
         {int(x) for x in (detail.get("null_action_fp_tasks") or [])}
         | {int(x) for x in (detail.get("verifier_error_tasks") or [])}
         | {int(x) for x in (detail.get("malformed_short_task_tasks") or [])}
+        | detected_malformed
     )
     return clean - excluded, excluded
 
@@ -482,17 +513,30 @@ def compute_cleaning_repro(
     clean_duplicate_removed = 0
     clean_conflicts: list[list[Any]] = []
 
+    text_by_pair = _task_text_lookup(train_rows, unseen_rows)
+    detected_malformed_pairs: list[tuple[str, int]] = []
+    repro_totals = {"clean": 0, "null_action_fp": 0, "verifier_errors": 0, "malformed": 0}
     for sc, d in sorted(detail_by_scenario.items()):
+        raw_clean_list = [int(x) for x in (d.get("clean_tasks") or [])]
+        existing_malformed = [int(x) for x in (d.get("malformed_short_task_tasks") or [])]
+        detected_malformed = sorted(
+            idx
+            for idx in set(raw_clean_list)
+            if (text := text_by_pair.get((sc, idx))) is not None and len(str(text).strip()) < 20
+        )
+        for idx in detected_malformed:
+            detected_malformed_pairs.append((sc, idx))
         lists = {
-            k: [int(x) for x in (d.get(k) or [])]
-            for k in (
-                "clean_tasks",
-                "null_action_fp_tasks",
-                "verifier_error_tasks",
-                "malformed_short_task_tasks",
-            )
+            "clean_tasks": [idx for idx in raw_clean_list if idx not in set(detected_malformed)],
+            "null_action_fp_tasks": [int(x) for x in (d.get("null_action_fp_tasks") or [])],
+            "verifier_error_tasks": [int(x) for x in (d.get("verifier_error_tasks") or [])],
+            "malformed_short_task_tasks": sorted(set(existing_malformed) | set(detected_malformed)),
         }
         raw_count = sum(len(v) for v in lists.values())
+        repro_totals["clean"] += len(lists["clean_tasks"])
+        repro_totals["null_action_fp"] += len(lists["null_action_fp_tasks"])
+        repro_totals["verifier_errors"] += len(lists["verifier_error_tasks"])
+        repro_totals["malformed"] += len(lists["malformed_short_task_tasks"])
         raw_list_total += raw_count
         raw_clean_records += len(lists["clean_tasks"])
         all_ids = set()
@@ -585,6 +629,31 @@ def compute_cleaning_repro(
         "raw_task_records": raw_list_total,
         "raw_task_records_summary_stage2_tasks_checked": summary_raw_checked,
         "raw_task_records_match_summary": raw_list_total == summary_raw_checked,
+        "null_action_fp_count": int(repro_totals["null_action_fp"]),
+        "null_action_fp_summary_stage2": int(summary.get("stage2_null_action_fp", 0) or 0),
+        "verifier_error_count": int(repro_totals["verifier_errors"]),
+        "verifier_errors_summary_stage2": int(summary.get("stage2_verifier_errors", 0) or 0),
+        "malformed_short_task_count": int(repro_totals["malformed"]),
+        "malformed_clean_tasks_excluded_from_clean": [
+            {"scenario": sc, "task_idx": idx, "reason": "task_text_shorter_than_20_chars"}
+            for sc, idx in sorted(detected_malformed_pairs)
+        ],
+        "partition_accounting": {
+            "unique_clean_tasks": len(unique_clean_strict_pairs),
+            "null_action_fp": int(repro_totals["null_action_fp"]),
+            "verifier_errors": int(repro_totals["verifier_errors"]),
+            "malformed_short_tasks": int(repro_totals["malformed"]),
+            "sum": len(unique_clean_strict_pairs)
+            + int(repro_totals["null_action_fp"])
+            + int(repro_totals["verifier_errors"])
+            + int(repro_totals["malformed"]),
+            "expected_unique_total": len(unique_total_pairs),
+            "consistent": len(unique_clean_strict_pairs)
+            + int(repro_totals["null_action_fp"])
+            + int(repro_totals["verifier_errors"])
+            + int(repro_totals["malformed"])
+            == len(unique_total_pairs),
+        },
         "deduplicated_unique_total_tasks": len(unique_total_pairs),
         "verifier_duplicate_extras": raw_list_total - len(unique_total_pairs),
         "environments_with_duplicate_verifiers": sorted(duplicate_env_details.keys()),
@@ -634,9 +703,10 @@ def compute_prefix_sampling_repro(
     details = clean_payload.get("details")
     s1 = {str(d.get("scenario")): d for d in details if isinstance(d, Mapping) and d.get("stage1_pass")}
     unseen_envs = sorted({str(r.get("scenario", "")) for r in unseen_rows})
+    text_by_pair = _task_text_lookup(train_rows, unseen_rows)
     strict_clean_by_env: dict[str, set[int]] = {}
     for sc in unseen_envs:
-        strict, _ = _strict_clean_task_ids(s1.get(sc, {}))
+        strict, _ = _strict_clean_task_ids(s1.get(sc, {}), text_by_pair=text_by_pair)
         strict_clean_by_env[sc] = strict
 
     expected_pairs: set[tuple[str, int]] = set()
@@ -856,9 +926,15 @@ def run_audit(
         "raw_task_records_8159": cleaning["raw_task_records"] == 8159,
         "duplicate_verifier_envs_8": cleaning["environments_with_duplicate_verifiers"]
         == EXPECTED_DUPLICATE_VERIFIER_ENVS,
-        "unique_clean_6761": cleaning["unique_clean_tasks"] == 6761,
-        "split_6105_656": cleaning["split"]["train"]["unique_clean_tasks"] == 6105
+        "null_action_fp_1387": cleaning["null_action_fp_count"] == 1387
+        and cleaning["null_action_fp_summary_stage2"] == 1387,
+        "verifier_errors_2": cleaning["verifier_error_count"] == 2
+        and cleaning["verifier_errors_summary_stage2"] == 2,
+        "malformed_short_tasks_1": cleaning["malformed_short_task_count"] == 1,
+        "unique_clean_6760_excludes_malformed": cleaning["unique_clean_tasks"] == 6760,
+        "split_6104_656": cleaning["split"]["train"]["unique_clean_tasks"] == 6104
         and cleaning["split"]["unseen"]["unique_clean_tasks"] == 656,
+        "partition_accounting_consistent": cleaning["partition_accounting"]["consistent"] is True,
         "quarantine_6107_to_6104": cleaning["runtime_quarantine"]["input_rows"] == 6107
         and cleaning["runtime_quarantine"]["effective_clean_rows"] == 6104
         and cleaning["runtime_quarantine"]["quarantined_count"] == 3,
@@ -973,7 +1049,10 @@ def run_audit(
             "raw_task_records": cleaning["raw_task_records"],
             "deduplicated_unique_total_tasks": cleaning["deduplicated_unique_total_tasks"],
             "unique_clean_tasks": cleaning["unique_clean_tasks"],
-            "train_clean_6105": cleaning["split"]["train"]["unique_clean_tasks"],
+            "null_action_fp": cleaning["null_action_fp_count"],
+            "verifier_errors": cleaning["verifier_error_count"],
+            "malformed_short_tasks": cleaning["malformed_short_task_count"],
+            "train_clean_6104": cleaning["split"]["train"]["unique_clean_tasks"],
             "unseen_clean_656": cleaning["split"]["unseen"]["unique_clean_tasks"],
             "quarantine_6107_to_6104": [
                 cleaning["runtime_quarantine"]["input_rows"],

@@ -676,10 +676,17 @@ def mount_support_guarded_kl(
         from verl.utils.tensor.padding import no_padding_2_padding
         from verl.trainer.ppo.core_algos import agg_loss
         from verl.utils.logger.metric import AggregationType, Metric
-    except Exception:
-        # 0-GPU unit-test fallback without verl runtime: attach mode tag only.
+    except Exception as exc:  # noqa: BLE001
+        # Never silently disable the KL term in production.  Only an explicit
+        # test-only switch may use the tag-only fallback.
+        if os.environ.get("GATE5B_ALLOW_TEST_FALLBACK") != "1":
+            raise RuntimeError(
+                "gate5b fail-closed: mount_support_guarded_kl cannot import verl internals "
+                f"({type(exc).__name__}: {exc}); refusing to silently skip KL"
+            ) from exc
         metrics["actor/gate5b_loss_mode"] = mode
         metrics["actor/gate5b_l_norm"] = l_norm_val
+        metrics["actor/gate5b_loss_skipped_test_fallback"] = 1.0
         return pg_loss, metrics
 
     response_mask = data.select("response_mask").to_padded_tensor()["response_mask"].to(bool)

@@ -11,6 +11,7 @@ tool_records, verifier_invoked, error_classifier_version, ...).
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import json
@@ -49,6 +50,24 @@ SYSTEM_PROMPT = (
 )
 
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+DYNAMIC_PROMPT_TOKEN_CAP = 3840
+MUTATING_TOOL_HINTS = (
+    "update",
+    "delete",
+    "create",
+    "insert",
+    "remove",
+    "modify",
+    "set",
+    "write",
+    "add",
+    "complete",
+    "cancel",
+    "schedule",
+    "book",
+    "transfer",
+    "pay",
+)
 
 
 def normalize_tool_schemas(tools: Any) -> list[dict[str, Any]]:
@@ -255,10 +274,21 @@ class AWMMCPAgentLoop(_Base):
         else:
             cfg_turns = None
             cfg_parallel = None
-        self.max_assistant_turns = int(max_assistant_turns or cfg_turns or 6)
+        self.max_assistant_turns = int(max_assistant_turns or cfg_turns or 8)
         self.max_parallel_calls = int(max_parallel_calls or cfg_parallel or 1)
         self.prompt_length = int(_cfg_get(rollout_cfg, "prompt_length", 2048) or 2048)
         self.response_length = int(_cfg_get(rollout_cfg, "response_length", 2048) or 2048)
+        self.prompt_token_cap = int(
+            _cfg_get(rollout_cfg, "dynamic_prompt_token_cap", DYNAMIC_PROMPT_TOKEN_CAP)
+            or DYNAMIC_PROMPT_TOKEN_CAP
+        )
+        self._last_prompt_compaction = {
+            "prompt_token_cap": self.prompt_token_cap,
+            "original_prompt_tokens": 0,
+            "prompt_token_count": 0,
+            "compaction_applied": False,
+            "prompt_overflow": False,
+        }
         self.env_client_factory = env_client_factory or AWMEnvClient
         self.generator = generator
         self.shm_root = shm_root
@@ -333,11 +363,45 @@ class AWMMCPAgentLoop(_Base):
                 return False
         return True
 
-    def _render_messages_text(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+    def _count_prompt_tokens(self, text: str) -> int:
+        tok = self.tokenizer
+        if tok is not None:
+            enc = getattr(tok, "encode", None)
+            if callable(enc):
+                try:
+                    return len(enc(text, add_special_tokens=False))
+                except Exception:  # noqa: BLE001
+                    pass
+        return len(self._encode_text(text))
+
+    @staticmethod
+    def _strip_schema_descriptions(value: Any) -> Any:
+        if isinstance(value, dict):
+            out: dict[str, Any] = {}
+            for key, item in value.items():
+                if key in {"description", "title", "examples", "additionalProperties", "$schema"}:
+                    continue
+                out[key] = AWMMCPAgentLoop._strip_schema_descriptions(item)
+            return out
+        if isinstance(value, list):
+            return [AWMMCPAgentLoop._strip_schema_descriptions(v) for v in value]
+        return value
+
+    def _compact_tool_schemas(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        compacted: list[dict[str, Any]] = []
+        for tool in tools:
+            item = copy.deepcopy(tool)
+            fn = item.get("function") if isinstance(item, dict) else None
+            if isinstance(fn, dict):
+                fn["description"] = str(fn.get("description", "") or "")[:48]
+                if isinstance(fn.get("parameters"), dict):
+                    fn["parameters"] = self._strip_schema_descriptions(fn["parameters"])
+            compacted.append(item)
+        return compacted
+
+    def _render_once(
+        self, messages: list[dict[str, Any]], tool_list: list[dict[str, Any]]
     ) -> tuple[str, bool, str]:
-        """Render chat prompt with real tool schemas (HF template or deterministic Hermes)."""
-        tool_list = list(tools or [])
         tok = self.tokenizer
         if tok is not None:
             act = getattr(tok, "apply_chat_template", None)
@@ -352,23 +416,89 @@ class AWMMCPAgentLoop(_Base):
         injected = bool(tool_list) and self._tools_rendered_in_text(text, tool_list)
         return text, injected, "deterministic_hermes_fallback"
 
+    def _render_messages_text(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+    ) -> tuple[str, bool, str]:
+        """Render chat prompt with real tool schemas + dynamic token cap/compaction.
+
+        The policy declared in ``tool_schema_length_audit.json`` is enforced at
+        runtime: prompts above ``prompt_token_cap`` first get deterministic
+        Hermes schema compaction (strip descriptions / shrink tool descriptions)
+        and are re-measured.  If still over cap, fail closed instead of silent
+        truncation.
+        """
+        original_tools = list(tools or [])
+        text, injected, renderer = self._render_once(messages, original_tools)
+        original_tokens = self._count_prompt_tokens(text)
+        info: dict[str, Any] = {
+            "prompt_token_cap": int(self.prompt_token_cap),
+            "original_prompt_tokens": int(original_tokens),
+            "prompt_token_count": int(original_tokens),
+            "compaction_applied": False,
+            "prompt_overflow": False,
+        }
+        self._last_rendered_tools = original_tools
+        if original_tokens > self.prompt_token_cap and original_tools:
+            compacted = self._compact_tool_schemas(original_tools)
+            text2, injected2, renderer2 = self._render_once(messages, compacted)
+            compacted_tokens = self._count_prompt_tokens(text2)
+            info["compaction_applied"] = True
+            info["compacted_prompt_tokens"] = int(compacted_tokens)
+            info["prompt_token_count"] = int(compacted_tokens)
+            if compacted_tokens <= self.prompt_token_cap:
+                self._last_prompt_compaction = info
+                self._last_rendered_tools = compacted
+                return text2, injected2, f"{renderer2}:schema_compacted"
+            info["prompt_overflow"] = True
+            self._last_prompt_compaction = info
+            raise RuntimeError(
+                "gate5b fail-closed: prompt length "
+                f"{compacted_tokens} exceeds dynamic_prompt_token_cap={self.prompt_token_cap} "
+                "even after deterministic Hermes schema compaction (no silent truncation)"
+            )
+        if original_tokens > self.prompt_token_cap:
+            info["prompt_overflow"] = True
+            self._last_prompt_compaction = info
+            raise RuntimeError(
+                "gate5b fail-closed: prompt length "
+                f"{original_tokens} exceeds dynamic_prompt_token_cap={self.prompt_token_cap} "
+                "(no silent truncation)"
+            )
+        self._last_prompt_compaction = info
+        return text, injected, renderer
+
     def _encode_messages_fallback(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> list[int]:
         text, injected, renderer = self._render_messages_text(messages, tools)
         self._last_prompt_text = text
         self._last_tools_injected = bool(injected)
         self._last_prompt_renderer = renderer
-        return self._encode_text(text)
+        ids = self._encode_text(text)
+        if len(ids) > self.prompt_token_cap:
+            self._last_prompt_compaction["prompt_overflow"] = True
+            raise RuntimeError(
+                f"gate5b fail-closed: encoded prompt length {len(ids)} > cap {self.prompt_token_cap}"
+            )
+        return ids
 
     async def _build_initial_prompt(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[int]:
         if hasattr(self, "ct_build_initial_tokens"):
             try:
-                ids = await self.ct_build_initial_tokens(messages, tools=tools)
                 preview_text, rendered_ok, renderer = self._render_messages_text(messages, tools)
+                effective_tools = getattr(self, "_last_rendered_tools", tools)
+                ids = await self.ct_build_initial_tokens(messages, tools=effective_tools)
+                if len(ids) > self.prompt_token_cap:
+                    self._last_prompt_compaction["prompt_overflow"] = True
+                    raise RuntimeError(
+                        f"gate5b fail-closed: ct_build_initial_tokens length {len(ids)} > cap "
+                        f"{self.prompt_token_cap}"
+                    )
                 self._last_prompt_text = preview_text
-                self._last_tools_injected = bool(tools) and bool(rendered_ok)
+                self._last_tools_injected = bool(effective_tools) and bool(rendered_ok)
                 self._last_prompt_renderer = f"verl_ct_build_initial_tokens:{renderer}"
                 return [int(x) for x in ids]
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, RuntimeError) and "gate5b fail-closed" in str(exc):
+                    raise
                 logger.warning("ct_build_initial_tokens failed; using fallback tokenization", exc_info=True)
         return self._encode_messages_fallback(messages, tools)
 
@@ -634,24 +764,45 @@ class AWMMCPAgentLoop(_Base):
                 env = self.env_client_factory(**factory_kwargs)
             except TypeError:
                 env = self.env_client_factory()
-            reset_resp = env.reset(
-                scenario=str(scenario),
-                task_idx=int(task_idx),
-                boundary_mode=boundary_mode,
-                seed=seed,
+            boundary_spec = (
+                dict(extra_info.get("boundary_spec"))
+                if isinstance(extra_info.get("boundary_spec"), dict)
+                else {}
             )
+            try:
+                reset_resp = env.reset(
+                    scenario=str(scenario),
+                    task_idx=int(task_idx),
+                    boundary_mode=boundary_mode,
+                    seed=seed,
+                    boundary_spec=boundary_spec,
+                )
+            except TypeError:
+                reset_resp = env.reset(
+                    scenario=str(scenario),
+                    task_idx=int(task_idx),
+                    boundary_mode=boundary_mode,
+                    seed=seed,
+                )
             # Official OpenEnv protocol: reset() -> list_tools() schemas injected
-            # into the Hermes chat template.
+            # into the Hermes chat template.  A failed/empty list_tools is
+            # fail-closed except for the intentional tool_missing boundary.
             tools_schema: list[dict[str, Any]] = []
+            tools_error: str | None = None
             list_tools_fn = getattr(env, "list_tools", None)
             if callable(list_tools_fn):
                 try:
                     tools_schema = list(list_tools_fn() or [])
-                except Exception:  # noqa: BLE001
-                    logger.warning("env.list_tools() failed; using reset/extra_info tools", exc_info=True)
-                    tools_schema = []
+                except Exception as exc:  # noqa: BLE001
+                    tools_error = f"{type(exc).__name__}: {exc}"
+                    logger.warning("env.list_tools() failed", exc_info=True)
             if not tools_schema:
                 tools_schema = list(reset_resp.get("tools") or extra_info.get("tools") or [])
+            if not tools_schema and boundary_mode != "tool_missing":
+                raise RuntimeError(
+                    "gate5b fail-closed: list_tools/reset returned zero real AWM tool schemas"
+                    + (f" ({tools_error})" if tools_error else "")
+                )
             tools_schema = normalize_tool_schemas(tools_schema)
             tools_schema_count, tools_schema_sha256 = tool_schema_fingerprint(tools_schema)
             task_text = str(reset_resp.get("task") or "")
@@ -669,6 +820,8 @@ class AWMMCPAgentLoop(_Base):
             self._last_tools_injected = False
             self._last_prompt_renderer = ""
             prompt_ids = await self._build_initial_prompt(messages, tools_schema)
+            prompt_compaction = dict(self._last_prompt_compaction)
+            prompt_token_count = len(prompt_ids)
             rendered_prompt_text = str(self._last_prompt_text or "")
             tools_injected = bool(tools_schema_count > 0 and self._last_tools_injected)
             if tools_schema_count > 0 and not tools_injected:
@@ -922,6 +1075,30 @@ class AWMMCPAgentLoop(_Base):
                 if isinstance(verify_result.get("verify_result"), dict)
                 else (verify_result.get("verify_dump") if isinstance(verify_result.get("verify_dump"), dict) else {})
             )
+            arm0_messages: list[dict[str, Any]] = []
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                role = str(msg.get("role", "") or "")
+                content = str(msg.get("content", "") or "")
+                if role == "tool":
+                    content = f"<tool_response>{content}</tool_response>"
+                arm0_messages.append(
+                    {
+                        "role": role,
+                        "content": content,
+                        **(
+                            {"tool_call_id": msg.get("tool_call_id")}
+                            if msg.get("tool_call_id") is not None
+                            else {}
+                        ),
+                    }
+                )
+            effective_boundary_spec = (
+                dict(getattr(env, "boundary_spec", {}) or boundary_spec)
+                if boundary_mode != "normal"
+                else {}
+            )
             extra_fields: dict[str, Any] = {
                 "uid": uid,
                 "prompt_id": prompt_id,
@@ -938,11 +1115,15 @@ class AWMMCPAgentLoop(_Base):
                 "infra_5xx": bool(infra_flag),
                 "injected_5xx": bool(inject_5xx or extra_info.get("force_5xx", False)),
                 "boundary_mode": boundary_mode,
+                "boundary_spec": effective_boundary_spec,
                 "had_hallucinated_tool": had_halluc,
                 "tools_schema_count": int(tools_schema_count),
                 "tools_schema_sha256": str(tools_schema_sha256),
                 "tools_injected_into_chat_template": bool(tools_injected),
                 "rendered_prompt_preview": rendered_prompt_preview,
+                "prompt_compaction": prompt_compaction,
+                "messages": copy.deepcopy(messages),
+                "arm0_messages": arm0_messages,
                 "error_classifier_version": ERROR_CLASSIFIER_VERSION,
                 "gate5b_traj": trajectory_to_dict(traj),
                 "turn_scores": [],
@@ -972,6 +1153,7 @@ class AWMMCPAgentLoop(_Base):
                         "tool_calls_count": len(tool_records_payload),
                         "tool_records": tool_records_payload,
                         "gate5b_traj_present": isinstance(extra_fields.get("gate5b_traj"), dict),
+                        "gate5b_traj": extra_fields.get("gate5b_traj"),
                         "verifier_invoked": bool(verifier_invoked),
                         "infra_5xx": bool(infra_flag),
                         "injected_5xx": bool(inject_5xx or extra_info.get("force_5xx", False)),
@@ -980,6 +1162,10 @@ class AWMMCPAgentLoop(_Base):
                         "tools_schema_sha256": str(tools_schema_sha256),
                         "tools_injected_into_chat_template": bool(tools_injected),
                         "rendered_prompt_preview": rendered_prompt_preview,
+                        "prompt_compaction": prompt_compaction,
+                        "boundary_spec": effective_boundary_spec,
+                        "messages": copy.deepcopy(messages),
+                        "arm0_messages": arm0_messages,
                         "topk_check": topk_check_summary,
                         "error_classifier_version": ERROR_CLASSIFIER_VERSION,
                     }

@@ -5,20 +5,24 @@
     "duplicate_verifier_envs_8": true,
     "frozen_sha256_ok": true,
     "heldout_406_zero_train_overlap": true,
+    "malformed_short_tasks_1": true,
+    "null_action_fp_1387": true,
+    "partition_accounting_consistent": true,
     "prefix_rule_10x4_70x3_matches": true,
     "quarantine_6107_to_6104": true,
     "raw_task_records_8159": true,
-    "split_6105_656": true,
-    "unique_clean_6761": true,
+    "split_6104_656": true,
+    "unique_clean_6760_excludes_malformed": true,
     "unique_total_tasks_8150": true,
     "unseen_250_clean": true,
     "unused_heldout_clean_406": true,
+    "verifier_errors_2": true,
     "zero_overlap_all_checked_variants": true
   },
   "cleaning_repro": {
     "clean_environments": 815,
     "clean_task_duplicates_removed": 6,
-    "clean_tasks_before_exclusion_unique": 6764,
+    "clean_tasks_before_exclusion_unique": 6763,
     "clean_tasks_conflicting_with_fp_or_verifier_error_excluded": 3,
     "conflicting_clean_tasks": [
       {
@@ -184,9 +188,35 @@
         "in_verifier_error": true,
         "scenario": "q_a_knowledge_base_1",
         "task_idx": 1
+      },
+      {
+        "in_malformed_short": false,
+        "in_null_action_fp": false,
+        "in_verifier_error": false,
+        "scenario": "social_bookmarking_1",
+        "task_idx": 9
       }
     ],
-    "raw_clean_task_records": 6770,
+    "malformed_clean_tasks_excluded_from_clean": [
+      {
+        "reason": "task_text_shorter_than_20_chars",
+        "scenario": "social_bookmarking_1",
+        "task_idx": 9
+      }
+    ],
+    "malformed_short_task_count": 1,
+    "null_action_fp_count": 1387,
+    "null_action_fp_summary_stage2": 1387,
+    "partition_accounting": {
+      "consistent": true,
+      "expected_unique_total": 8150,
+      "malformed_short_tasks": 1,
+      "null_action_fp": 1387,
+      "sum": 8150,
+      "unique_clean_tasks": 6760,
+      "verifier_errors": 2
+    },
+    "raw_clean_task_records": 6769,
     "raw_clean_task_records_summary": 6770,
     "raw_task_records": 8159,
     "raw_task_records_match_summary": true,
@@ -242,15 +272,17 @@
       "clean_tasks_outside_frozen_815_envs": 0,
       "train": {
         "envs": 735,
-        "unique_clean_tasks": 6105
+        "unique_clean_tasks": 6104
       },
       "unseen": {
         "envs": 80,
         "unique_clean_tasks": 656
       }
     },
-    "unique_clean_tasks": 6761,
-    "verifier_duplicate_extras": 9
+    "unique_clean_tasks": 6760,
+    "verifier_duplicate_extras": 9,
+    "verifier_error_count": 2,
+    "verifier_errors_summary_stage2": 2
   },
   "frozen_integrity": {
     "expected_sha256_txt_sha256": "2fc5c792089a3a2952f25814c9a8dd7b7dd1ddba5cb9ae14e3cb7d870dcc41e8",
@@ -258,11 +290,11 @@
     "train_csv_sha256": "f590c2650e5dfb534837b29d9e0a07a4a8397e08df3bb74745700d51af158e89",
     "unseen_csv_sha256": "546c4634111a89181b02169341431c0e6d55e67eafd4510d40f3380f1b4f9cf8"
   },
-  "generated_at_utc": "2026-12-14T19:39:38Z",
+  "generated_at_utc": "2026-12-15T01:39:29Z",
   "git_dirty": true,
   "git_error": null,
-  "git_head": "116664217697aff8cbcb898beafeb3e3f5030091",
-  "git_head_short": "1166642",
+  "git_head": "b46731ab1b44f5d7f9f86b1b484adfb1c7bdad13",
+  "git_head_short": "b46731a",
   "inputs": {
     "awm_clean_1000_json": {
       "expected_sha256": "933be2920fd06c59d8a3225b43c2ba324583ca8ef27db7700c54ef8575dd3ca3",

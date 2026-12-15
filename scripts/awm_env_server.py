@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""DEC-008 compatible AWM OpenEnv HTTP server for Gate 5b Stage A/B.
+
+Wraps the official pinned ``OpenEnv@be4c714`` in-process ``AWMEnvironment``
+(``agent_world_model_env``) behind the JSON HTTP protocol expected by
+``gate5b.env_adapter.AWMEnvClient``:
+
+  POST /reset  /list_tools  /call_tool  /verify  /verify_and_close
+       /done   /close     GET /health
+
+Design rules (DEC-008 / gate5b_errcls_v1):
+- no hardcoded ``/content/work`` path: all state lives under ``--shm-root``;
+- structured HTTP 400/500 responses preserve application status (client maps
+  them to ``http_4xx`` / ``http_500_app``), only 502/503/504/transport failures
+  are ``infra_5xx``;
+- DB hashes and ``ever_mutated_db`` are computed from the real SQLite path when
+  the official environment exposes it;
+- ``tool_missing`` boundary candidates remove and block a real mutating tool
+  from the runtime schema (never accepts a synthetic/nonexistent name).
+"""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import os
+import shutil
+import sys
+import threading
+import traceback
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from gate5b.env_adapter import compute_db_hash  # noqa: E402
+from gate5b.p0_contracts import ERROR_CLASSIFIER_VERSION, make_shm_session_dir  # noqa: E402
+from gate5b.reward import classify_tool_error, parse_verify_outcome  # noqa: E402
+
+MUTATING_HINTS = (
+    "update",
+    "delete",
+    "create",
+    "insert",
+    "remove",
+    "modify",
+    "set",
+    "write",
+    "add",
+    "complete",
+    "cancel",
+    "schedule",
+    "book",
+    "transfer",
+    "pay",
+)
+
+
+def _dump(obj: Any) -> dict[str, Any]:
+    if isinstance(obj, dict):
+        return dict(obj)
+    if hasattr(obj, "model_dump"):
+        try:
+            return dict(obj.model_dump(exclude_none=True))
+        except Exception:  # noqa: BLE001
+            pass
+    out: dict[str, Any] = {}
+    for attr in ("result", "error", "reward_type", "reward", "tools", "verify_result", "success", "http_status"):
+        if hasattr(obj, attr):
+            out[attr] = getattr(obj, attr)
+    if not out:
+        try:
+            out = {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+        except TypeError:
+            out = {"result": str(obj)}
+    return out
+
+
+def _tool_to_schema(t: Any) -> dict[str, Any] | None:
+    if isinstance(t, dict):
+        if isinstance(t.get("function"), dict):
+            fn = t["function"]
+            name = str(fn.get("name", "") or "")
+            if not name:
+                return None
+            return {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": str(fn.get("description", "") or "")[:96],
+                    "parameters": fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}},
+                },
+            }
+        name = str(t.get("name", "") or "")
+        if not name:
+            return None
+        params = t.get("input_schema", t.get("parameters"))
+        return {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": str(t.get("description", "") or "")[:96],
+                "parameters": params if isinstance(params, dict) else {"type": "object", "properties": {}},
+            },
+        }
+    name = getattr(t, "name", None)
+    if not name:
+        return None
+    params = getattr(t, "input_schema", None)
+    return {
+        "type": "function",
+        "function": {
+            "name": str(name),
+            "description": str(getattr(t, "description", "") or "")[:96],
+            "parameters": params if isinstance(params, dict) else {"type": "object", "properties": {}},
+        },
+    }
+
+
+def _discover_db_path(env: Any) -> Path | None:
+    candidates: list[Any] = []
+    for attr in ("db_path", "database_path", "sqlite_path", "_db_path", "current_db_path"):
+        candidates.append(getattr(env, attr, None))
+    for holder_name in ("db_manager", "database_manager", "session", "state", "current_session"):
+        holder = getattr(env, holder_name, None)
+        if holder is None:
+            continue
+        for attr in ("db_path", "database_path", "sqlite_path", "path"):
+            candidates.append(getattr(holder, attr, None))
+    for raw in candidates:
+        if raw is None:
+            continue
+        try:
+            p = Path(raw)
+        except (TypeError, ValueError):
+            continue
+        if p.is_file():
+            return p
+    # Last-resort shallow scan of env __dict__.
+    try:
+        for value in vars(env).values():
+            if isinstance(value, (str, os.PathLike)) and str(value).endswith((".sqlite", ".db")):
+                p = Path(value)
+                if p.is_file():
+                    return p
+    except TypeError:
+        pass
+    return None
+
+
+class AWMServerState:
+    def __init__(self, *, openenv_dir: Path, awm_data_dir: Path, shm_root: Path) -> None:
+        for extra in (openenv_dir / "src", openenv_dir):
+            if extra.is_dir() and str(extra) not in sys.path:
+                sys.path.insert(0, str(extra))
+        from agent_world_model_env.server.awm_environment import AWMEnvironment  # type: ignore
+        from agent_world_model_env.server.data_loader import AWMDataLoader  # type: ignore
+
+        self.AWMEnvironment = AWMEnvironment
+        self.loader = AWMDataLoader(str(awm_data_dir))
+        self.openenv_dir = openenv_dir
+        self.awm_data_dir = awm_data_dir
+        self.shm_root = shm_root
+        self.shm_root.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.sessions: dict[str, dict[str, Any]] = {}
+        self.endpoint_counts: dict[str, int] = {}
+        self.error_classifier_version = ERROR_CLASSIFIER_VERSION
+
+    def _count(self, endpoint: str) -> None:
+        with self.lock:
+            self.endpoint_counts[endpoint] = self.endpoint_counts.get(endpoint, 0) + 1
+
+    def _new_env(self) -> Any:
+        return self.AWMEnvironment(data_loader=self.loader)
+
+    def _list_tools(self, env: Any) -> list[dict[str, Any]]:
+        from openenv.core.env_server.mcp_types import ListToolsAction  # type: ignore
+
+        obs = env.step(ListToolsAction())
+        dump = _dump(obs)
+        raw_tools = dump.get("tools") or []
+        schemas = []
+        for t in raw_tools:
+            schema = _tool_to_schema(t)
+            if schema is not None:
+                schemas.append(schema)
+        return schemas
+
+    def _reset(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        scenario = str(payload.get("scenario", "") or "")
+        task_idx = int(payload.get("task_idx", 0) or 0)
+        if not scenario:
+            return 400, {"error": "reset requires scenario"}
+        env = self._new_env()
+        session_id = f"sess_{uuid.uuid4().hex[:12]}"
+        session_dir = make_shm_session_dir(prefix="gate5b_awm_srv_", shm_root=self.shm_root)
+        try:
+            reset_kwargs: dict[str, Any] = {"scenario": scenario, "task_idx": task_idx}
+            try:
+                sig = inspect.signature(env.reset)
+                if "boundary_mode" in sig.parameters:
+                    reset_kwargs["boundary_mode"] = str(payload.get("boundary_mode", "normal") or "normal")
+                if "seed" in sig.parameters:
+                    reset_kwargs["seed"] = int(payload.get("seed", 0) or 0)
+            except (TypeError, ValueError):
+                pass
+            obs = env.reset(**reset_kwargs)
+            out = _dump(obs)
+            if out.get("error"):
+                raise RuntimeError(str(out["error"]))
+            tools = self._list_tools(env)
+            boundary_mode = str(payload.get("boundary_mode", "normal") or "normal")
+            boundary_spec = dict(payload.get("boundary_spec") or {})
+            blocked: list[str] = []
+            if boundary_mode == "tool_missing":
+                names = [str((t.get("function") or {}).get("name") or "") for t in tools]
+                requested = [str(x) for x in (boundary_spec.get("missing_tools") or [])]
+                actual = [n for n in requested if n in names]
+                if not actual:
+                    mutating = [n for n in names if any(h in n.lower() for h in MUTATING_HINTS)]
+                    pool = sorted(mutating or names)
+                    if pool:
+                        actual = [pool[0]]
+                blocked = actual
+                if blocked:
+                    boundary_spec["missing_tools"] = list(blocked)
+                    boundary_spec["runtime_applied_missing_tools"] = list(blocked)
+                    boundary_spec["tool_name_source"] = "runtime_real_schema_selector"
+                    tools = [
+                        t
+                        for t in tools
+                        if str((t.get("function") or {}).get("name") or "") not in set(blocked)
+                    ]
+            db_path = _discover_db_path(env)
+            init_hash = compute_db_hash(db_path) if db_path is not None else str(out.get("init_db_hash") or "NO_DB")
+            obs_nested = out.get("observation") if isinstance(out.get("observation"), dict) else {}
+            result_nested = out.get("result") if isinstance(out.get("result"), dict) else {}
+            task_text = str(
+                out.get("task")
+                or out.get("instruction")
+                or out.get("prompt")
+                or obs_nested.get("task")
+                or result_nested.get("task")
+                or ""
+            )
+            session = {
+                "session_id": session_id,
+                "env": env,
+                "session_dir": session_dir,
+                "db_path": db_path,
+                "scenario": scenario,
+                "task_idx": task_idx,
+                "boundary_mode": boundary_mode,
+                "boundary_spec": boundary_spec,
+                "blocked_tools": set(blocked),
+                "tools": tools,
+                "ever_mutated_db": False,
+                "had_hallucinated_tool": False,
+                "last_db_hash": init_hash,
+                "created_at": __import__("time").time(),
+            }
+            with self.lock:
+                self.sessions[session_id] = session
+            return 200, {
+                "session_id": session_id,
+                "task": task_text,
+                "tools": [],
+                "init_db_hash": init_hash,
+                "boundary_mode": boundary_mode,
+                "boundary_spec": boundary_spec,
+                "blocked_tools": blocked,
+                "sqlite_dir": str(session_dir),
+                "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+            }
+        except Exception as exc:  # noqa: BLE001
+            try:
+                env.close()
+            except Exception:  # noqa: BLE001
+                pass
+            shutil.rmtree(session_dir, ignore_errors=True)
+            return 500, {"error": f"official AWM reset failed: {type(exc).__name__}: {exc}"}
+
+    def _require_session(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        sid = str(payload.get("session_id", "") or "")
+        with self.lock:
+            return self.sessions.get(sid)
+
+    def _list_tools_endpoint(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        session = self._require_session(payload)
+        if session is None:
+            return 404, {"error": "unknown/closed session_id"}
+        return 200, {"tools": [json.loads(json.dumps(t)) for t in session["tools"]]}
+
+    def _call_tool(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        session = self._require_session(payload)
+        if session is None:
+            return 404, {"error": "unknown/closed session_id"}
+        from openenv.core.env_server.mcp_types import CallToolAction  # type: ignore
+
+        tool_name = str(payload.get("tool_name", "") or "")
+        arguments = dict(payload.get("arguments") or {})
+        turn_idx = int(payload.get("turn_idx", 0) or 0)
+        if tool_name in session["blocked_tools"]:
+            with self.lock:
+                session["had_hallucinated_tool"] = True
+            record = {
+                "turn_idx": turn_idx,
+                "tool_name": tool_name,
+                "reward_type": "tool_not_found",
+                "http_status": 404,
+                "db_hash_before": session["last_db_hash"],
+                "db_hash_after": session["last_db_hash"],
+                "error_msg": "tool removed by Track-B tool_missing boundary",
+            }
+            return 404, {
+                "obs_text": json.dumps({"error": "tool_not_found: tool unavailable under boundary condition"}),
+                "record": record,
+                "is_infra_5xx": False,
+                "query": "had_hallucinated_tool=true",
+            }
+        db_path = _discover_db_path(session["env"])
+        db_before = compute_db_hash(db_path) if db_path is not None else session["last_db_hash"]
+        try:
+            obs = session["env"].step(
+                CallToolAction(tool_name=tool_name, arguments=arguments)
+            )
+            dump = _dump(obs)
+        except Exception as exc:  # noqa: BLE001
+            db_after = compute_db_hash(db_path) if db_path is not None else db_before
+            record = {
+                "turn_idx": turn_idx,
+                "tool_name": tool_name,
+                "reward_type": "infra_5xx",
+                "http_status": 503,
+                "db_hash_before": db_before,
+                "db_hash_after": db_after,
+                "error_msg": f"official env.step failure: {type(exc).__name__}: {exc}"[:200],
+            }
+            with self.lock:
+                session["last_db_hash"] = db_after
+                if db_after != db_before:
+                    session["ever_mutated_db"] = True
+            return 503, {
+                "obs_text": json.dumps({"error": record["error_msg"]}),
+                "record": record,
+                "is_infra_5xx": True,
+            }
+        db_path = _discover_db_path(session["env"]) or db_path
+        db_after = compute_db_hash(db_path) if db_path is not None else str(dump.get("db_hash_after") or db_before)
+        error_msg = str(dump.get("error", "") or "")
+        reward_type = str(dump.get("reward_type", "ok") or "ok")
+        status_raw = dump.get("http_status")
+        try:
+            status_hint = int(status_raw) if status_raw is not None and not isinstance(status_raw, bool) else None
+        except (TypeError, ValueError):
+            status_hint = None
+        explicit_infra = bool(dump.get("is_infra_5xx", False))
+        norm_type, is_infra = classify_tool_error(
+            http_status=status_hint,
+            reward_type=reward_type,
+            is_infra_exception=explicit_infra,
+            error_msg=error_msg,
+        )
+        if norm_type == "tool_not_found":
+            http_status = 404
+        elif norm_type in ("invalid_args", "http_4xx"):
+            http_status = 400
+        elif norm_type == "http_404":
+            http_status = 404
+        elif norm_type == "http_500_app":
+            http_status = 500
+        elif is_infra:
+            http_status = 503
+        elif error_msg:
+            http_status = 400
+        else:
+            http_status = 200
+        with self.lock:
+            if db_after != db_before:
+                session["ever_mutated_db"] = True
+            if norm_type == "tool_not_found":
+                session["had_hallucinated_tool"] = True
+            session["last_db_hash"] = db_after
+        record = {
+            "turn_idx": turn_idx,
+            "tool_name": tool_name,
+            "reward_type": norm_type,
+            "http_status": http_status,
+            "db_hash_before": db_before,
+            "db_hash_after": db_after,
+            "error_msg": error_msg[:200],
+        }
+        result_payload = {
+            "obs_text": json.dumps(dump.get("result", dump), ensure_ascii=False, default=str)[:1200],
+            "record": record,
+            "is_infra_5xx": bool(is_infra),
+            "ever_mutated_db": bool(db_after != db_before),
+            "had_hallucinated_tool": norm_type == "tool_not_found",
+            "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+        }
+        return http_status, result_payload
+
+    def _verify(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        session = self._require_session(payload)
+        if session is None:
+            return 404, {"error": "unknown/closed session_id"}
+        from openenv.core.env_server.mcp_types import CallToolAction  # type: ignore
+
+        try:
+            obs = session["env"].step(
+                CallToolAction(
+                    tool_name="verify",
+                    arguments={
+                        "verifier_mode": payload.get("verifier_mode", "code"),
+                        "final_answer": payload.get("final_answer", ""),
+                    },
+                )
+            )
+            dump = _dump(obs)
+        except Exception as exc:  # noqa: BLE001
+            return 503, {
+                "r_task": 0.0,
+                "is_infra_5xx": True,
+                "failure_reason": "verifier_execution_error",
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+                "verify_dump": {"verify_result": {"result": "", "execution_status": "error"}},
+            }
+        vr = dump.get("verify_result") if isinstance(dump.get("verify_result"), dict) else {}
+        parsed = parse_verify_outcome(vr or dump, dump.get("verify_passed"))
+        exec_st = str(vr.get("execution_status", "success")).lower()
+        is_infra = bool(dump.get("is_infra_5xx", False)) or exec_st not in ("success", "ok", "") or bool(parsed.get("verifier_error"))
+        if is_infra:
+            r_task = 0.0
+        elif parsed.get("recognized") and parsed.get("passed") is not None:
+            r_task = 1.0 if parsed["passed"] else -1.0
+        else:
+            reward = dump.get("reward")
+            try:
+                reward_v = float(reward) if reward is not None else None
+            except (TypeError, ValueError):
+                reward_v = None
+            if reward_v is not None and reward_v >= 0.99:
+                r_task = 1.0
+            elif str(dump.get("reward_type", "")).lower() in {"complete", "success", "passed", "ok"}:
+                r_task = 1.0
+            else:
+                r_task = -1.0
+        return 200, {
+            "r_task": float(r_task),
+            "is_infra_5xx": bool(is_infra),
+            "ever_mutated_db": bool(dump.get("ever_mutated_db", session["ever_mutated_db"])),
+            "had_hallucinated_tool": bool(dump.get("had_hallucinated_tool", session["had_hallucinated_tool"])),
+            "verify_dump": dump,
+            "verifier_invoked": True,
+            "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+        }
+
+    def _close(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        sid = str(payload.get("session_id", "") or "")
+        keep = bool(payload.get("keep_session", False))
+        with self.lock:
+            session = self.sessions.pop(sid, None)
+        if session is None:
+            return 200, {"ok": True, "closed": True, "session_id": sid, "cleaned": False}
+        cleaned = False
+        try:
+            if not keep:
+                try:
+                    session["env"].close()
+                except Exception:  # noqa: BLE001
+                    pass
+                sdir = Path(session["session_dir"])
+                if sdir.exists():
+                    shutil.rmtree(sdir, ignore_errors=False)
+                    cleaned = True
+        finally:
+            if keep:
+                pass
+        return 200, {"ok": True, "closed": True, "session_id": sid, "cleaned": cleaned}
+
+    def handle(self, path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        path = path.rstrip("/") or "/"
+        if path != "/health":
+            self._count(path)
+        if path == "/health":
+            return 200, {
+                "ok": True,
+                "service": "gate5b_awm_env_server",
+                "openenv_dir": str(self.openenv_dir),
+                "awm_data_dir": str(self.awm_data_dir),
+                "active_sessions": len(self.sessions),
+                "endpoints": [
+                    "/reset",
+                    "/list_tools",
+                    "/call_tool",
+                    "/verify",
+                    "/verify_and_close",
+                    "/done",
+                    "/close",
+                    "/health",
+                ],
+                "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+            }
+        if path == "/reset":
+            return self._reset(payload)
+        if path == "/list_tools":
+            return self._list_tools_endpoint(payload)
+        if path == "/call_tool":
+            return self._call_tool(payload)
+        if path in ("/verify", "/verify_and_close"):
+            return self._verify(payload)
+        if path in ("/done", "/close"):
+            return self._close(payload)
+        return 404, {"error": f"unsupported endpoint: {path}"}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "Gate5bAWMEnvServer/2.0"
+
+    def log_message(self, fmt: str, *args: Any) -> None:  # quiet
+        return
+
+    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(int(status))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if path != "/health":
+            self._send_json(405, {"error": "use POST for AWM endpoints"})
+            return
+        state: AWMServerState = self.server.state  # type: ignore[attr-defined]
+        status, body = state.handle("/health", {})
+        self._send_json(status, body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:  # noqa: BLE001
+            self._send_json(400, {"error": "invalid JSON body"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "JSON body must be an object"})
+            return
+        state: AWMServerState = self.server.state  # type: ignore[attr-defined]
+        try:
+            status, body = state.handle(path, payload)
+        except Exception as exc:  # noqa: BLE001
+            status, body = 500, {
+                "error": f"server error: {type(exc).__name__}: {exc}",
+                "traceback": traceback.format_exc()[-800:],
+            }
+        self._send_json(status, body)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--openenv-dir", type=Path, default=Path("/content/OpenEnv"))
+    ap.add_argument("--awm-data-dir", type=Path, default=Path("/content/awm_data"))
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=18900)
+    ap.add_argument("--shm-root", type=Path, default=None, help="Session SQLite root (default GATE5B_SHM_DIR or /dev/shm)")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if not args.openenv_dir.is_dir():
+        print(f"ERROR: --openenv-dir not found: {args.openenv_dir}", file=sys.stderr)
+        return 2
+    if not args.awm_data_dir.is_dir():
+        print(f"ERROR: --awm-data-dir not found: {args.awm_data_dir}", file=sys.stderr)
+        return 2
+    shm_root = args.shm_root or Path(os.environ.get("GATE5B_SHM_DIR") or "/dev/shm")
+    if not shm_root.exists():
+        print(f"ERROR: shm root does not exist: {shm_root}", file=sys.stderr)
+        return 2
+    state = AWMServerState(
+        openenv_dir=args.openenv_dir,
+        awm_data_dir=args.awm_data_dir,
+        shm_root=shm_root,
+    )
+    server = ThreadingHTTPServer((args.host, int(args.port)), _Handler)
+    server.state = state  # type: ignore[attr-defined]
+    bound_host, bound_port = server.server_address[:2]
+    print(
+        json.dumps(
+            {
+                "event": "listening",
+                "url": f"http://{bound_host}:{bound_port}",
+                "host": bound_host,
+                "port": int(bound_port),
+                "openenv_dir": str(args.openenv_dir),
+                "awm_data_dir": str(args.awm_data_dir),
+                "shm_root": str(shm_root),
+                "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for sid, session in list(state.sessions.items()):
+            try:
+                state._close({"session_id": sid, "keep_session": False})
+            except Exception:  # noqa: BLE001
+                pass
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

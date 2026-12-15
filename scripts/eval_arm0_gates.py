@@ -301,6 +301,25 @@ def _extract_bfcl(raw: Mapping[str, Any], *, require_false_refusal: bool) -> dic
     return result
 
 
+def _validate_bfcl_provenance(raw: Mapping[str, Any], label: str) -> list[str]:
+    """Require BFCL Path B protocol / >=3-run mean / source command provenance."""
+    errors: list[str] = []
+    prov = raw.get("provenance") if isinstance(raw.get("provenance"), Mapping) else {}
+    protocol = raw.get("protocol", prov.get("protocol"))
+    if not isinstance(protocol, str) or "path_b" not in protocol.lower() or "bfcl" not in protocol.lower():
+        errors.append(
+            f"{label} provenance missing locked BFCL v4 Path B protocol "
+            f"(got protocol={protocol!r})"
+        )
+    runs = raw.get("num_runs", raw.get("runs", raw.get("repeats", prov.get("num_runs", prov.get("runs")))))
+    if isinstance(runs, bool) or not isinstance(runs, int) or runs < 3:
+        errors.append(f"{label} provenance requires >=3-run mean (got runs={runs!r})")
+    command = raw.get("source_command", raw.get("command", prov.get("source_command", prov.get("command"))))
+    if not isinstance(command, str) or not command.strip():
+        errors.append(f"{label} provenance missing non-empty source_command")
+    return errors
+
+
 def evaluate_gate3_bfcl(
     base_bfcl_path: str | Path | None,
     arm0_bfcl_path: str | Path | None,
@@ -322,6 +341,11 @@ def evaluate_gate3_bfcl(
     try:
         base_raw = _load_json_object(base_bfcl_path, "base BFCL JSON")
         arm0_raw = _load_json_object(arm0_bfcl_path, "Arm 0 BFCL JSON")
+        prov_errors = _validate_bfcl_provenance(base_raw, "base BFCL JSON") + _validate_bfcl_provenance(
+            arm0_raw, "Arm 0 BFCL JSON"
+        )
+        if prov_errors:
+            raise Arm0GateError("; ".join(prov_errors))
         base = _extract_bfcl(base_raw, require_false_refusal=False)
         arm0 = _extract_bfcl(arm0_raw, require_false_refusal=True)
     except Arm0GateError as exc:

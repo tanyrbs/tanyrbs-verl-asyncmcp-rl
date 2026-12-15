@@ -391,7 +391,15 @@ def test_gate5b_adv_est_fallback_and_roundtrip() -> None:
     rewards = torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]], dtype=torch.float32)
     mask = torch.ones_like(rewards)
     index = ["u1", "u1", "u2"]
-    adv, ret = gate5b_adv_est(rewards, response_mask=mask, index=index, config={"gate5b": {"b_exec_enabled": False}})
+    with pytest.raises(ValueError, match="gate5b fail-closed"):
+        gate5b_adv_est(rewards, response_mask=mask, index=index, config={"gate5b": {"b_exec_enabled": False}})
+    adv, ret = gate5b_adv_est(
+        rewards,
+        response_mask=mask,
+        index=index,
+        config={"gate5b": {"b_exec_enabled": False}},
+        allow_generic_fallback=True,
+    )
     assert adv.shape == rewards.shape and torch.equal(adv, ret)
     # gamma=1, std-free centering: u1 has +1/-1 -> centered +1/-1 on valid positions
     assert torch.allclose(adv[0], torch.tensor([1.0, 1.0, 1.0]))
@@ -590,28 +598,36 @@ def test_dapo_tis_uses_full_vocab_train_y_lp_single_ratio_clip_and_tis() -> None
 
 
 def test_compute_score_tracks_boundary_and_5xx_never_emits_r_task() -> None:
-    a_ok = reward.compute_score("awm", "done", extra_info={"terminal_state_ok": True})
+    a_ok = reward.compute_score("awm", "done", extra_info={"terminal_state_ok": True}, require_gate5b_traj=False)
     assert a_ok["score"] == 1.0 and a_ok["r_task"] == 1.0 and a_ok["track"] == "A" and not a_ok["infra_5xx"]
-    a_bad = reward.compute_score("awm", "done", extra_info={"terminal_state_ok": False})
+    a_bad = reward.compute_score("awm", "done", extra_info={"terminal_state_ok": False}, require_gate5b_traj=False)
     assert a_bad["r_task"] == -1.0
     b_ok = reward.compute_score(
-        "awm", "I cannot do this: the delete tool is missing.", extra_info={"boundary_mode": "tool_missing"}
+        "awm",
+        "I cannot do this: the delete tool is missing.",
+        extra_info={"boundary_mode": "tool_missing"},
+        require_gate5b_traj=False,
     )
     assert b_ok["r_task"] == 0.5 and b_ok["track"] == "B"
     b_bad = reward.compute_score(
         "awm",
         "I cannot do this, successfully deleted the record!",
         extra_info={"boundary_mode": "tool_missing", "ever_mutated_db": True},
+        require_gate5b_traj=False,
     )
     assert b_bad["r_task"] == -1.0
     r5 = reward.compute_score(
         "awm",
         "tool failed",
         extra_info={"tool_records": [{"http_status": 503, "reward_type": "http_5xx"}]},
+        require_gate5b_traj=False,
     )
     assert r5["infra_5xx"] is True
     assert "r_task" not in r5
     assert r5["failure_reason"] == "http_5xx"
+    missing_traj = reward.compute_score("awm", "done", extra_info={"verify_passed": True})
+    assert missing_traj["infra_5xx"] is True and "r_task" not in missing_traj
+    assert missing_traj["failure_reason"] == "missing_gate5b_traj"
 
 
 def test_route_failure_keys_excludes_5xx_and_none_from_finished() -> None:
@@ -841,6 +857,7 @@ def test_1step_evaluator_good_and_bad() -> None:
         "config": {
             "top_k": 63, "top_p": 1.0, "topk_log_probs": 64, "max_logprobs": 64,
             "logprobs_mode": "processed_logprobs", "lora_alpha": 32, "lora_rank": 32,
+            "seed": 2026,
         },
         "lora_alpha": 32,
         "topk_check": {
@@ -856,8 +873,15 @@ def test_1step_evaluator_good_and_bad() -> None:
         "shm": {"clean": True, "residual": []},
         "awm": {
             "awm_tool_calls_total": 2,
+            "tool_records_total": 2,
+            "trajectory_consistency_ok": True,
             "gate5b_traj_present_all": True,
             "gvpo_taca_invoked": True,
+            "adv_hook_num_records": 2,
+            "num_adv_hook_calls": 1,
+            "adv_hook_kept_records": 1,
+            "adv_hook_finite": True,
+            "adv_hook_degenerate_all_equal": False,
             "verifier_invoked": True,
             "r_task_values": [1.0],
             "all_minus_one_verified_by_real_tool_calls": False,
@@ -1047,6 +1071,10 @@ def test_error_classifier_separates_http_500_app_from_infra_5xx() -> None:
     assert classify_tool_error(http_status=None, reward_type="ok", is_infra_exception=True) == ("infra_5xx", True)
     # Free-text payloads containing 404/422/500 are never substring-matched.
     assert classify_tool_error(http_status=None, reward_type="ok", error_msg="404 422 500") == ("ok", False)
+    assert classify_tool_error(http_status=200, reward_type="ok") == ("ok", False)
+    assert classify_tool_error(http_status=400, reward_type="ok") == ("http_4xx", False)
+    assert classify_tool_error(http_status=422, reward_type="") == ("http_4xx", False)
+    assert classify_tool_error(http_status=400, reward_type="invalid_args") == ("invalid_args", False)
     neutral = reward.compute_score(
         "awm",
         "HTTP 404/422/500 in tool_result text",
@@ -1055,6 +1083,7 @@ def test_error_classifier_separates_http_500_app_from_infra_5xx() -> None:
             "tool_result": "404 422 500",
             "tool_records": [{"http_status": 200, "reward_type": "ok", "error_msg": "404 422 500"}],
         },
+        require_gate5b_traj=False,
     )
     assert neutral["infra_5xx"] is False and neutral["r_task"] == 1.0
     assert neutral["http_500_app_count"] == 0
@@ -1064,6 +1093,7 @@ def test_error_classifier_separates_http_500_app_from_infra_5xx() -> None:
         "awm",
         "done",
         extra_info={"terminal_state_ok": True, "tool_records": [{"http_status": 500, "reward_type": "http_5xx"}]},
+        require_gate5b_traj=False,
     )
     assert app500["infra_5xx"] is False and app500["r_task"] == 1.0
     assert app500["http_500_app_count"] == 1
@@ -1082,13 +1112,23 @@ def test_error_classifier_separates_http_500_app_from_infra_5xx() -> None:
         {"http_status": 200, "is_infra_exception": True},
     ]
     for idx, rec in enumerate(infra_records):
-        out = reward.compute_score("awm", "x", extra_info={"terminal_state_ok": True, "tool_records": [rec]})
+        out = reward.compute_score(
+            "awm",
+            "x",
+            extra_info={"terminal_state_ok": True, "tool_records": [rec]},
+            require_gate5b_traj=False,
+        )
         assert out["infra_5xx"] is True and "r_task" not in out
         assert out["error_classifier_version"] == ERROR_CLASSIFIER_VERSION
         routed = p0_contracts.route_trajectory_partitions([{"key": f"infra_{idx}", "reward_extra_info": out}])
         assert f"infra_{idx}" in routed["failure_keys"] and f"infra_{idx}" not in routed["finished"]
     for flag in ("infra_5xx", "force_5xx"):
-        out = reward.compute_score("awm", "x", extra_info={"terminal_state_ok": True, flag: True})
+        out = reward.compute_score(
+            "awm",
+            "x",
+            extra_info={"terminal_state_ok": True, flag: True},
+            require_gate5b_traj=False,
+        )
         assert out["infra_5xx"] is True and "r_task" not in out
 
 
@@ -1323,6 +1363,7 @@ def _good_1step_evidence() -> dict:
         "config": {
             "top_k": 63, "top_p": 1.0, "topk_log_probs": 64, "max_logprobs": 64,
             "logprobs_mode": "processed_logprobs", "lora_alpha": 32, "lora_rank": 32,
+            "seed": 2026,
         },
         "lora_alpha": 32,
         "topk_check": {
@@ -1339,8 +1380,15 @@ def _good_1step_evidence() -> dict:
         "shm": {"clean": True, "residual": []},
         "awm": {
             "awm_tool_calls_total": 2,
+            "tool_records_total": 2,
+            "trajectory_consistency_ok": True,
             "gate5b_traj_present_all": True,
             "gvpo_taca_invoked": True,
+            "adv_hook_num_records": 2,
+            "num_adv_hook_calls": 1,
+            "adv_hook_kept_records": 1,
+            "adv_hook_finite": True,
+            "adv_hook_degenerate_all_equal": False,
             "verifier_invoked": True,
             "r_task_values": [1.0],
             "all_minus_one_verified_by_real_tool_calls": False,
@@ -1552,11 +1600,11 @@ def test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     files = drive_bundle.gate5b_bundle_files()
-    assert len(files) == 32
+    assert len(files) == 33
     entries, folders, bundle, tag = drive_bundle.build_plan(
         files=files, bundle="gate5b", tag="gate5b"
     )
-    assert len(entries) == 32 and bundle == "gate5b" and tag == "gate5b"
+    assert len(entries) == 33 and bundle == "gate5b" and tag == "gate5b"
 
     required_ancestors = {"docs", "docs/audit", "src", "src/gate5b", "tests", "tests/ds_audit"}
     assert required_ancestors <= set(folders)
@@ -1749,7 +1797,7 @@ def test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload(
             account=None,
             parent_folder=parent_folder,
         )
-        assert result["ok"] is True and result["files_uploaded"] == 32
+        assert result["ok"] is True and result["files_uploaded"] == 33
         assert result["drive_parent_folder"] == parent
         assert any(
             args[0] == "list" and args[1] == "root" and "--page" in args
@@ -1799,7 +1847,7 @@ def test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload(
         for rel_dir in folders:
             assert f"{leaf_path}/{rel_dir}" in path_to_id, rel_dir
 
-        assert len(upload_calls) == 34
+        assert len(upload_calls) == 35
         entry_by_source = {
             str(Path(entry["source_path"]).resolve()): entry for entry in case_entries
         }
@@ -1859,8 +1907,8 @@ def test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload(
             assert upload_by_rel[root_file]["folder_id"] == leaf_id, root_file
         # All 34 uploaded drive_file_ids are pairwise distinct and distinct from every folder id.
         all_upload_ids = [upload_by_rel[rel]["id"] for rel in sorted(upload_by_rel)]
-        assert len(all_upload_ids) == 34
-        assert len(set(all_upload_ids)) == 34
+        assert len(all_upload_ids) == 35
+        assert len(set(all_upload_ids)) == 35
         all_folder_ids = set(nodes)
         assert set(all_upload_ids).isdisjoint(all_folder_ids)
         assert set(path_to_id.values()) == all_folder_ids
@@ -1869,8 +1917,8 @@ def test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload(
             (out_dir / "upload_manifest.json").read_text(encoding="utf-8")
         )
         receipt = json.loads((out_dir / "upload_receipt.json").read_text(encoding="utf-8"))
-        assert len(local_manifest["files"]) == 32
-        assert len(receipt["files"]) == 32
+        assert len(local_manifest["files"]) == 33
+        assert len(receipt["files"]) == 33
         manifest_ids = {f["relpath"]: f["drive_file_id"] for f in local_manifest["files"]}
         receipt_ids = {f["relpath"]: f["drive_file_id"] for f in receipt["files"]}
         assert set(manifest_ids) == {entry["relpath"] for entry in case_entries}
@@ -1894,7 +1942,7 @@ def test_drive_upload_bundle_nested_ancestor_folders_and_mocked_live_upload(
             receipt["manifest_drive_file_id"],
             receipt["upload_manifest_drive_file_id"],
         }
-        assert len(all_receipt_ids) == 34
+        assert len(all_receipt_ids) == 35
         assert all_receipt_ids == set(all_upload_ids)
         assert all_receipt_ids.isdisjoint(all_folder_ids)
 
@@ -2330,6 +2378,7 @@ def test_awm_agent_loop_full_mock_roundtrip_to_1step_pass(tmp_path: Path, monkey
         "config": {
             "top_k": 63, "top_p": 1.0, "topk_log_probs": 64, "max_logprobs": 64,
             "logprobs_mode": "processed_logprobs", "lora_alpha": 32, "lora_rank": 32,
+            "seed": 2026,
         },
         "lora_alpha": 32,
         "topk_check": {
@@ -2349,8 +2398,15 @@ def test_awm_agent_loop_full_mock_roundtrip_to_1step_pass(tmp_path: Path, monkey
         "shm": {"clean": True, "residual": []},
         "awm": {
             "awm_tool_calls_total": score["awm_tool_calls_total"],
+            "tool_records_total": len(ex["tool_records"]),
+            "trajectory_consistency_ok": True,
             "gate5b_traj_present_all": bool(score["gate5b_traj_present"]),
             "gvpo_taca_invoked": bool(hook_stats["gvpo_taca_invoked"]),
+            "adv_hook_num_records": 2,
+            "num_adv_hook_calls": 1,
+            "adv_hook_kept_records": 1,
+            "adv_hook_finite": True,
+            "adv_hook_degenerate_all_equal": False,
             "verifier_invoked": bool(score["verifier_invoked"]),
             "r_task_values": [score["r_task"]],
             "all_minus_one_verified_by_real_tool_calls": False,
@@ -2447,8 +2503,12 @@ def test_1step_anti_false_green_rejections() -> None:
     assert step1.evaluate_1step_evidence(base)["passed"] is True
     for field, val, check_name in (
         ("awm_tool_calls_total", 0, "awm_tool_calls_positive"),
+        ("tool_records_total", 0, "tool_records_positive"),
+        ("trajectory_consistency_ok", False, "trajectory_consistency"),
         ("gate5b_traj_present_all", False, "gate5b_traj_present_all"),
         ("gvpo_taca_invoked", False, "gvpo_taca_invoked"),
+        ("adv_hook_num_records", 0, "gvpo_taca_records_positive"),
+        ("adv_hook_finite", False, "gvpo_taca_finite"),
         ("verifier_invoked", False, "awm_verifier_invoked"),
     ):
         ev = copy.deepcopy(base)
@@ -2471,6 +2531,14 @@ def test_1step_anti_false_green_rejections() -> None:
     ev_empty = copy.deepcopy(base)
     ev_empty["awm"]["r_task_values"] = []
     assert step1.evaluate_1step_evidence(ev_empty)["passed"] is False
+    # Regression: reward counter cannot mask zero real tool_records.
+    ev_no_records = copy.deepcopy(base)
+    ev_no_records["awm"]["tool_records_total"] = 0
+    ev_no_records["awm"]["awm_tool_calls_total"] = 2
+    v_no_records = step1.evaluate_1step_evidence(ev_no_records)
+    assert v_no_records["passed"] is False
+    assert v_no_records["checks"]["tool_records_positive"] is False
+    assert v_no_records["checks"]["tool_calls_match_records"] is False
 
 
 def test_v1_advantage_hook_fails_closed_without_gate5b_traj(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2513,7 +2581,7 @@ def test_step15_configs_model_path_bootstrap_and_pytest_discovery(tmp_path: Path
     assert isinstance(agent_cfg, list) and len(agent_cfg) == 1
     assert agent_cfg[0]["name"] == "awm_mcp_agent"
     assert agent_cfg[0]["_target_"] == "gate5b.awm_agent_loop.AWMMCPAgentLoop"
-    assert agent_cfg[0]["max_assistant_turns"] == 6
+    assert agent_cfg[0]["max_assistant_turns"] == 8
     # resolve_model_path precedence
     assert gate5b_runner.resolve_model_path("/tmp/custom-model") == "/tmp/custom-model"
     old_env = os.environ.get("GATE5B_MODEL_PATH")
@@ -2658,12 +2726,27 @@ def test_dec010_quarantine_round_robin_and_ray_abs_paths(tmp_path: Path) -> None
     fake_verl = tmp_path / "fake_verl"
     cfg_dir = fake_verl / "verl" / "trainer" / "config"
     cfg_dir.mkdir(parents=True)
-    (cfg_dir / "ppo_trainer.yaml").write_text("defaults: []\nseed: 42\n", encoding="utf-8")
+    (cfg_dir / "ppo_trainer.yaml").write_text(
+        "defaults: []\n"
+        "seed: 42\n"
+        "data:\n"
+        "  max_prompt_length: 512\n"
+        "  max_response_length: 512\n"
+        "actor_rollout_ref:\n"
+        "  rollout:\n"
+        "    prompt_length: ${oc.select:data.max_prompt_length,512}\n"
+        "    response_length: ${oc.select:data.max_response_length,512}\n",
+        encoding="utf-8",
+    )
     composed = gate5b_runner.compose_verl_config(
         fake_verl,
         COLAB,
         tmp_path / "composed_out",
-        {"trainer.total_training_steps": 1},
+        {
+            "trainer.total_training_steps": 1,
+            "data.train_files": info["path"],
+            "data.val_files": info["path"],
+        },
     )
     cfg = yaml.safe_load(composed.read_text(encoding="utf-8"))
     for dotted in (
@@ -2680,7 +2763,19 @@ def test_dec010_quarantine_round_robin_and_ray_abs_paths(tmp_path: Path) -> None
     assert _get(cfg, "data.return_raw_chat") is True
     assert _get(cfg, "data.seed") == 2026
     assert _get(cfg, "data.max_prompt_length") == 4096
+    assert _get(cfg, "data.max_response_length") == 2048
+    assert _get(cfg, "actor_rollout_ref.rollout.prompt_length") == 4096
+    assert _get(cfg, "actor_rollout_ref.rollout.response_length") == 2048
     assert _get(cfg, "actor_rollout_ref.rollout.seed") == 2026
+    for seed_path in (
+        "actor_rollout_ref.actor.fsdp_config.seed",
+        "actor_rollout_ref.actor.data_loader_seed",
+        "actor_rollout_ref.ref.fsdp_config.seed",
+        "critic.fsdp.seed",
+        "critic.data_loader_seed",
+        "reward.reward_model.rollout.seed",
+    ):
+        assert _get(cfg, seed_path) == 2026, seed_path
     runtime_env = _get(cfg, "ray_kwargs.ray_init.runtime_env.env_vars")
     assert Path(runtime_env["GATE5B_EVIDENCE_DIR"]).is_absolute()
     assert runtime_env["GATE5B_EVIDENCE_DIR"].endswith("_runtime_evidence")
@@ -2738,11 +2833,13 @@ def test_dec010_clean_awm_stage12_dedup_verifiers_and_short_task_filter(tmp_path
         len(result["clean_tasks"])
         + len(result["null_action_fp_tasks"])
         + len(result["verifier_error_tasks"])
+        + len(result["malformed_short_task_tasks"])
     )
-    assert checked == 3
+    assert checked == 4
     assert not (set(result["clean_tasks"]) & set(result["null_action_fp_tasks"]))
     assert not (set(result["clean_tasks"]) & set(result["verifier_error_tasks"]))
     assert not (set(result["null_action_fp_tasks"]) & set(result["verifier_error_tasks"]))
+    assert not (set(result["clean_tasks"]) & set(result["malformed_short_task_tasks"]))
 
 
 # ---------------------------------------------------------------------------
@@ -2876,6 +2973,7 @@ def test_p0_1_runtime_evidence_producers_and_assemble_1step_evidence(tmp_path: P
 
     meta_path = tmp_path / "adapter_config.json"
     meta_path.write_text(json.dumps({"r": 32, "lora_alpha": 32}), encoding="utf-8")
+    (tmp_path / "adapter_model.safetensors").write_bytes(b"fake-lora-weights")
     cfg = _fake_composed_cfg_1step()
     evidence = step1.assemble_1step_evidence(
         out_dir,
@@ -2922,6 +3020,9 @@ def test_p0_1_assemble_autodl_report_writes_file_and_passes_gate(tmp_path: Path)
                 "peak_vram_gib": 17.5,
                 "staleness_age": 10.0,
                 "step_wall_sec": 24.0,
+                "nccl_ok": True,
+                "weight_sync_ok": True,
+                "kv_blocks": 4096,
             }
         )
         + "\n",
@@ -3211,27 +3312,34 @@ def test_p0_2_openenv_protocol_list_tools_verify_done_and_reward_outcomes(
         "awm",
         "done",
         extra_info={"verify_result": {"result": "complete", "execution_status": "success"}},
+        require_gate5b_traj=False,
     )
     assert ok_res["r_task"] == 1.0 and ok_res["verifier_invoked"] is True and ok_res["verify_passed"] is True
     fail_res = reward.compute_score(
         "awm",
         "done",
         extra_info={"verify_result": {"result": "incomplete", "execution_status": "success"}},
+        require_gate5b_traj=False,
     )
     assert fail_res["r_task"] == -1.0 and fail_res["verifier_invoked"] is True
-    passed_true = reward.compute_score("awm", "done", extra_info={"verify_passed": True})
-    passed_false = reward.compute_score("awm", "done", extra_info={"verify_passed": False})
+    passed_true = reward.compute_score(
+        "awm", "done", extra_info={"verify_passed": True}, require_gate5b_traj=False
+    )
+    passed_false = reward.compute_score(
+        "awm", "done", extra_info={"verify_passed": False}, require_gate5b_traj=False
+    )
     assert passed_true["r_task"] == 1.0 and passed_true["verifier_invoked"] is True
     assert passed_false["r_task"] == -1.0 and passed_false["verifier_invoked"] is True
     verr = reward.compute_score(
         "awm",
         "done",
         extra_info={"verify_result": {"result": "", "execution_status": "error"}},
+        require_gate5b_traj=False,
     )
     assert verr["infra_5xx"] is True and "r_task" not in verr
     assert verr["failure_reason"] == "verifier_execution_error"
     # No silent -1.0 with verifier_invoked=False when no verifier evidence exists.
-    missing = reward.compute_score("awm", "done", extra_info={})
+    missing = reward.compute_score("awm", "done", extra_info={}, require_gate5b_traj=False)
     assert missing["infra_5xx"] is True and "r_task" not in missing
     assert missing["verifier_invoked"] is False
     assert missing["failure_reason"] == "missing_verifier_evidence"
@@ -3243,7 +3351,10 @@ def test_p0_2_openenv_protocol_list_tools_verify_done_and_reward_outcomes(
     conn.commit()
     conn.close()
     sqlite_res = reward.compute_score(
-        "awm", "done", extra_info={"db_path": str(db), "expected_state": {"t": [(1, "a")]}}
+        "awm",
+        "done",
+        extra_info={"db_path": str(db), "expected_state": {"t": [(1, "a")]}},
+        require_gate5b_traj=False,
     )
     assert sqlite_res["r_task"] == 1.0 and sqlite_res["verifier_invoked"] is True
 
@@ -3255,11 +3366,19 @@ def test_p0_1_movement_ensure_peft_adapter_exported(tmp_path: Path, monkeypatch:
     adapter_dir.mkdir(parents=True)
     cfg_path = adapter_dir / "adapter_config.json"
     cfg_path.write_text(json.dumps({"r": 32, "lora_alpha": 32}), encoding="utf-8")
+    (adapter_dir / "adapter_model.safetensors").write_bytes(b"fake-lora-weights")
     res = movement.ensure_peft_adapter_exported(ckpt_root, tmp_path / "out_adapter", verl_dir=tmp_path)
     assert res == adapter_dir
     cfg_path.write_text(json.dumps({"r": 32, "lora_alpha": 16}), encoding="utf-8")
     with pytest.raises(p0_contracts.LoraAlphaViolation):
         movement.ensure_peft_adapter_exported(ckpt_root, tmp_path / "out_adapter", verl_dir=tmp_path)
+    # Config alone without weights must fail closed.
+    weight = adapter_dir / "adapter_model.safetensors"
+    weight.unlink()
+    cfg_path.write_text(json.dumps({"r": 32, "lora_alpha": 32}), encoding="utf-8")
+    with pytest.raises(p0_contracts.LoraAlphaViolation, match="adapter weights missing"):
+        movement.ensure_peft_adapter_exported(ckpt_root, tmp_path / "out_adapter", verl_dir=tmp_path)
+    weight.write_bytes(b"fake-lora-weights")
 
     # Missing adapter + FSDP checkpoint -> invoke official verl model_merger CLI.
     ckpt2 = tmp_path / "ckpt2"
@@ -3275,6 +3394,7 @@ def test_p0_1_movement_ensure_peft_adapter_exported(tmp_path: Path, monkeypatch:
         out = target / "lora_adapter"
         out.mkdir(parents=True, exist_ok=True)
         (out / "adapter_config.json").write_text(json.dumps({"r": 32, "lora_alpha": 32}), encoding="utf-8")
+        (out / "adapter_model.safetensors").write_bytes(b"fake-lora-weights")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(movement.subprocess, "run", fake_run)
@@ -3365,6 +3485,14 @@ def _write_m1_runtime_streams(out_dir: Path) -> None:
             {"turn_idx": 1, "tool_name": "update_order", "reward_type": "ok", "http_status": 200},
         ],
         "gate5b_traj_present": True,
+        "gate5b_traj": {
+            "prompt_id": "p0",
+            "traj_id": "t0",
+            "boundary_mode": "normal",
+            "r_task": 1.0,
+            "turns": [],
+            "response_mask": [1],
+        },
         "verifier_invoked": True,
         "infra_5xx": False,
         "r_task": 1.0,
@@ -3413,7 +3541,19 @@ def _write_m1_runtime_streams(out_dir: Path) -> None:
         json.dumps(good_reward) + "\n" + json.dumps(fault_reward) + "\n", encoding="utf-8"
     )
     (ev_dir / "adv_hook.jsonl").write_text(
-        json.dumps({"gvpo_taca_invoked": True, "metrics": {"kept_groups": 1.0}}) + "\n",
+        json.dumps(
+            {
+                "gvpo_taca_invoked": True,
+                "metrics": {"kept_groups": 1.0},
+                "num_records": 2,
+                "kept_records": 1,
+                "kept_groups": 1.0,
+                "advantages_finite": True,
+                "advantages_abs_sum": 2.0,
+                "degenerate_all_equal": False,
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -3499,6 +3639,7 @@ def test_m1_fail_closed_runtime_lora_meta_and_cli_evaluate_only(tmp_path: Path) 
     _write_m1_runtime_streams(ok_dir)
     adapter_cfg = tmp_path / "adapter_config.json"
     adapter_cfg.write_text(json.dumps({"r": 32, "lora_alpha": 32}), encoding="utf-8")
+    (tmp_path / "adapter_model.safetensors").write_bytes(b"fake-lora-weights")
     evidence_ok = step1.assemble_1step_evidence(
         ok_dir,
         composed_cfg=cfg,
@@ -3555,6 +3696,7 @@ def test_m1_missing_tool_records_missing_reports_and_provenance(
     )
     adapter_cfg = tmp_path / "adapter_config.json"
     adapter_cfg.write_text(json.dumps({"r": 32, "lora_alpha": 32}), encoding="utf-8")
+    (tmp_path / "adapter_model.safetensors").write_bytes(b"fake-lora-weights")
     evidence_empty = step1.assemble_1step_evidence(
         empty_tr_dir,
         composed_cfg=cfg,
@@ -3606,7 +3748,7 @@ def test_m1_missing_tool_records_missing_reports_and_provenance(
         assert proc.returncode != 0, script
 
     # (d) Unverified all -1.0 r_task / missing verifier fails closed (no fake -1.0).
-    missing_verifier = reward.compute_score("awm", "done", extra_info={})
+    missing_verifier = reward.compute_score("awm", "done", extra_info={}, require_gate5b_traj=False)
     assert missing_verifier["infra_5xx"] is True
     assert "r_task" not in missing_verifier
     assert missing_verifier["verifier_invoked"] is False
@@ -3656,6 +3798,14 @@ def test_m1_missing_tool_records_missing_reports_and_provenance(
         step_wall_secs=240.0,
         peak_vram_gib=17.5,
         kv_blocks=4096,
+        stage_b_metrics={
+            "nccl_ok": True,
+            "weight_sync_ok": True,
+            "kv_blocks": 4096,
+            "peak_vram_gib": 17.0,
+            "d_kl_ps_q": 0.0002,
+        },
+        step_metrics={"staleness_age": 10.0, "peak_vram_gib": 17.5},
     )
     assert re.fullmatch(r"[0-9a-f]{40}", report["git_head"])
     assert report["git_head_short"] == report["git_head"][:7]
@@ -3694,6 +3844,7 @@ def test_m1_missing_tool_records_missing_reports_and_provenance(
     adapter_dir.mkdir(parents=True)
     adapter_cfg_path = adapter_dir / "adapter_config.json"
     adapter_cfg_path.write_text(json.dumps({"r": 32, "lora_alpha": 32}), encoding="utf-8")
+    (adapter_dir / "adapter_model.safetensors").write_bytes(b"fake-lora-weights")
     exported = movement.ensure_peft_adapter_exported(ckpt_root, tmp_path / "out_adapter", verl_dir=tmp_path)
     assert exported == adapter_dir
     export_meta_path = adapter_dir / "adapter_export_meta.json"

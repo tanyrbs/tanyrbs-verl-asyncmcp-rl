@@ -18,7 +18,7 @@
   - `.pt`（全部为 `optimizer.pt`，不含原始 rollout 轨迹 `.pt`，故本地 `t0_audit_*.json` 为 summary-only）：`13 files (5.82 GB / 5.42 GiB)`
   - 另未遍历顶层重资产目录：`hf_cache/Qwen3-4B-Instruct-2507` (~7.6 GiB)、`awm_data/` (~429 MiB)、`repos/*.tar.gz`、`envs/`、`wheelhouse/`。
 
-### 1.1 本地 → Colab 上行通道登记（`DEC-009`，当前状态：`uploaded_pending_colab_sha256sum`）
+### 1.1 本地 → Colab 上行通道登记（`DEC-009`，当前状态：首次上传已落盘、待新 M9 bundle 重传与 Colab `sha256sum -c` 转 `verified`）
 
 - **通道锁定**：Stage A 锁定 `orca drive` 单通道（方案 A，单文件 `≤ 570 KB`，不可变目录 `AsyncMCP-RL/local_to_colab/<YYYY-MM-DD_HHMM>_<short_sha>_<tag>/` + `MANIFEST.sha256` + Colab 侧 `sha256sum -c` 硬前置；封装脚本 `scripts/drive_upload_bundle.py` SHA256 `50f21f7a...`）。
 - **首次真上传事件（`EV-DRIVE-UPLOAD-001`，2026-12-15 05:21 UTC+8）**：
@@ -27,7 +27,7 @@
   - `destination_folder_id`: `1rTGh8rJqUi3eYGsc9lO65MzRvqME8JT4`（实测 6 嵌套目录 + 32 互异 `drive_file_id`，总 `715,665 B`，最大单件 `178,780 B ≤ 583,680 B`）
   - `manifest_sha256`: `f2cf672188323e3b81ac9acb7b477155122ecb9595055a2ae59ab0a10b9133b9`（`manifest_drive_file_id`: `15I0so6e4egsJ_HBgF0KEwTYkREoSY9-3`；`upload_manifest_drive_file_id`: `1qJdOtYT8scuWR12kEWyD4YVoLBI7G-Qp`）
   - **本地归档回执**：[docs/audit/ev_drive_upload_001/upload_manifest.json](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/ev_drive_upload_001/upload_manifest.json)（SHA256 `d0487d25...`）、[MANIFEST.sha256](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/ev_drive_upload_001/MANIFEST.sha256)（SHA256 `f2cf6721...`）、[upload_receipt.json](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/ev_drive_upload_001/upload_receipt.json)（SHA256 `1817bb79...`）、[colab_apply_snippet.sh](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/ev_drive_upload_001/colab_apply_snippet.sh)（SHA256 `4e6e4fb6...`）
-  - **转正尾步**：非 `colab-mcp-2` 的 Stage A 1×GPU 挂载 Drive 后执行 `sha256sum -c MANIFEST.sha256` 与 `validate_verl_patch.py`（补丁 SHA `63b98293...`），核验通过即由 `uploaded_pending_colab_sha256sum → verified`。
+  - **转正尾步**：首次真实上传已通过但对应旧代码（`deeb3e5`）；M9 修复后补丁 SHA 已变为 `d58df98b...`，须由 clean HEAD 重新上传新 bundle，在非 `colab-mcp-2` 的 Stage A 1×GPU 上执行 `sha256sum -c MANIFEST.sha256` 与 `validate_verl_patch.py`，核验通过后由 pending → `verified`。
 
 ---
 
@@ -52,11 +52,11 @@
 | `EV-GATE5B-LOCAL-E2E` | `docs/impl_notes/runs/gate5b_local_e2e/evidence/trajectories.jsonl` | 31,225 | `5b0780d342106c01e72fdf4ceccb6d1b10b78dc135ae1ca9359e159ec1da7438` | R1 本地真实 TCP HTTP+SQLite E2E（4 轨：`+1.0/-1.0/+0.5`/HTTP 503，真 `<tools>` 进模板、非空 `tool_records`、`gvpo_taca` 生效、0 shm 泄漏；`local_http_sqlite_harness_not_official_openenv`，官方 `OpenEnv@be4c714` 待 Colab `--mode live_openenv`） |
 | `EV-GATE5B-LOCAL-E2E` | `docs/impl_notes/runs/gate5b_local_e2e/evidence/e2e_report.json` | 6,580 | `641e5b6849a2ad43e6382cb309cd6cd04a3fe7560b08f466b3c0d835eb677cf3` | R1 本地 E2E 汇总报告（18/18 checks 通过，含 `official_openenv_local_check.available=false` 如实披露） |
 | `EV-GATE5B-LOCAL-E2E` | `docs/impl_notes/runs/gate5b_local_e2e/evidence/MANIFEST.sha256` | 167 | `e6fedda7c79465398688fbbf19afe8936463a6ce3326feb4d454696241d2342e` | R1 本地 E2E 校验清单（`verify_sha256_manifest` 通过） |
-| `EV-GATE7-REPRO` | `docs/impl_notes/runs/gate7_audit/evidence/gate7_repro_audit.json` | 47,051 | `fe2f0045aaeeb924107ec12ba52cc6ac5fa47be7c7e80e7f2ba401acde0a5e6f` | R2 可复算 Gate 7 审计（815 洁净环境、`8150` 唯一总题、`6761=6105+656`、`6107→6104` 3 题隔离、`10×4+70×3=250` 前缀与 `406` 未使用 held-out、word-level 13-gram=0；本机无 `awm_data` 如实标 `table_tool_names_available_locally=false`，支持 Colab `--awm-data-dir`） |
+| `EV-GATE7-REPRO` | `docs/impl_notes/runs/gate7_audit/evidence/gate7_repro_audit.json` | 48,031 | `0b7e4021914618a2b0d36afe9ec7f304595c783a6c35ced34cebd49bc56c50fb` | M9 可复算 Gate 7 审计（815 洁净环境、`8150` 唯一总题、`6760=6104+656`、显式 `null_action_fp=1387` / `verifier_errors=2` / `malformed_short=1`、`6107→6104` 3 题隔离、`10×4+70×3=250` 前缀与 `406` 未使用 held-out、word-level 13-gram=0；本机无 `awm_data` 如实标 `table_tool_names_available_locally=false`） |
 | `EV-GATE7-REPRO` | `docs/impl_notes/runs/gate7_audit/evidence/tool_schema_length_audit.json` | 20,153 | `2a79a6dced80659d10f95e5536151452db8be2faa7f53226e14c6abddc67923d` | R2 tool-schema 长度审计（`num_tools>42`：训 `967/6104`、测 `30/250`，max `72`；Stage A smoke cap 42 vs 生产 `bucket_std+bucket_heavy` 与动态 `<=3840` 策略；本机保守三档估算，Colab 支持 `--tokenizer-path`/`--awm-data-dir`） |
-| `EV-GATE7-REPRO` | `docs/impl_notes/runs/gate7_audit/evidence/MANIFEST.sha256` | 185 | `f42f9fcaccca432ff2317b646a173204f35b4081212ca85a00c7e525fcda6bfc` | R2 Gate 7 与长度审计校验清单（`verify_sha256_manifest` 通过） |
+| `EV-GATE7-REPRO` | `docs/impl_notes/runs/gate7_audit/evidence/MANIFEST.sha256` | 185 | `86888037634486e239ef02532d13bb5563f4004bbebf8054639bd32c410650d1` | M9 Gate 7 与长度审计校验清单（`verify_sha256_manifest` 通过） |
 | `EV-CLOSURE-AUDIT` | `docs/audit/FIX_AND_PLAN_DELTA_2026-12-15.md` | 49,634 | `52d753c355789eff459319fc5e85ed6b564473aeadf03258d11960a8e22fb926` | M7 工程收口完整修复台账（D-01..D-18）、计划变更汇总与本地证据 SHA 表（`01a13c7..02ea092`） |
-| `EV-CLOSURE-AUDIT` | `patches/verl_9cd40aa_gate5b.patch` | 17,419 | `63b98293c60841fce0496e8a8809601b7f63c9c94e54a0f5a9c6ac169df26cb5` | M6 更新后 4 文件最小补丁（含 `score_centering_ppo_loss` snapshot-before-pop + 精确 `sc_d_kl_fwd_in`，`PASS_VERL_9CD40AA` + 隔离 `py_compile` 绿） |
+| `EV-CLOSURE-AUDIT` | `patches/verl_9cd40aa_gate5b.patch` | 17,821 | `d58df98b0a6b975b9d246f9b63737797275597edc3945bbd60728399bd21eb5a` | M9 更新后 4 文件最小补丁（含 `score_centering_ppo_loss` snapshot-before-pop + 精确 `sc_d_kl_fwd_in` + runtime env arm/loss 配置透传，`PASS_VERL_9CD40AA`） |
 | `EV-DRIVE-UPLOAD-001` | `docs/audit/ev_drive_upload_001/MANIFEST.sha256` | 3,005 | `f2cf672188323e3b81ac9acb7b477155122ecb9595055a2ae59ab0a10b9133b9` | `DEC-009` 首次真上传 32 文件清单（Drive ID `15I0so6e...`，绑定 `git_head=deeb3e53...`） |
 | `EV-DRIVE-UPLOAD-001` | `docs/audit/ev_drive_upload_001/upload_manifest.json` | 9,725 | `d0487d252ec1b5f336201db5b03fb78316a3ff1aee61b0dda201bb77fd09e1e1` | 首次真上传完整元数据（32 互异 `drive_file_id`、`total_bytes=715,665`、`1qJdOtYT...`） |
 | `EV-DRIVE-UPLOAD-001` | `docs/audit/ev_drive_upload_001/upload_receipt.json` | 7,843 | `1817bb7996d0c639bde537fe8661ea8438b38f499c84d22f374c0f84fc3b755a` | 首次真上传不可变目录回执（`destination_folder_id=1rTGh8rJ...`） |

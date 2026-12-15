@@ -180,7 +180,7 @@ index 64f7fdf..88112bc 100644
      if "sc_log_support_mass" in model_output:
          # score the sampled token under the trainer renormalized over the sampler's support; the engines
          # nest each output on its own offsets, so the shift is applied to the flat values
-@@ -607,4 +699,19 @@ def score_centering_ppo_loss(
+@@ -607,4 +699,23 @@ def score_centering_ppo_loss(
          model_output["log_probs"] = torch.nested.nested_tensor_from_jagged(
              log_probs.values() - log_support_mass.values(), log_probs.offsets()
          )
@@ -199,6 +199,10 @@ index 64f7fdf..88112bc 100644
 +            metrics,
 +            beta=float(os.environ.get("GATE5B_BETA", "0.01")),
 +            lambda_leak=float(os.environ.get("GATE5B_LAMBDA_LEAK", "0.5")),
++            loss_mode=os.environ.get("GATE5B_LOSS_MODE"),
++            l_norm=(float(os.environ["GATE5B_L_NORM"]) if os.environ.get("GATE5B_L_NORM") else 512.0),
++            effective_lag=(float(os.environ["GATE5B_EFFECTIVE_LAG"]) if os.environ.get("GATE5B_EFFECTIVE_LAG") else None),
++            sfc_beta_0=(float(os.environ["GATE5B_SFC_BETA_0"]) if os.environ.get("GATE5B_SFC_BETA_0") else None),
 +        )
 +    return loss, metrics
 diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_loop_tq.py

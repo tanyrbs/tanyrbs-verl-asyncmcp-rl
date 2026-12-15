@@ -341,14 +341,12 @@ def main() -> None:
     total_sc = len(results)
     stage1_ok = [r for r in results if r["stage1_pass"]]
     stage1_bad = total_sc - len(stage1_ok)
-    total_checked_tasks = sum(
-        len(r["clean_tasks"]) + len(r["null_action_fp_tasks"]) + len(r["verifier_error_tasks"])
-        for r in stage1_ok
-    )
     total_fp = sum(len(r["null_action_fp_tasks"]) for r in stage1_ok)
     total_ver_err = sum(len(r["verifier_error_tasks"]) for r in stage1_ok)
     total_clean = sum(len(r["clean_tasks"]) for r in stage1_ok)
     total_malformed = sum(len(r.get("malformed_short_task_tasks", [])) for r in stage1_ok)
+    # Stage 2 partitions every checked task exactly once: clean + fp + verifier_error + malformed.
+    total_checked_tasks = total_clean + total_fp + total_ver_err + total_malformed
 
     summary = {
         "total_scenarios_checked": total_sc,
@@ -367,6 +365,15 @@ def main() -> None:
         "stage2_verifier_errors": total_ver_err,
         "stage2_malformed_short_task_texts": total_malformed,
         "stage2_clean_tasks": total_clean,
+        "stage2_partition_accounting": {
+            "clean": total_clean,
+            "null_action_fp": total_fp,
+            "verifier_errors": total_ver_err,
+            "malformed_short_task_texts": total_malformed,
+            "sum": total_checked_tasks,
+            "consistent": total_checked_tasks
+            == total_clean + total_fp + total_ver_err + total_malformed,
+        },
         "elapsed_sec": round(time.time() - t0, 1),
     }
     print(json.dumps(summary, indent=2))

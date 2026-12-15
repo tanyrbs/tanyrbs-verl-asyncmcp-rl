@@ -218,7 +218,12 @@ def assert_topk_contract(
             f"top-k q mass out of range: min={stats['q_mass_min']} mean={stats['q_mass_mean']} max={stats['q_mass_max']}"
         )
     if require_complete and stats["num_rows"] > 0:
-        if stats["sc_support_aligned"] != 1.0 or stats["sc_support_unknown"] != 0.0:
+        # float32 mean over many tokens can be 1-1ULP (0.99999994); use the
+        # same 1e-6 tolerance as the 1-step evaluator so contract/runtime agree.
+        if (
+            abs(float(stats["sc_support_aligned"]) - 1.0) > 1e-6
+            or abs(float(stats["sc_support_unknown"])) > 1e-6
+        ):
             raise Gate5bContractError(
                 f"support alignment failure: aligned={stats['sc_support_aligned']} unknown={stats['sc_support_unknown']}"
             )
@@ -600,6 +605,60 @@ def validate_lora_alpha_metadata(
     if "merged" in meta and not bool(meta["merged"]):
         raise LoraAlphaViolation("merged HF export metadata has merged=false")
     return {"r": rank, "lora_alpha": alpha}
+
+
+def validate_adapter_weight_files(
+    adapter_dir: str | os.PathLike[str],
+    *,
+    require: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed check that a PEFT adapter config has real weight files.
+
+    Accepts unsharded ``adapter_model.safetensors`` / ``adapter_model.bin`` or
+    a ``adapter_model.safetensors.index.json`` whose shard files all exist.
+    ``adapter_config.json`` alone is never accepted as a completed export.
+    """
+    root = Path(adapter_dir)
+    if not root.is_dir():
+        raise LoraAlphaViolation(f"adapter directory does not exist: {root}")
+    direct = [
+        p
+        for p in root.iterdir()
+        if p.is_file()
+        and p.name.startswith("adapter_model")
+        and p.suffix.lower() in {".safetensors", ".bin", ".pt", ".pth"}
+    ]
+    index_path = root / "adapter_model.safetensors.index.json"
+    shard_files: list[Path] = []
+    index_weight_map: dict[str, str] = {}
+    if index_path.exists():
+        try:
+            payload = json.loads(index_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise LoraAlphaViolation(f"invalid adapter shard index {index_path}: {exc}") from exc
+        weight_map = payload.get("weight_map") if isinstance(payload, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise LoraAlphaViolation(f"adapter shard index lacks weight_map: {index_path}")
+        index_weight_map = {str(k): str(v) for k, v in weight_map.items()}
+        for rel in sorted(set(index_weight_map.values())):
+            shard = root / rel
+            if not shard.is_file():
+                raise LoraAlphaViolation(f"adapter shard missing: {shard} (index {index_path})")
+            shard_files.append(shard)
+    weights = sorted({*direct, *shard_files})
+    if not weights and require:
+        raise LoraAlphaViolation(
+            f"adapter weights missing in {root}: expected adapter_model.safetensors/.bin "
+            "or a complete adapter_model.safetensors.index.json shard set"
+        )
+    return {
+        "ok": bool(weights),
+        "adapter_dir": str(root),
+        "weight_files": [str(p) for p in weights],
+        "shard_index": str(index_path) if index_path.exists() else None,
+        "shard_count": len(shard_files),
+        "weight_map_entries": len(index_weight_map),
+    }
 
 
 # ---------------------------------------------------------------------------

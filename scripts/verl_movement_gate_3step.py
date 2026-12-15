@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from gate5b.p0_contracts import validate_lora_alpha_metadata  # noqa: E402
+from gate5b.p0_contracts import validate_adapter_weight_files, validate_lora_alpha_metadata  # noqa: E402
 from gate5b.runner import (  # noqa: E402
     RunnerError,
     build_main_ppo_cmd,
@@ -234,12 +234,16 @@ def _record_adapter_export_metadata(adapter_dir: Path) -> dict[str, Any]:
     """Write adapter export provenance metadata + MANIFEST.sha256 in adapter dir."""
     cfg_path = adapter_dir / "adapter_config.json"
     validated = validate_lora_alpha_metadata(cfg_path)
+    weights = validate_adapter_weight_files(adapter_dir, require=True)
+    weight_hashes = {Path(p).name: sha256_file(p) for p in weights["weight_files"]}
     prov = collect_git_provenance()
     export_meta: dict[str, Any] = {
-        "schema": "gate5b_adapter_export_meta_v1",
+        "schema": "gate5b_adapter_export_meta_v2",
         "adapter_dir": str(adapter_dir),
         "adapter_config_path": str(cfg_path),
         "adapter_config_sha256": sha256_file(cfg_path),
+        "adapter_weight_files": [str(p) for p in weights["weight_files"]],
+        "adapter_weight_sha256": weight_hashes,
         "r": int(validated["r"]),
         "lora_alpha": int(validated["lora_alpha"]),
         "git_head": prov["git_head"],
@@ -287,6 +291,7 @@ def ensure_peft_adapter_exported(
     if existing:
         for cfg_path in existing:
             validate_lora_alpha_metadata(cfg_path)
+            validate_adapter_weight_files(cfg_path.parent, require=True)
         adapter_dir = existing[-1].parent
         _record_adapter_export_metadata(adapter_dir)
         return adapter_dir
@@ -345,6 +350,7 @@ def ensure_peft_adapter_exported(
         )
     for cfg_path in exported:
         validate_lora_alpha_metadata(cfg_path)
+        validate_adapter_weight_files(cfg_path.parent, require=True)
     adapter_dir = exported[-1].parent
     _record_adapter_export_metadata(adapter_dir)
     return adapter_dir
@@ -360,6 +366,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--model-path", default=None, help="Alias for --base-model")
     ap.add_argument("--lr", type=float, default=LOCKED_LR)
     ap.add_argument("--steps", type=int, default=LOCKED_STEPS)
+    ap.add_argument(
+        "--arm-preset",
+        default=None,
+        help="Select gate5b.arm_presets entry (arm2b|arm1|arm2a)",
+    )
     ap.add_argument("--dry-run", action="store_true")
     return ap.parse_args(argv)
 
@@ -390,7 +401,14 @@ def main(argv: list[str] | None = None) -> int:
     model_info = resolve_model_path_info(args.model_path or args.base_model)
     model_path = model_info["model_path"]
     overrides["actor_rollout_ref.model.path"] = model_path
-    config_path = compose_verl_config(verl_dir, args.config, out_dir, overrides, model_path=model_path)
+    config_path = compose_verl_config(
+        verl_dir,
+        args.config,
+        out_dir,
+        overrides,
+        model_path=model_path,
+        arm_preset=args.arm_preset,
+    )
     cmd = build_main_ppo_cmd(config_path)
     meta: dict[str, Any] = {
         "script": "scripts/verl_movement_gate_3step.py",
@@ -420,7 +438,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(meta, ensure_ascii=False, indent=2))
         return 0
 
-    proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=subprocess_env(verl_dir))
+    from gate5b.evidence_collector import reset_runtime_evidence
+
+    reset_runtime_evidence(out_dir)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=subprocess_env(verl_dir, composed_config=config_path),
+    )
     meta["returncode"] = proc.returncode
     if proc.returncode != 0:
         meta["status"] = "verl_failed"
@@ -441,6 +466,11 @@ def main(argv: list[str] | None = None) -> int:
     meta["adapter_dir"] = str(adapter_dir)
     meta["adapter_config_path"] = str(adapter_config_path)
     meta["adapter_config_sha256"] = sha256_file(adapter_config_path)
+    adapter_weights = validate_adapter_weight_files(adapter_dir, require=True)
+    meta["adapter_weight_files"] = [str(p) for p in adapter_weights["weight_files"]]
+    meta["adapter_weight_sha256"] = {
+        Path(p).name: sha256_file(p) for p in adapter_weights["weight_files"]
+    }
     meta["adapter_export_meta_path"] = str(adapter_dir / "adapter_export_meta.json")
     probe_jobs = {
         "real": (adapter_dir, 1.0),

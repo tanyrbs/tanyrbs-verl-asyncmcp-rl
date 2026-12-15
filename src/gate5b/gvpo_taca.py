@@ -413,14 +413,17 @@ def gate5b_adv_est(
     config: Any = None,
     non_tensor_batch: dict[str, Any] | None = None,
     records: list[TrajectoryRecord] | None = None,
+    allow_generic_fallback: bool = False,
     **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """verl ``register_adv_est("gvpo_turn_drgrpo")`` compatible entry.
 
     When turn records are available (via ``records`` or
     ``non_tensor_batch["gate5b_trajs"]``), delegates to the full turn-aware
-    GVPO-TACA projection; otherwise applies zero-discount, std-free Dr.GRPO
-    group centering on terminal rewards (never raises/lowers shape).
+    GVPO-TACA projection.  Missing records fail closed by default: the legacy
+    generic Dr.GRPO terminal-centering path is available only through the
+    explicit ``allow_generic_fallback=True`` opt-in used by isolated unit
+    tests.  Production registration must never silently degrade to it.
     """
     if response_mask is None:
         response_mask = torch.ones_like(token_level_rewards, dtype=torch.bool)
@@ -470,7 +473,17 @@ def gate5b_adv_est(
                 advantages[row, :n] = adv[:n]
         return advantages, advantages.clone()
 
-    # Generic fallback: terminal reward = sum of token rewards, gamma=1.0, no std normalization.
+    # Missing records must fail closed unless the caller explicitly opts into
+    # the legacy generic path (unit tests / non-Gate5b diagnostics only).
+    opt_in = bool(allow_generic_fallback or kwargs.get("allow_generic_fallback", False))
+    if not opt_in and not bool(_cfg("allow_generic_fallback", False)):
+        raise ValueError(
+            "gate5b fail-closed: gate5b_adv_est requires non-empty turn records "
+            "via records/non_tensor_batch['gate5b_trajs']; refusing silent generic Dr.GRPO fallback"
+        )
+
+    # Explicitly opted-in generic fallback: terminal reward = sum of token
+    # rewards, gamma=1.0, no std normalization.
     with torch.no_grad():
         rewards = (token_level_rewards.float() * response_mask.float()).sum(dim=-1)
         bsz = rewards.numel()

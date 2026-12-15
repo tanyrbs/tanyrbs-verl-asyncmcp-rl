@@ -62,9 +62,13 @@ def test_gate7_repro_audit_passes_on_real_frozen_data(tmp_path: Path) -> None:
     assert cleaning["deduplicated_unique_total_tasks"] == 8150
     assert cleaning["verifier_duplicate_extras"] == 9
     assert len(cleaning["environments_with_duplicate_verifiers"]) == 8
-    assert cleaning["unique_clean_tasks"] == 6761
-    assert cleaning["split"]["train"]["unique_clean_tasks"] == 6105
+    assert cleaning["null_action_fp_count"] == 1387
+    assert cleaning["verifier_error_count"] == 2
+    assert cleaning["malformed_short_task_count"] == 1
+    assert cleaning["unique_clean_tasks"] == 6760
+    assert cleaning["split"]["train"]["unique_clean_tasks"] == 6104
     assert cleaning["split"]["unseen"]["unique_clean_tasks"] == 656
+    assert cleaning["partition_accounting"]["consistent"] is True
     assert cleaning["split"]["train"]["envs"] == 735
     assert cleaning["split"]["unseen"]["envs"] == 80
     q = cleaning["runtime_quarantine"]
@@ -590,11 +594,16 @@ def test_arm0_config_and_sft_builder_and_gates(tmp_path: Path) -> None:
     adapter.write_text(json.dumps({"peft_type": "LORA", "r": 32, "lora_alpha": 32}), encoding="utf-8")
     entropy = tmp_path / "entropy.json"
     entropy.write_text(json.dumps({"entropy_nats": 0.45, "num_probe_prompts": 64}), encoding="utf-8")
+    _prov = {
+        "protocol": "bfcl_v4_path_b",
+        "num_runs": 3,
+        "source_command": "python scripts/eval_arm0_gates.py --bfcl-path-b",
+    }
     base_bfcl = tmp_path / "base_bfcl.json"
-    base_bfcl.write_text(json.dumps({"overall": 0.60, "multi_turn": 0.55}), encoding="utf-8")
+    base_bfcl.write_text(json.dumps({"overall": 0.60, "multi_turn": 0.55, **_prov}), encoding="utf-8")
     arm0_bfcl = tmp_path / "arm0_bfcl.json"
     arm0_bfcl.write_text(
-        json.dumps({"overall": 0.595, "multi_turn": 0.545, "solvable_false_refusal_rate": 0.01}),
+        json.dumps({"overall": 0.595, "multi_turn": 0.545, "solvable_false_refusal_rate": 0.01, **_prov}),
         encoding="utf-8",
     )
     pass_out = tmp_path / "gate_pass"
@@ -625,10 +634,13 @@ def test_arm0_config_and_sft_builder_and_gates(tmp_path: Path) -> None:
     def run_gate_case(name: str, **overrides: Any) -> dict[str, Any]:
         a_path = overrides.get("adapter_path", adapter)
         e_obj = overrides.get("entropy_obj", {"entropy_nats": 0.45, "num_probe_prompts": 64})
-        a0_obj = overrides.get(
-            "arm0_bfcl_obj",
-            {"overall": 0.595, "multi_turn": 0.545, "solvable_false_refusal_rate": 0.01},
-        )
+        a0_obj = {
+            **_prov,
+            **overrides.get(
+                "arm0_bfcl_obj",
+                {"overall": 0.595, "multi_turn": 0.545, "solvable_false_refusal_rate": 0.01},
+            ),
+        }
         e_path = tmp_path / f"{name}_entropy.json"
         e_path.write_text(json.dumps(e_obj), encoding="utf-8")
         a0_path = tmp_path / f"{name}_arm0_bfcl.json"
@@ -677,6 +689,27 @@ def test_arm0_config_and_sft_builder_and_gates(tmp_path: Path) -> None:
         arm0_bfcl_obj={"overall": 0.595, "multi_turn": 0.545, "solvable_false_refusal_rate": 0.025},
     )
     assert v["gates"]["gate3_bfcl_and_false_refusal"]["passed"] is False
+
+    # Synthetic score JSON without BFCL Path B / >=3-run / command provenance fails closed.
+    no_prov = tmp_path / "no_prov_arm0.json"
+    no_prov.write_text(
+        json.dumps({"overall": 0.595, "multi_turn": 0.545, "solvable_false_refusal_rate": 0.01}),
+        encoding="utf-8",
+    )
+    out_no_prov = tmp_path / "gate_no_prov"
+    rc_no_prov = gate_mod.main(
+        [
+            "--adapter-config", str(adapter),
+            "--entropy-json", str(entropy),
+            "--base-bfcl", str(base_bfcl),
+            "--arm0-bfcl", str(no_prov),
+            "--out-dir", str(out_no_prov),
+        ]
+    )
+    assert rc_no_prov != 0
+    v_no_prov = json.loads((out_no_prov / "arm0_gate_verdict.json").read_text(encoding="utf-8"))
+    assert v_no_prov["gates"]["gate3_bfcl_and_false_refusal"]["passed"] is False
+    assert any("provenance" in err for err in v_no_prov["gates"]["gate3_bfcl_and_false_refusal"]["errors"])
 
 
 def test_drive_upload_bundle_step4_data_and_gate5b_lean(tmp_path: Path) -> None:
