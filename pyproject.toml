@@ -5,13 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gate5b"
 version = "0.0.1"
-description = "Gate 5b verl@9cd40aa plugin, reward, AWM agent loop and offline audit tooling (CPU dev metadata only)."
+description = "verl@9cd40aa v1 plugin, RSC/Arm losses, reward, AWM agent loop and eval tooling."
 requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
 dev = [
-    "pytest",
     "pyyaml",
     "omegaconf",
 ]
@@ -22,7 +21,3 @@ package-dir = { "" = "src" }
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["gate5b*"]
-
-[tool.pytest.ini_options]
-python_files = ["test_*.py", "gate5b_smoke.py"]
-testpaths = ["tests/ds_audit"]

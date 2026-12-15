@@ -1,33 +1,35 @@
 # AsyncMCP-RL-v2
 
-面向多轮有状态 MCP 工具智能体的异步离策略强化学习项目（`Qwen3-4B-Instruct-2507` + `verl@9cd40aa` + `OpenEnv@be4c714`）。
+多轮有状态 MCP 工具智能体 RL（`Qwen3-4B-Instruct-2507` + `verl@9cd40aa` v1 + Ray + TransferQueue + `OpenEnv@be4c714` AWM-1K）。
 
-> 本文件仅为**仓库文档地图**，不维护任何实时实验状态或指标数字。新窗口接手请按下方 **5 份最小读单**进入。
+- 目标、核心思想与硬约束：[PROTOCOL.md](PROTOCOL.md)
+- verl 修改 / RL 算法 / 工程实现与版本记录：[DESIGN_v1.md](DESIGN_v1.md)
+- 待拍板事项：[DECISIONS.md](DECISIONS.md)
 
----
+## 目录
+- `configs/`：`base.yaml` + `hardware/autodl_4x4090.yaml` + `arms/{arm0_sft,arm0_rl,arm1_dapo,arm2a_sfc,arm2b_rsc}.yaml` + `eval/{awm_unseen,bfcl_v4}.yaml`；运行时按 `base <- hardware <- arm <- overrides` 用 OmegaConf 组合。
+- `src/gate5b/`：agent loop、共享 prompt/schema、reward、advantage、RSC loss 钩子、boundary/pool 构建、Arm0 SFT 构建、统计、telemetry、runner。
+- `scripts/`：`train_verl.py`（训练主入口）、`eval_base_awm_unseen.py`、`eval_base_bfcl.py`、`build_arm0_sft_dataset.py`、`train_arm0_sft.py`、`export_arm0_messages.py`、`build_prod_pool_2000.py`、`merge_pool_outcomes.py`、`awm_env_server.py`、`bootstrap_repro_env.py`、`validate_verl_patch.py`、`audit_tool_schema_lengths.py`。
+- `patches/verl_9cd40aa_gate5b.patch`：对 verl@9cd40aa 的最小修改。
+- `runs/<run_id>/manifest.json`：统一记录 resolved config、git SHA、数据 SHA256、关键参数与日志路径。
 
-## 新窗口 5 份必读
+## 快速使用
+```bash
+# 1) 准备/校验环境
+python scripts/bootstrap_repro_env.py --print-install-commands
+python scripts/validate_verl_patch.py --verl-dir <verl@9cd40aa>
 
-1. [docs/00_THESIS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/00_THESIS.md) — 项目立意、科学问题、算法主线、目标指标、预算与判据
-2. [docs/01_CONTRACT.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/01_CONTRACT.md) — 锁定 commit、vLLM/LoRA/采样/logprobs/真 `verl` 与评测硬契约
-3. [docs/02_GOVERNANCE.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/02_GOVERNANCE.md) — 三角色、单写者、path+SHA 证据与单一真相文档规则
-4. [docs/RUN_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/RUN_REGISTRY.md) — 全仓唯一实验总表（一行一 run）
-5. 目标实验目录（或全局接力棒 [HANDOFF.md](file:///D:/00_project/AsyncMCP-RL-v2/HANDOFF.md)）
+# 2) 启动 verl 训练（arm/hardware 一行切换；--dry-run 只组合配置与 manifest）
+python scripts/train_verl.py --hardware autodl_4x4090 --arm arm2b_rsc \
+  --verl-dir <verl@9cd40aa> --train-files runs/pool_prod_2000.jsonl \
+  --val-files runs/awm_unseen_250.jsonl --out-dir runs/arm2b_80step --dry-run
 
----
+# 3) Arm 0 SFT 数据与训练
+python scripts/build_arm0_sft_dataset.py --trajectories <rollouts.jsonl> --out-dir runs/arm0_sft
+python scripts/train_arm0_sft.py --config configs/arms/arm0_sft.yaml --dataset runs/arm0_sft/arm0_sft_train.jsonl
 
-## 核心导航
-
-- **跨窗口接力棒（≤1 页）**：[HANDOFF.md](file:///D:/00_project/AsyncMCP-RL-v2/HANDOFF.md)
-- **全仓文档地图与旧→新映射**：[docs/DOC_MAP.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/DOC_MAP.md)
-- **总表与附表**：[RUN_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/RUN_REGISTRY.md) | [POOL_REGISTRY.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/POOL_REGISTRY.md) | [CLAIM_LEDGER.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/CLAIM_LEDGER.md) | [DECISIONS.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/DECISIONS.md) | [EVIDENCE_MANIFEST.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/EVIDENCE_MANIFEST.md)
-- **Gate 5b 现行审计**：[docs/audit/gate5b_p0_2026-12-15.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/gate5b_p0_2026-12-15.md)
-- **分实验目录**：
-  - [ARM2B_RSC_TIS](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/ARM2B_RSC_TIS/STATUS.md)（旗舰 `RSC+TIS`）
-  - [ARM1_DAPO_TIS](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/ARM1_DAPO_TIS/STATUS.md)（基线 `DAPO+TIS`）
-  - [ARM2A_SFC_KL](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/ARM2A_SFC_KL/STATUS.md)（对照 `SFC+KL`）
-  - [ARM0_SFT](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/ARM0_SFT/STATUS.md)（冷启动 SFT）
-  - [BASELINE](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/BASELINE/STATUS.md)（Base 评测与 Gate 1–7）
-- **合同 / 现行裁决 / 原始证据与审计报告**：`docs/tasks/` | `docs/audit/` | `docs/DECISIONS.md` + `docs/CLAIM_LEDGER.md`（`docs/reviews/` 为 `DEC-007` 冻结只读历史参考）
-- **根治理文件**：[OWNERS.md](file:///D:/00_project/AsyncMCP-RL-v2/OWNERS.md) | [AGENTS.md](file:///D:/00_project/AsyncMCP-RL-v2/AGENTS.md)
-- **历史归档与只读参考**：`docs/archive/2026-12-14/` | `docs/archive/2026-12-15/` | `docs/plan/` | `docs/reference/`
+# 4) 评测
+python scripts/eval_base_awm_unseen.py --config configs/eval/awm_unseen.yaml \
+  --csv data/frozen/awm_unseen_250.csv --out-dir runs/base_awm
+python scripts/eval_base_bfcl.py --config configs/eval/bfcl_v4.yaml --run-idx 1
+```

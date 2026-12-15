@@ -138,77 +138,79 @@ def run_patch_validation(verl_dir: Path | None, patch_path: Path = DEFAULT_PATCH
     }
 
 
-def apply_arm_preset(cfg: dict[str, Any], preset: str | None) -> dict[str, Any]:
-    """Apply a declared ``gate5b.arm_presets`` entry to the composed config.
+def load_recipe_config(
+    *,
+    configs_dir: str | os.PathLike[str] | None = None,
+    hardware: str = "autodl_4x4090",
+    arm: str = "arm2b_rsc",
+) -> dict[str, Any]:
+    """Load layered recipe: base.yaml -> hardware/<hw>.yaml -> arms/<arm>.yaml."""
+    root = Path(configs_dir) if configs_dir is not None else REPO_ROOT / "configs"
+    base_path = root / "base.yaml"
+    if not base_path.is_file():
+        raise RunnerError(f"recipe base config missing: {base_path}")
+    merged = load_yaml(base_path)
+    hw_path = root / "hardware" / f"{hardware}.yaml"
+    if not hw_path.is_file():
+        raise RunnerError(f"unknown hardware overlay {hardware!r}: {hw_path}")
+    merged = deep_merge(merged, load_yaml(hw_path))
+    arm_path = root / "arms" / f"{arm}.yaml"
+    if not arm_path.is_file():
+        raise RunnerError(f"unknown arm overlay {arm!r}: {arm_path}")
+    merged = deep_merge(merged, load_yaml(arm_path))
+    return merged
 
-    This is the missing runtime consumer for the Arm 1 / Arm 2a / Arm 2b YAML
-    presets.  It updates both root ``gate5b.*`` fields and the two
-    ``rollout_correction`` scopes used by verl's actual loss path.
+
+def _mirror_rollout_correction(cfg: dict[str, Any]) -> None:
+    """Project RSC fields and mirror rollout_correction into the scopes workers read.
+
+    The root ``gate5b`` block stays the recipe-level source for loss_mode/beta/
+    lambda_leak/sfc_beta_0; only declared RolloutCorrectionConfig typed fields
+    are projected into ``actor.policy_loss.rollout_correction`` so verl's
+    structured ActorConfig conversion preserves them. TIS cap has one source:
+    ``rollout_correction.rollout_is_threshold`` (``gate5b.tis_cap`` is
+    rejected if it conflicts).
     """
-    if preset in (None, "", "default"):
-        return cfg
-    gate5b = cfg.get("gate5b")
-    presets = gate5b.get("arm_presets") if isinstance(gate5b, dict) else None
-    if not isinstance(presets, dict) or preset not in presets:
-        raise RunnerError(f"unknown gate5b arm preset: {preset!r}; available={sorted(presets or {})}")
-    values = presets[preset]
-    if not isinstance(values, dict):
-        raise RunnerError(f"gate5b.arm_presets.{preset} must be a mapping")
-    gate5b["arm_preset"] = preset
-    gate5b_direct = {
-        "loss_mode",
-        "beta",
-        "lambda_leak",
-        "tis_cap",
-        "l_norm",
-        "sfc_beta_0",
-        "effective_lag",
-    }
-    actor_direct = {"clip_ratio_low", "clip_ratio_high", "loss_mode"}
-    rollout_fields = {"rollout_is", "rollout_is_threshold", "score_centering", "rollout_rs", "rollout_rs_threshold"}
-    for key, value in values.items():
-        if key in gate5b_direct:
-            gate5b[key] = value
-        elif key in actor_direct:
-            actor = cfg.setdefault("actor_rollout_ref", {}).setdefault("actor", {})
-            target = actor
-            if key == "loss_mode":
-                target = actor.setdefault("policy_loss", {})
-            target[key] = value
-        elif key in rollout_fields:
-            for scope_path in (
-                "actor_rollout_ref.actor.policy_loss.rollout_correction",
-                "algorithm.rollout_correction",
-            ):
-                node: Any = cfg
-                for part in scope_path.split("."):
-                    node = node.setdefault(part, {})
-                node[key] = value
-        else:
-            gate5b[key] = value
-    # Keep gate5b.loss_mode as the effective runtime selector.
-    if "loss_mode" in values:
-        gate5b["loss_mode"] = values["loss_mode"]
-    return cfg
-
-
-def gate5b_runtime_env(cfg: dict[str, Any]) -> dict[str, str]:
-    """Resolve root gate5b config -> env vars consumed by the patched actor loss."""
-    gate5b = cfg.get("gate5b") if isinstance(cfg.get("gate5b"), dict) else {}
-    env: dict[str, str] = {}
-    direct = {
-        "loss_mode": "GATE5B_LOSS_MODE",
-        "beta": "GATE5B_BETA",
-        "lambda_leak": "GATE5B_LAMBDA_LEAK",
-        "tis_cap": "GATE5B_TIS_CAP",
-        "l_norm": "GATE5B_L_NORM",
-        "sfc_beta_0": "GATE5B_SFC_BETA_0",
-        "effective_lag": "GATE5B_EFFECTIVE_LAG",
-    }
-    for key, env_name in direct.items():
-        if key in gate5b and gate5b[key] is not None:
-            env[env_name] = str(gate5b[key])
-    return env
+    actor = cfg.get("actor_rollout_ref", {}).get("actor", {})
+    policy_loss = actor.get("policy_loss", {}) if isinstance(actor, dict) else {}
+    rc = policy_loss.get("rollout_correction") if isinstance(policy_loss, dict) else None
+    if not isinstance(rc, dict):
+        raise RunnerError(
+            "composed config missing actor_rollout_ref.actor.policy_loss.rollout_correction; "
+            "cannot project RSC/Arm settings"
+        )
+    gate5b_cfg = cfg.get("gate5b")
+    if not isinstance(gate5b_cfg, dict):
+        raise RunnerError("composed config missing root gate5b mapping; cannot project RSC settings")
+    projection = (
+        ("gate5b_loss_mode", "loss_mode"),
+        ("rsc_beta", "beta"),
+        ("rsc_lambda_leak", "lambda_leak"),
+        ("sfc_beta_0", "sfc_beta_0"),
+    )
+    for rc_field, gate5b_field in projection:
+        if gate5b_field not in gate5b_cfg or gate5b_cfg.get(gate5b_field) is None:
+            raise RunnerError(
+                f"composed gate5b.{gate5b_field} missing; cannot project to "
+                f"rollout_correction.{rc_field}"
+            )
+        rc[rc_field] = gate5b_cfg[gate5b_field]
+    if "tis_cap" in gate5b_cfg and gate5b_cfg.get("tis_cap") is not None:
+        threshold = rc.get("rollout_is_threshold")
+        if threshold is None or isinstance(threshold, bool):
+            raise RunnerError(
+                "gate5b.tis_cap requires rollout_correction.rollout_is_threshold numeric value"
+            )
+        try:
+            same = abs(float(threshold) - float(gate5b_cfg["tis_cap"])) <= 1e-12
+        except (TypeError, ValueError):
+            same = False
+        if not same:
+            raise RunnerError(
+                "gate5b.tis_cap conflicts with rollout_correction.rollout_is_threshold "
+                f"({gate5b_cfg['tis_cap']!r} != {threshold!r}); keep only rollout_is_threshold"
+            )
+    cfg.setdefault("algorithm", {})["rollout_correction"] = dict(rc)
 
 
 def _apply_overrides_plain(cfg: dict[str, Any], overrides: dict[str, Any]) -> None:
@@ -238,11 +240,12 @@ def build_runtime_env(
         "PYTHONPATH": os.pathsep.join(dict.fromkeys(paths)),
         "GATE5B_ENABLE_PLUGIN": "1",
         "GATE5B_PLUGIN_MODULE": "gate5b.register",
-        "GATE5B_BETA": "0.01",
-        "GATE5B_LAMBDA_LEAK": "0.5",
-        "GATE5B_LOSS_MODE": "rsc_tis",
-        "GATE5B_L_NORM": "512",
     }
+    # Ray workers do not reliably inherit driver env vars; propagate the AWM server
+    # endpoint (and optional shm override) explicitly into runtime_env.
+    for passthrough in ("GATE5B_AWM_SERVER_URL", "GATE5B_SHM_DIR"):
+        if os.environ.get(passthrough):
+            env[passthrough] = str(os.environ[passthrough])
     for key, value in (extra_env or {}).items():
         if value is not None:
             env[str(key)] = str(value)
@@ -321,46 +324,44 @@ def validate_data_file_paths(
 
 def compose_verl_config(
     verl_dir: Path,
-    overlay_path: str | os.PathLike[str],
     out_dir: str | os.PathLike[str],
     overrides: dict[str, Any] | None = None,
     *,
+    hardware: str = "autodl_4x4090",
+    arm: str = "arm2b_rsc",
     config_name: str = "composed_config",
     model_path: str | None = None,
-    arm_preset: str | None = None,
+    max_gpus: int | None = None,
+    configs_dir: str | os.PathLike[str] | None = None,
 ) -> Path:
-    """Compose verl ppo_trainer.yaml + Gate5b overlay + runtime_env into a standalone YAML.
+    """Compose verl ppo_trainer.yaml + layered recipe via OmegaConf.
 
-    ``model_path`` (if supplied) overrides ``actor_rollout_ref.model.path`` and
-    is recorded in the composed config so local Colab weights are used.
-    Fail-closed: raw ``.csv`` paths in ``data.train_files`` / ``data.val_files``
-    are rejected; only converted ``.jsonl`` / ``.parquet`` files are allowed.
+    Layers: verl base <- configs/base.yaml <- hardware/<hardware>.yaml
+    <- arms/<arm>.yaml <- explicit dotted overrides.  Resolves OmegaConf
+    interpolations exactly once after all layers are merged, mirrors the
+    single rollout_correction source into algorithm scope, validates topology
+    and JSONL/parquet data paths, and writes the resolved config.
     """
     config_root = verl_dir / "verl" / "trainer" / "config"
     if not (config_root / "ppo_trainer.yaml").exists():
         raise RunnerError(f"verl config dir not found: {config_root}")
-    overlay = load_yaml(overlay_path)
     try:
         from hydra import compose, initialize_config_dir
         from omegaconf import OmegaConf
     except Exception as exc:  # noqa: BLE001
         raise RunnerError(f"hydra/omegaconf unavailable: {exc}") from exc
     with initialize_config_dir(version_base=None, config_dir=str(config_root)):
-        cfg = compose(config_name="ppo_trainer", overrides=[])
-    # IMPORTANT: resolve=False preserves Hydra interpolations such as
-    # rollout.prompt_length=${oc.select:data.max_prompt_length,512}.  Resolving
-    # before applying the Gate5b overlay freezes the 512 defaults and causes
-    # runtime prompt truncation.  Resolve exactly once after all overrides.
-    plain = OmegaConf.to_container(cfg, resolve=False)
+        base_cfg = compose(config_name="ppo_trainer", overrides=[])
+    # Keep interpolations unresolved until every recipe layer/override is merged.
+    plain = OmegaConf.to_container(base_cfg, resolve=False)
     if not isinstance(plain, dict):
         raise RunnerError("composed verl config is not a mapping")
-    merged = deep_merge(plain, overlay)
-    apply_arm_preset(merged, arm_preset)
+    recipe = load_recipe_config(configs_dir=configs_dir, hardware=hardware, arm=arm)
+    merged = deep_merge(plain, recipe)
     _apply_overrides_plain(merged, overrides or {})
     if model_path:
         _apply_overrides_plain(merged, {"actor_rollout_ref.model.path": str(model_path)})
-    # Lock all actor/ref/critic/reward seed paths to 2026 (overlay only covered
-    # data/rollout; verl base YAML still carried seed=42 elsewhere).
+    # Keep a single rollout seed across actor/ref/critic/reward/data paths.
     for dotted in (
         "seed",
         "actor_rollout_ref.actor.fsdp_config.seed",
@@ -374,10 +375,17 @@ def compose_verl_config(
         "data.seed",
     ):
         _apply_overrides_plain(merged, {dotted: 2026})
+    _mirror_rollout_correction(merged)
     merged_oc = OmegaConf.create(merged)
     resolved = OmegaConf.to_container(merged_oc, resolve=True)
     if not isinstance(resolved, dict):
         raise RunnerError("resolved verl config is not a mapping")
+    from .p0_contracts import Gate5bContractError, validate_gate5b_topology
+
+    try:
+        validate_gate5b_topology(resolved, context=f"{hardware}/{arm}", max_gpus=max_gpus)
+    except Gate5bContractError as exc:
+        raise RunnerError(str(exc)) from exc
     validated_paths = validate_data_file_paths(resolved)
     if isinstance(resolved.get("data"), dict):
         resolved["data"].update(validated_paths)
@@ -396,11 +404,7 @@ def compose_verl_config(
             node[parts[-1]] = _resolve_existing_repo_path(node[parts[-1]], dotted)
     evidence_dir = (Path(out_dir).resolve() / "_runtime_evidence")
     evidence_dir.mkdir(parents=True, exist_ok=True)
-    env_vars = build_runtime_env(
-        verl_dir,
-        evidence_dir=evidence_dir,
-        extra_env=gate5b_runtime_env(resolved),
-    )
+    env_vars = build_runtime_env(verl_dir, evidence_dir=evidence_dir)
     ray_cfg = resolved.setdefault("ray_kwargs", {}).setdefault("ray_init", {})
     runtime_env = ray_cfg.setdefault("runtime_env", {})
     existing_env = dict(runtime_env.get("env_vars", {}) or {})
@@ -411,6 +415,108 @@ def compose_verl_config(
     out_path = out_dir / f"{config_name}.yaml"
     out_path.write_text(yaml.safe_dump(resolved, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return out_path
+
+
+def write_run_manifest(
+    run_dir: str | os.PathLike[str],
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+    config: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> Path:
+    """Write the single unified run manifest (config + SHAs + key params + logs)."""
+    import json
+
+    from .telemetry import collect_git_provenance, sha256_file
+
+    out = Path(run_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    resolved_cfg: dict[str, Any] = {}
+    cfg_sha = None
+    if config_path is not None:
+        p = Path(config_path)
+        if p.is_file():
+            cfg_sha = sha256_file(p)
+            try:
+                resolved_cfg = load_yaml(p)
+            except Exception:  # noqa: BLE001
+                resolved_cfg = {}
+    elif isinstance(config, dict):
+        resolved_cfg = dict(config)
+    data_sha: dict[str, Any] = {}
+    for key in ("train_files", "val_files"):
+        val = ((resolved_cfg.get("data") or {}).get(key)) if isinstance(resolved_cfg, dict) else None
+        values = val if isinstance(val, list) else [val]
+        for raw in values:
+            if not isinstance(raw, str) or not raw:
+                continue
+            p = Path(raw)
+            data_sha[raw] = sha256_file(p) if p.is_file() else None
+    prov = collect_git_provenance(REPO_ROOT)
+    key_params: dict[str, Any] = {}
+    if isinstance(resolved_cfg, dict):
+        arr = resolved_cfg.get("actor_rollout_ref") or {}
+        actor = arr.get("actor") or {}
+        model = arr.get("model") or {}
+        rollout = arr.get("rollout") or {}
+        trainer_cfg = resolved_cfg.get("trainer") or {}
+        gate5b_cfg = resolved_cfg.get("gate5b") or {}
+        key_params = {
+            "hardware": {
+                "nnodes": trainer_cfg.get("nnodes"),
+                "n_gpus_per_node": trainer_cfg.get("n_gpus_per_node"),
+                "trainer_mode": (trainer_cfg.get("v1") or {}).get("trainer_mode"),
+                "total_training_steps": trainer_cfg.get("total_training_steps"),
+            },
+            "model": model.get("path"),
+            "lora": {
+                "rank": model.get("lora_rank"),
+                "alpha": model.get("lora_alpha"),
+                "merge": (model.get("lora") or {}).get("merge"),
+            },
+            "loss_scale_factor": actor.get("loss_scale_factor"),
+            "loss_mode": gate5b_cfg.get("loss_mode"),
+            "advantage_mode": gate5b_cfg.get("advantage_mode"),
+            "rollout_correction": {
+                key: ((actor.get("policy_loss") or {}).get("rollout_correction") or {}).get(key)
+                for key in (
+                    "gate5b_loss_mode",
+                    "rsc_beta",
+                    "rsc_lambda_leak",
+                    "sfc_beta_0",
+                    "rollout_is",
+                    "rollout_is_threshold",
+                    "loss_type",
+                    "score_centering",
+                )
+            },
+            "rollout_n": rollout.get("n"),
+            "batch": {
+                "train_batch_size": (resolved_cfg.get("data") or {}).get("train_batch_size"),
+                "ppo_mini_batch_size": actor.get("ppo_mini_batch_size"),
+            },
+        }
+    manifest = {
+        "schema_version": "run_manifest_v1",
+        "git_head": prov.get("git_head"),
+        "git_head_short": prov.get("git_head_short"),
+        "git_dirty": prov.get("git_dirty"),
+        "config_path": str(config_path) if config_path is not None else None,
+        "config_sha256": cfg_sha,
+        "config": resolved_cfg,
+        "data_sha256": data_sha,
+        "key_params": key_params,
+        "logs": {},
+    }
+    if extra:
+        manifest.update(extra)
+    manifest_path = out / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return manifest_path
 
 
 def _load_jsonl_rows(path: str | os.PathLike[str]) -> list[dict[str, Any]]:

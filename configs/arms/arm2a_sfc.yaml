@@ -1,0 +1,18 @@
+# Arm 2a: SFC+KL (support-guarded forward KL without importance sampling).
+# loss_type=reinforce + score_centering; beta_t is frozen to the constant
+# sfc_beta_0=0.08 (no pseudo-dynamic effective-lag env chain).
+gate5b:
+  loss_mode: sfc_kl
+  sfc_beta_0: 0.08
+
+actor_rollout_ref:
+  actor:
+    policy_loss:
+      rollout_correction:
+        bypass_mode: true
+        loss_type: reinforce
+        rollout_is: null
+        rollout_is_threshold: null
+        rollout_is_batch_normalize: false
+        rollout_rs: null
+        score_centering: true

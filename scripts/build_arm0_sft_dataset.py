@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Build DEC-001 Arm 0 native Hermes SFT dataset (0 GPU-h local).
+"""Build Arm 0 native Hermes SFT dataset (simple RFT/STaR-style pipeline).
 
-Consumes verified training trajectories (JSONL with ``messages`` + optional
-``tools``) belonging to the 735 clean training environments and appends
-compliant 3-subclass Track B boundary refusal exemplars.  Fail-closed rejects
-unseen scenario/schema_sig/task/13-gram overlap, quarantined tasks, and
-non-native/malformed trajectories.
+Consumes base-rollout training trajectories (JSONL), keeps only official
+verifier successes (r_task>0 + complete verified metadata, no infra failure,
+no hallucinated tools, all called tools declared in real AWM schemas), drops
+duplicates, and rejects unseen overlap / quarantined tasks / malformed rows.
+Outputs Hermes/Qwen3 SFT JSONL ``{"messages": [...], "tools": [...]}``.
 """
 
 from __future__ import annotations

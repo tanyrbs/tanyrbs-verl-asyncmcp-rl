@@ -1,0 +1,207 @@
+# Shared verl@9cd40aa recipe defaults for AsyncMCP-RL-v2.
+# Composed as: verl ppo_trainer.yaml <- configs/base.yaml <- configs/hardware/<hw>.yaml
+#              <- configs/arms/<arm>.yaml (all via OmegaConf merge in gate5b.runner).
+# arm/hardware-specific overrides live only in their own files; do not copy this
+# file into per-experiment overlays.
+
+seed: 2026
+
+actor_rollout_ref:
+  hybrid_engine: true
+  nccl_timeout: 600
+  actor:
+    strategy: fsdp
+    ppo_mini_batch_size: 16
+    use_dynamic_bsz: true
+    ppo_micro_batch_size: null
+    ppo_micro_batch_size_per_gpu: null
+    ppo_max_token_len_per_gpu: 16384
+    use_rollout_log_probs: true
+    loss_agg_mode: seq-mean-token-sum-norm
+    # verl native loss normalizer: seq-mean-token-sum-norm divides PG and KL
+    # token sums by this constant (512), eliminating padded microbatch length bias.
+    loss_scale_factor: 512
+    ppo_epochs: 1
+    use_kl_loss: false
+    use_fused_kernels: true
+    use_remove_padding: true
+    pad_to_length: false
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    entropy_coeff: 0.0
+    calculate_entropy: false
+    shuffle: false
+    grad_clip: 1.0
+    optim:
+      optimizer: AdamW
+      lr: 1.0e-5
+      lr_warmup_steps: 5
+      lr_scheduler_type: cosine
+      min_lr_ratio: 0.5
+      total_training_steps: 80
+      weight_decay: 0.01
+      clip_grad: 1.0
+    policy_loss:
+      loss_mode: bypass_mode
+      # Single source of truth for rollout correction; runner.compose_verl_config
+      # mirrors this block into algorithm.rollout_correction.
+      rollout_correction:
+        bypass_mode: true
+        loss_type: reinforce
+        rollout_is: token
+        rollout_is_threshold: 2.0
+        rollout_is_batch_normalize: false
+        rollout_rs: null
+        rollout_rs_threshold: null
+        score_centering: true
+    fsdp_config:
+      fsdp_size: 4
+      model_dtype: fp32
+      use_orig_params: false
+  model:
+    path: Qwen/Qwen3-4B-Instruct-2507
+    trust_remote_code: true
+    use_remove_padding: true
+    use_fused_kernels: true
+    lora_rank: 32
+    lora_alpha: 32
+    target_modules: all-linear
+    lora:
+      type: lora
+      merge: true
+      resync_base: false
+      rank: 32
+      alpha: 32
+      dropout: 0.0
+  rollout:
+    name: vllm
+    mode: async
+    temperature: 1.0
+    top_k: 63
+    top_p: 1.0
+    topk_log_probs: 64
+    calculate_log_probs: true
+    logprobs_mode: processed_logprobs
+    seed: 2026
+    n: 8
+    tensor_model_parallel_size: 1
+    data_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    gpu_memory_utilization: 0.55
+    max_model_len: 16384
+    max_num_batched_tokens: 16384
+    engine_kwargs:
+      vllm:
+        max_logprobs: 64
+    val_kwargs:
+      do_sample: false
+      temperature: 0.0
+      top_k: -1
+      top_p: 1.0
+      n: 1
+    multi_turn:
+      enable: true
+      format: hermes
+      max_assistant_turns: 8
+      max_user_turns: 8
+      max_parallel_calls: 1
+      max_tool_response_length: 1200
+    agent:
+      num_workers: 2
+      default_agent_loop: awm_mcp_agent
+      agent_loop_config_path: configs/gate5b_agent_loop.yaml
+
+data:
+  tokenizer: null
+  train_files: runs/pool_prod_2000.jsonl
+  val_files: runs/awm_unseen_250.jsonl
+  train_batch_size: 16
+  val_batch_size: null
+  # Prompt length covers the real AWM prompt distribution (baseline p50=4497,
+  # max=7093); never fail-close normal tasks on an arbitrary 3840 cap.
+  max_prompt_length: 8192
+  max_response_length: 2048
+  shuffle: true
+  seed: 2026
+  dataloader_num_workers: 0
+  return_raw_chat: true
+  truncation: error
+
+custom_reward_function:
+  path: src/gate5b/reward.py
+  name: compute_score
+
+reward:
+  num_workers: 2
+  custom_reward_function:
+    path: src/gate5b/reward.py
+    name: compute_score
+  reward_manager:
+    source: register
+    name: naive
+  reward_model:
+    enable: false
+    enable_resource_pool: false
+
+algorithm:
+  # Registered verl advantage estimator; behavior selected via gate5b.advantage_mode
+  # (default: simple group-centered terminal advantage = Dr.GRPO/DAPO-style;
+  # optional: gvpo_taca turn-aware hard/exec/TACA projection).
+  adv_estimator: gvpo_turn_drgrpo
+  gamma: 1.0
+  lam: 1.0
+  norm_adv_by_std_in_grpo: false
+  use_kl_in_reward: false
+  use_pf_ppo: false
+  filter_groups:
+    enable: true
+    metric: r_task
+    max_num_gen_batches: 0
+    max_inflight_gen_batches: 1
+
+gate5b:
+  plugin_module: gate5b.register
+  shm_dir: /dev/shm
+  reward_metric: r_task
+  # Arm selector: rsc_tis (Arm 2b, default) | sfc_kl (Arm 2a) | ppo_clip (Arm 1).
+  loss_mode: rsc_tis
+  # group_centered (default) | gvpo_taca (optional research switch).
+  advantage_mode: group_centered
+  b_exec_enabled: false
+  b_exec: 0.20
+  c_hard: 0.25
+  b_max: 0.20
+  a_clip: 2.5
+  # RSC numeric fields are projected by runner.compose_verl_config into the
+  # typed actor.policy_loss.rollout_correction fields (rsc_beta,
+  # rsc_lambda_leak, sfc_beta_0); TIS cap is single-sourced from
+  # rollout_correction.rollout_is_threshold.
+  beta: 0.01
+  lambda_leak: 0.5
+  # Arm 2a SFC+KL beta is a plain constant (no pseudo-dynamic env chain).
+  sfc_beta_0: 0.08
+  inject_fault_5xx: false
+
+trainer:
+  nnodes: 1
+  n_gpus_per_node: 4
+  use_v1: true
+  total_training_steps: 80
+  project_name: AsyncMCP-RL-v2
+  experiment_name: verl_run
+  default_local_dir: runs/verl_run/checkpoints
+  val_before_train: false
+  save_freq: 1
+  logger:
+    - console
+  resume_mode: disable
+  v1:
+    trainer_mode: sync
+    sampler:
+      max_off_policy_threshold: 14
+      max_off_policy_strategy: drop
+      sync_refill_failed_groups: true
+      poll_interval: 2.0
+
+transfer_queue:
+  enable: true

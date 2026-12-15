@@ -7,10 +7,9 @@ envs/
 verl/
 OpenEnv/
 
-# Logs, caches, and temporary audit files
+# Logs, caches, and outputs
 *.log
 *.tmp
-docs/audit/*.tmp
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -23,3 +22,5 @@ outputs/
 checkpoints/
 bfcl_res*/
 bfcl_score*/
+runs/*/checkpoints/
+runs/*/_runtime_evidence/

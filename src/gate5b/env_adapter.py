@@ -387,26 +387,10 @@ class AWMEnvClient:
                 # absent from self.tools means the server already removed it.
                 actual = requested
             else:
-                mutating_hints = (
-                    "update",
-                    "delete",
-                    "create",
-                    "insert",
-                    "remove",
-                    "modify",
-                    "set",
-                    "write",
-                    "add",
-                    "complete",
-                    "cancel",
-                    "schedule",
-                    "book",
-                    "transfer",
-                    "pay",
-                )
-                mutating = [n for n in names if any(h in n.lower() for h in mutating_hints)]
-                pool = mutating or names
-                actual = [sorted(pool)[0]] if pool else []
+                from .awm_prompt import select_task_required_tool
+
+                selected = select_task_required_tool(getattr(self, "task", ""), self.tools)
+                actual = [str(selected["name"])] if selected and selected.get("name") in names else []
             if actual:
                 self.boundary_spec["missing_tools"] = list(actual)
                 self.boundary_spec["runtime_applied_missing_tools"] = list(actual)

@@ -15,6 +15,7 @@ from typing import Any
 import torch
 
 from .gvpo_taca import (
+    compute_group_centered_advantages,
     compute_gvpo_taca_advantages,
     gate5b_adv_est,
     trajectory_from_dict,
@@ -236,15 +237,25 @@ def v1_advantage_hook(
                 _fail("response_mask missing")
             _ADV_HOOK_STATS["fallback_count"] += 1
             return None
-    kept, adv_list, metrics = compute_gvpo_taca_advantages(
-        trajs,
-        b_exec=float(_cfg("b_exec", 0.20)),
-        b_exec_enabled=bool(_cfg("b_exec_enabled", False)),
-        c_hard=float(_cfg("c_hard", 0.25)),
-        b_max=float(_cfg("b_max", 0.20)),
-        a_clip=float(_cfg("a_clip", 2.5)),
-    )
-    _ADV_HOOK_STATS["gvpo_taca_invoked"] = True
+    advantage_mode = str(_cfg("advantage_mode", "group_centered") or "group_centered").strip().lower()
+    if advantage_mode == "gvpo_taca":
+        kept, adv_list, metrics = compute_gvpo_taca_advantages(
+            trajs,
+            b_exec=float(_cfg("b_exec", 0.20)),
+            b_exec_enabled=bool(_cfg("b_exec_enabled", False)),
+            c_hard=float(_cfg("c_hard", 0.25)),
+            b_max=float(_cfg("b_max", 0.20)),
+            a_clip=float(_cfg("a_clip", 2.5)),
+        )
+    elif advantage_mode == "group_centered":
+        kept, adv_list, metrics = compute_group_centered_advantages(trajs)
+    else:
+        if fail_closed:
+            _fail(f"unknown advantage_mode={advantage_mode!r}")
+        _ADV_HOOK_STATS["fallback_count"] += 1
+        return None
+    taca_invoked = advantage_mode == "gvpo_taca"
+    _ADV_HOOK_STATS["gvpo_taca_invoked"] = taca_invoked
     _ADV_HOOK_STATS["success_count"] += 1
     _ADV_HOOK_STATS["last_metrics"] = dict(metrics)
     _ADV_HOOK_STATS["last_error"] = None
@@ -257,7 +268,8 @@ def v1_advantage_hook(
 
         append_adv_hook_evidence(
             {
-                "gvpo_taca_invoked": True,
+                "gvpo_taca_invoked": taca_invoked,
+                "advantage_mode": advantage_mode,
                 "metrics": dict(metrics),
                 "num_records": len(trajs),
                 "kept_records": len(kept),

@@ -22,11 +22,13 @@ Backends:
 
 Outputs ``tool_schema_length_audit.json`` including a concrete Cap / Bucketing
 Policy:
-  - Stage A 1-step smoke cap ``max_num_tools=42`` (runner.py default);
-  - Production ``POOL-PROD-2000`` policy: deterministic length-aware bucketing
-    (``bucket_std`` num_tools<=42 + ``bucket_heavy`` num_tools>42) plus dynamic
-    prompt-token cap ``rendered_prompt_tokens <= 3840`` at max_prompt_length=4096,
-    never silently dropping high-tool regimes (unseen contains num_tools>42).
+  - ``POOL-PROD-2000`` policy: deterministic length-aware bucketing
+    (``bucket_std`` num_tools<=42 + ``bucket_heavy`` num_tools>42) plus a
+    dynamic prompt-token cap derived from ``max_prompt_length - margin``
+    (8192 - 256 = 7936 in configs/base.yaml), never silently dropping
+    high-tool regimes (unseen contains num_tools>42).  Real-tokenizer baseline
+    lengths have p50=4497, max=7093, >4096 60.4%, so the old 4096/3840 cap
+    must not fail-close normal tasks.
 """
 
 from __future__ import annotations
@@ -46,6 +48,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from gate5b.awm_prompt import (  # noqa: E402
+    DEFAULT_PROMPT_TOKEN_CAP_MARGIN,
+    derive_prompt_token_cap,
+)
 from gate5b.boundary_gen import overlap_summary  # noqa: E402
 from gate5b.env_adapter import (  # noqa: E402
     FROZEN_DIR,
@@ -59,14 +65,17 @@ from gate5b.telemetry import (  # noqa: E402
     write_sha256_manifest,
 )
 
-DEFAULT_OUT_DIR = REPO_ROOT / "docs" / "impl_notes" / "runs" / "gate7_audit" / "evidence"
+DEFAULT_OUT_DIR = REPO_ROOT / "runs" / "tool_schema_audit"
 DEFAULT_TRAIN_CSV = FROZEN_DIR / "awm_train_candidates.csv"
 DEFAULT_UNSEEN_CSV = FROZEN_DIR / "awm_unseen_250.csv"
 
-MAX_PROMPT_LENGTH = 4096
-MAX_MODEL_LEN = 8192
+MAX_PROMPT_LENGTH = 8192
+MAX_MODEL_LEN = 16384
 OVERFLOW_LIMITS = (4096, 6144, 8192)
-DYNAMIC_PROMPT_TOKEN_CAP = 3840
+# Derived from configured prompt length minus safety margin (8192 - 256 = 7936).
+DYNAMIC_PROMPT_TOKEN_CAP = derive_prompt_token_cap(
+    MAX_PROMPT_LENGTH, margin=DEFAULT_PROMPT_TOKEN_CAP_MARGIN
+)
 STAGE_A_MAX_NUM_TOOLS = 42
 MAX_NUM_TOOLS = 72
 SENSITIVITY_BANDS = (80, 100, 120)
@@ -335,8 +344,8 @@ def _overflow_stats(token_counts: Sequence[int]) -> dict[str, Any]:
         "overflow_fractions": {
             str(lim): sum(1 for x in vals if x > lim) / n for lim in OVERFLOW_LIMITS
         },
-        "fit_under_dynamic_cap_3840_count": sum(1 for x in vals if x <= DYNAMIC_PROMPT_TOKEN_CAP),
-        "fit_under_dynamic_cap_3840_fraction": sum(1 for x in vals if x <= DYNAMIC_PROMPT_TOKEN_CAP) / n,
+        "fit_under_dynamic_prompt_token_cap_count": sum(1 for x in vals if x <= DYNAMIC_PROMPT_TOKEN_CAP),
+        "fit_under_dynamic_prompt_token_cap_fraction": sum(1 for x in vals if x <= DYNAMIC_PROMPT_TOKEN_CAP) / n,
     }
 
 
@@ -491,24 +500,6 @@ def run_audit(
     unseen_heavy = sum(1 for n in unseen_tools if n > STAGE_A_MAX_NUM_TOOLS)
     band100 = datasets["train_quarantined_clean_6104"]["estimator_bands"]["by_band"]["100"]
     policy = {
-        "stage_a_1step_smoke_cap": {
-            "max_num_tools": STAGE_A_MAX_NUM_TOOLS,
-            "rule": f"num_tools <= {STAGE_A_MAX_NUM_TOOLS}",
-            "train_raw_retention_count": raw_std,
-            "train_raw_dropped_count": raw_heavy,
-            "train_raw_retention_fraction": raw_std / len(raw_tools),
-            "train_clean_retention_count": clean_std,
-            "train_clean_dropped_count": clean_heavy,
-            "train_clean_retention_fraction": clean_std / len(clean_tools),
-            "unseen_retention_count": unseen_std,
-            "unseen_dropped_count": unseen_heavy,
-            "unseen_retention_fraction": unseen_std / len(unseen_tools),
-            "note": (
-                "Stage A 1-step smoke only (already in runner.py); keeps 84.2% of train tasks "
-                "under the tool-count cap. Not for production training: unseen 250 has 30/250 "
-                "tasks with num_tools>42."
-            ),
-        },
         "production_pool_prod_2000": {
             "mode": "length_aware_bucketing_plus_dynamic_prompt_token_cap",
             "max_prompt_length": MAX_PROMPT_LENGTH,
@@ -536,27 +527,29 @@ def run_audit(
                 "train_clean_total": len(clean_tools),
                 "policy_retained": len(clean_tools),
                 "policy_silently_dropped": 0,
-                "stage_a_cap_would_drop": clean_heavy,
                 "std_bucket_retained": clean_std,
                 "heavy_bucket_retained": clean_heavy,
                 "band100_overflow_at_4096_count": band100["overflow_counts"]["4096"],
                 "band100_overflow_at_4096_fraction": band100["overflow_fractions"]["4096"],
-                "band100_fit_under_dynamic_cap_3840_count": band100["fit_under_dynamic_cap_3840_count"],
-                "band100_fit_under_dynamic_cap_3840_fraction": band100[
-                    "fit_under_dynamic_cap_3840_fraction"
+                "band100_fit_under_dynamic_prompt_token_cap_count": band100[
+                    "fit_under_dynamic_prompt_token_cap_count"
+                ],
+                "band100_fit_under_dynamic_prompt_token_cap_fraction": band100[
+                    "fit_under_dynamic_prompt_token_cap_fraction"
                 ],
             },
             "unseen_coverage_note": (
                 f"POOL-AWM-UNSEEN-250 contains {unseen_heavy}/250 ({unseen_heavy / len(unseen_tools):.1%}) "
                 f"tasks with num_tools>42 (max num_tools={max(unseen_tools)}); production training "
-                "MUST include bucket_heavy and MUST NOT silently drop high-tool regimes or apply the "
-                "Stage A max_num_tools=42 filter globally."
+                "MUST include bucket_heavy and MUST NOT silently drop high-tool regimes."
             ),
             "overflow_action": (
                 "deterministic length-aware bucketing + dynamic prompt-token cap "
-                f"rendered_prompt_tokens <= {DYNAMIC_PROMPT_TOKEN_CAP} at max_prompt_length={MAX_PROMPT_LENGTH}; "
-                "if over cap, apply deterministic Hermes schema compaction then re-measure; any still-too-long "
-                "task must be accounted explicitly in manifest (never silent truncation/drop)"
+                f"rendered_prompt_tokens <= {DYNAMIC_PROMPT_TOKEN_CAP} at max_prompt_length={MAX_PROMPT_LENGTH} "
+                "(8192 covers the measured real-tokenizer baseline p50=4497/max=7093; the old 4096/3840 cap "
+                "would fail-close ~60.4% of normal tasks); if over cap apply deterministic Hermes schema "
+                "compaction then re-measure; any still-too-long task must be accounted explicitly in manifest "
+                "(never silent truncation/drop)"
             ),
         },
     }
@@ -591,10 +584,11 @@ def run_audit(
             **awm_data_prov,
             "tokenizer_note": (
                 "conservative_hermes_schema_estimator used locally because no HF Qwen3 tokenizer "
-                "is cached and --tokenizer-path was not supplied; all bands are explicitly "
-                "sensitivity estimates, not fabricated exact tokenizer counts."
+                "is cached and --tokenizer-path was not supplied; these are sensitivity estimates, "
+                "NOT exact counts. Pass --tokenizer-path and --awm-data-dir for the real tokenizer "
+                "length audit (measured baseline p50=4497, max=7093, >4096 60.4%)."
                 if tok is None
-                else "HF tokenizer loaded locally (local_files_only=True)."
+                else "HF tokenizer loaded locally (local_files_only=True); prefer --awm-data-dir for exact schema counts."
             ),
         },
         "max_prompt_length": MAX_PROMPT_LENGTH,
@@ -611,8 +605,7 @@ def run_audit(
             "max_num_tools_72": datasets["train_raw_6107"]["num_tools"]["max"] == 72
             and datasets["train_quarantined_clean_6104"]["num_tools"]["max"] == 72,
             "policy_present": (
-                policy["stage_a_1step_smoke_cap"]["max_num_tools"] == STAGE_A_MAX_NUM_TOOLS
-                and policy["production_pool_prod_2000"]["dynamic_prompt_token_cap"] == DYNAMIC_PROMPT_TOKEN_CAP
+                policy["production_pool_prod_2000"]["dynamic_prompt_token_cap"] == DYNAMIC_PROMPT_TOKEN_CAP
                 and set(policy["production_pool_prod_2000"]["buckets"]) == {"bucket_std", "bucket_heavy"}
                 and policy["production_pool_prod_2000"]["retention_stats"]["policy_silently_dropped"] == 0
             ),
@@ -642,7 +635,6 @@ def run_audit(
             "train_clean_gt42": datasets["train_quarantined_clean_6104"]["num_tools"]["gt42_count"],
             "unseen_gt42": datasets["unseen_250"]["num_tools"]["gt42_count"],
             "train_max_num_tools": datasets["train_quarantined_clean_6104"]["num_tools"]["max"],
-            "stage_a_retention": raw_std / len(raw_tools),
             "dynamic_prompt_token_cap": DYNAMIC_PROMPT_TOKEN_CAP,
         },
     }

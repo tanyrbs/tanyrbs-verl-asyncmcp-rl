@@ -26,13 +26,19 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 DEFAULT_PATCH = REPO_ROOT / "patches" / "verl_9cd40aa_gate5b.patch"
-DEFAULT_LOCK = REPO_ROOT / "docs" / "audit" / "environment.lock"
+DEFAULT_LOCK = REPO_ROOT / "environment.lock"
 PINNED_COMMIT = "9cd40aac10c2412ddb31fcc1728a14d0501e83a4"
 
 # Pre-image SHA256 at verl@9cd40aa (LF-normalized git blobs; environment.lock + git show verify).
 EXPECTED_PREIMAGE_SHA256 = {
     "verl/experimental/agent_loop/agent_loop.py": "8b41b26915012985da8396dfda18b0ea11eca5de041a833938f1c4fd3250145d",
     "verl/trainer/ppo/score_centering.py": "5dc264927a64e18fe6f17f7bc488bdedb692e89041ef834e9b42307dcccfb03b",
+    # Added in the 5-file patch so structured ActorConfig preserves typed RSC
+    # fields under policy_loss.rollout_correction. Hash computed from the
+    # pinned commit blob (raw.githubusercontent.com at 9cd40aa...); this path
+    # is not present in environment.lock's verl_file_hashes, so lock cross-check
+    # skips it rather than pretending it was locked there.
+    "verl/workers/config/rollout_correction.py": "91b2a51c597fe5ef12b19cf8ce029dbdda4c17e69e100d25113f26b17b30a5e5",
     "verl/trainer/ppo/v1/trainer_base.py": "e251485014ea9aee7de7692e512a5dbbc8d03c6ba33c6381ecf10c07e0585d32",
     "verl/trainer/ppo/v1/agent_loop_tq.py": "30e4c8c7abde334c5dddfb2177c7d48e0cd963e2d28612909210690c1ff462d2",
 }
@@ -250,3 +256,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

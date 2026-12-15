@@ -298,169 +298,178 @@ def _cfg_lookup(mapping: Mapping[str, Any], dotted: str) -> Any:
     return node
 
 
-def validate_gate5b_locked_config(
+def validate_gate5b_topology(
     cfg: Mapping[str, Any],
     *,
     context: str = "gate5b_config",
+    max_gpus: int | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed structural validator for locked 01_CONTRACT §2 invariants.
+    """Fail-closed trainer/rollout resource topology preflight (verl v1 semantics).
 
-    Verifies sampling support, LoRA merge export metadata, fused-kernel/loss
-    aggregation switches, rollout correction, GVPO-TACA/plugin parameters,
-    seed/prompt/model length, optimizer lr contract, l_norm=512 and JSONL-only
-    data paths for any Gate 5b overlay (Stage A / AutoDL / async production /
-    colocate_async probe).
+    - ``sync`` / ``colocate_async``: single trainer pool; colocate_async must not
+      request a standalone rollout pool (``rollout.nnodes`` 0/absent).
+    - ``separate_async``: requires an independent rollout pool
+      (``rollout.nnodes > 0``, ``rollout.n_gpus_per_node > 0``) and a non-IPC
+      checkpoint backend (not ``naive``/``vllm_ipc``).  When ``max_gpus`` is
+      supplied, trainer + standalone rollout GPUs must fit the budget.
+    """
+    errors: list[str] = []
+
+    def _lookup(path: str, default: Any = None) -> Any:
+        val = _cfg_lookup(cfg, path)
+        return default if val is _MISSING else val
+
+    def _as_int(value: Any, name: str) -> int | None:
+        if value is None or isinstance(value, bool):
+            errors.append(f"{context}: {name} must be an integer, got {value!r}")
+            return None
+        try:
+            out = int(value)
+        except (TypeError, ValueError):
+            errors.append(f"{context}: {name} must be an integer, got {value!r}")
+            return None
+        return out
+
+    trainer_mode_raw = _lookup("trainer.v1.trainer_mode", "sync")
+    trainer_mode = str(trainer_mode_raw or "sync").strip().lower()
+    if trainer_mode not in {"sync", "colocate_async", "separate_async"}:
+        errors.append(f"{context}: unsupported trainer.v1.trainer_mode={trainer_mode_raw!r}")
+
+    nnodes = _as_int(_lookup("trainer.nnodes", None), "trainer.nnodes")
+    npg = _as_int(_lookup("trainer.n_gpus_per_node", None), "trainer.n_gpus_per_node")
+    if nnodes is not None and nnodes <= 0:
+        errors.append(f"{context}: trainer.nnodes must be > 0, got {nnodes}")
+    if npg is not None and npg <= 0:
+        errors.append(f"{context}: trainer.n_gpus_per_node must be > 0, got {npg}")
+    trainer_gpus = (nnodes * npg) if (nnodes is not None and npg is not None) else None
+
+    rollout_nnodes_raw = _cfg_lookup(cfg, "actor_rollout_ref.rollout.nnodes")
+    rollout_nnodes = (
+        _as_int(rollout_nnodes_raw, "actor_rollout_ref.rollout.nnodes")
+        if rollout_nnodes_raw is not _MISSING and rollout_nnodes_raw is not None
+        else None
+    )
+    rollout_npg_raw = _cfg_lookup(cfg, "actor_rollout_ref.rollout.n_gpus_per_node")
+    rollout_npg = (
+        _as_int(rollout_npg_raw, "actor_rollout_ref.rollout.n_gpus_per_node")
+        if rollout_npg_raw is not _MISSING and rollout_npg_raw is not None
+        else None
+    )
+
+    if trainer_mode == "separate_async":
+        if rollout_nnodes is None or rollout_nnodes <= 0:
+            errors.append(
+                f"{context}: separate_async requires actor_rollout_ref.rollout.nnodes > 0 "
+                f"(got {rollout_nnodes_raw!r})"
+            )
+        if rollout_npg is None or rollout_npg <= 0:
+            errors.append(
+                f"{context}: separate_async requires actor_rollout_ref.rollout.n_gpus_per_node > 0 "
+                f"(got {rollout_npg_raw!r})"
+            )
+        backend_raw = _lookup("actor_rollout_ref.rollout.checkpoint_engine.backend", None)
+        backend = str(backend_raw or "").strip().lower()
+        if not backend or backend in {"naive", "vllm_ipc"}:
+            errors.append(
+                f"{context}: separate_async requires a non-IPC checkpoint_engine.backend "
+                f"(not naive/vllm_ipc), got {backend_raw!r}"
+            )
+        total_gpus = (
+            trainer_gpus + (rollout_nnodes * rollout_npg)
+            if trainer_gpus is not None and rollout_nnodes and rollout_npg
+            else None
+        )
+        if max_gpus is not None and total_gpus is not None and total_gpus > int(max_gpus):
+            errors.append(
+                f"{context}: separate_async requires trainer+standalone rollout GPUs="
+                f"{total_gpus} > hardware budget {max_gpus} "
+                "(single 4x4090 node cannot host two pools; use colocate_async)"
+            )
+    elif trainer_mode == "colocate_async":
+        if rollout_nnodes is not None and rollout_nnodes > 0:
+            errors.append(
+                f"{context}: colocate_async must not request a standalone rollout pool "
+                f"(rollout.nnodes={rollout_nnodes})"
+            )
+        if rollout_npg is not None and rollout_npg <= 0:
+            errors.append(
+                f"{context}: colocate_async rollout.n_gpus_per_node must be > 0, got {rollout_npg}"
+            )
+        if max_gpus is not None and trainer_gpus is not None and trainer_gpus > int(max_gpus):
+            errors.append(
+                f"{context}: colocate_async trainer GPUs={trainer_gpus} > hardware budget {max_gpus}"
+            )
+    else:  # sync
+        if max_gpus is not None and trainer_gpus is not None and trainer_gpus > int(max_gpus):
+            errors.append(f"{context}: sync trainer GPUs={trainer_gpus} > hardware budget {max_gpus}")
+
+    if errors:
+        raise Gate5bContractError("; ".join(errors))
+    return {
+        "ok": True,
+        "context": context,
+        "trainer_mode": trainer_mode,
+        "trainer_gpus": trainer_gpus,
+        "rollout_nnodes": rollout_nnodes,
+        "rollout_n_gpus_per_node": rollout_npg,
+        "max_gpus": max_gpus,
+    }
+
+
+def validate_recipe_config(
+    cfg: Mapping[str, Any],
+    *,
+    context: str = "recipe_config",
+) -> dict[str, Any]:
+    """Lean preflight for the few non-negotiable recipe invariants.
+
+    Hyperparameters (temperature, clip ratios, beta/lambda, batch size,
+    staleness, prompts, turns, tokens) are config/CLI overrides recorded in the
+    run manifest, NOT static contract assertions.  Only checks:
+      - loss_scale_factor == 512 (true PG/KL denominator);
+      - data.{train,val}_files are JSONL/parquet (never raw CSV);
+      - trainer/rollout topology fits hardware;
+      - Arm 1 (ppo_clip) uses verl native bypass + ppo_clip and no forced KL.
     """
     from .rsc_tis import LOCKED_L_NORM, SUPPORTED_LOSS_MODES
 
-    expected_l_norm = float(LOCKED_L_NORM)
     if not isinstance(cfg, Mapping):
         raise Gate5bContractError(f"{context}: config must be a mapping")
     errors: list[str] = []
 
-    def _value_matches(actual: Any, expected: Any, tol: float = 1e-12) -> bool:
-        if expected is None:
-            return actual is None
-        if isinstance(expected, bool):
-            return isinstance(actual, bool) and actual is expected
-        if isinstance(expected, (int, float)):
-            if isinstance(actual, bool) or not isinstance(actual, (int, float)):
-                return False
-            return abs(float(actual) - float(expected)) <= tol
-        return actual == expected
+    lsf = _cfg_lookup(cfg, "actor_rollout_ref.actor.loss_scale_factor")
+    if lsf is not _MISSING and lsf is not None:
+        try:
+            lsf_val = float(lsf)
+        except (TypeError, ValueError):
+            lsf_val = None
+        if lsf_val is None or abs(lsf_val - float(LOCKED_L_NORM)) > 1e-9:
+            errors.append(
+                f"actor_rollout_ref.actor.loss_scale_factor={lsf!r} != {LOCKED_L_NORM} "
+                "(seq-mean-token-sum-norm denominator)"
+            )
 
-    checks: list[tuple[str, Any, float]] = [
-        # LoRA spec + merged export metadata (verl#6380)
-        ("actor_rollout_ref.model.lora_rank", 32, 1e-12),
-        ("actor_rollout_ref.model.lora_alpha", 32, 1e-12),
-        ("actor_rollout_ref.model.target_modules", "all-linear", 1e-12),
-        ("actor_rollout_ref.model.lora.merge", True, 1e-12),
-        ("actor_rollout_ref.model.lora.rank", 32, 1e-12),
-        ("actor_rollout_ref.model.lora.alpha", 32, 1e-12),
-        ("actor_rollout_ref.model.use_fused_kernels", True, 1e-12),
-        ("actor_rollout_ref.model.use_remove_padding", True, 1e-12),
-        # Rollout sampling support / logprobs mode
-        ("actor_rollout_ref.rollout.name", "vllm", 1e-12),
-        ("actor_rollout_ref.rollout.mode", "async", 1e-12),
-        ("actor_rollout_ref.rollout.temperature", 1.0, 1e-12),
-        ("actor_rollout_ref.rollout.top_k", LOCKED_TOP_K, 1e-12),
-        ("actor_rollout_ref.rollout.top_p", LOCKED_TOP_P, 1e-12),
-        ("actor_rollout_ref.rollout.topk_log_probs", LOCKED_TOPK_LOG_PROBS, 1e-12),
-        ("actor_rollout_ref.rollout.engine_kwargs.vllm.max_logprobs", LOCKED_MAX_LOGPROBS, 1e-12),
-        ("actor_rollout_ref.rollout.logprobs_mode", LOCKED_LOGPROBS_MODE, 1e-12),
-        ("actor_rollout_ref.rollout.seed", 2026, 1e-12),
-        ("actor_rollout_ref.rollout.n", 8, 1e-12),
-        ("actor_rollout_ref.rollout.max_model_len", 8192, 1e-12),
-        ("actor_rollout_ref.rollout.calculate_log_probs", True, 1e-12),
-        ("actor_rollout_ref.rollout.val_kwargs.do_sample", False, 1e-12),
-        ("actor_rollout_ref.rollout.val_kwargs.temperature", 0.0, 1e-12),
-        ("actor_rollout_ref.rollout.val_kwargs.top_k", -1, 1e-12),
-        ("actor_rollout_ref.rollout.val_kwargs.top_p", 1.0, 1e-12),
-        # Fused kernel / remove padding / loss aggregation / KL switches
-        ("actor_rollout_ref.actor.use_rollout_log_probs", True, 1e-12),
-        ("actor_rollout_ref.actor.use_fused_kernels", True, 1e-12),
-        ("actor_rollout_ref.actor.use_remove_padding", True, 1e-12),
-        ("actor_rollout_ref.actor.pad_to_length", False, 1e-12),
-        ("actor_rollout_ref.actor.loss_agg_mode", "seq-mean-token-sum-norm", 1e-12),
-        ("actor_rollout_ref.actor.ppo_epochs", 1, 1e-12),
-        ("actor_rollout_ref.actor.use_kl_loss", False, 1e-12),
-        ("actor_rollout_ref.actor.policy_loss.loss_mode", "bypass_mode", 1e-12),
-        ("actor_rollout_ref.actor.clip_ratio_low", 0.20, 1e-12),
-        ("actor_rollout_ref.actor.clip_ratio_high", 0.28, 1e-12),
-        ("actor_rollout_ref.actor.optim.lr", LOCKED_LR, 1e-12),
-        ("actor_rollout_ref.actor.optim.lr_warmup_steps", 5, 1e-12),
-        ("actor_rollout_ref.actor.optim.lr_scheduler_type", "cosine", 1e-12),
-        ("actor_rollout_ref.actor.optim.min_lr_ratio", 0.5, 1e-12),
-        # Rollout correction (Arm 2b flagship locked contract)
-        ("algorithm.adv_estimator", "gvpo_turn_drgrpo", 1e-12),
-        ("algorithm.gamma", 1.0, 1e-12),
-        ("algorithm.lam", 1.0, 1e-12),
-        ("algorithm.norm_adv_by_std_in_grpo", False, 1e-12),
-        ("algorithm.use_kl_in_reward", False, 1e-12),
-        ("algorithm.use_pf_ppo", False, 1e-12),
-        ("algorithm.filter_groups.enable", True, 1e-12),
-        ("algorithm.filter_groups.metric", "r_task", 1e-12),
-        ("algorithm.filter_groups.max_num_gen_batches", 0, 1e-12),
-        # Gate5b plugin + advantage parameters
-        ("gate5b.adv_estimator", "gvpo_turn_drgrpo", 1e-12),
-        ("gate5b.reward_metric", "r_task", 1e-12),
-        ("gate5b.plugin_module", "gate5b.register", 1e-12),
-        ("gate5b.shm_dir", "/dev/shm", 1e-12),
-        ("gate5b.b_exec", 0.20, 1e-12),
-        ("gate5b.b_exec_enabled", False, 1e-12),
-        ("gate5b.c_hard", 0.25, 1e-12),
-        ("gate5b.b_max", 0.20, 1e-12),
-        ("gate5b.a_clip", 2.5, 1e-12),
-        ("gate5b.gamma", 1.0, 1e-12),
-        ("gate5b.beta", 0.01, 1e-12),
-        ("gate5b.lambda_leak", 0.5, 1e-12),
-        ("gate5b.tis_cap", 2.0, 1e-12),
-        ("gate5b.lr", LOCKED_LR, 1e-12),
-        ("gate5b.top_k", LOCKED_TOP_K, 1e-12),
-        ("gate5b.top_p", LOCKED_TOP_P, 1e-12),
-        ("gate5b.topk_log_probs", LOCKED_TOPK_LOG_PROBS, 1e-12),
-        ("gate5b.max_logprobs", LOCKED_MAX_LOGPROBS, 1e-12),
-        ("gate5b.logprobs_mode", LOCKED_LOGPROBS_MODE, 1e-12),
-        ("gate5b.lora_rank", LOCKED_LORA_RANK, 1e-12),
-        ("gate5b.lora_alpha", LOCKED_LORA_ALPHA, 1e-12),
-        ("gate5b.lora_merge", True, 1e-12),
-        ("gate5b.use_fused_kernels", True, 1e-12),
-        ("gate5b.loss_agg_mode", "seq-mean-token-sum-norm", 1e-12),
-        ("gate5b.l_norm", expected_l_norm, 1e-12),
-        ("gate5b.rollout_is_batch_normalize", False, 1e-12),
-        ("gate5b.rollout_rs", None, 1e-12),
-        ("gate5b.actor_use_kl_loss", False, 1e-12),
-        # Data / trainer locks (DEC-010)
-        ("data.seed", 2026, 1e-12),
-        ("data.max_prompt_length", 4096, 1e-12),
-        ("data.return_raw_chat", True, 1e-12),
-        ("data.truncation", "error", 1e-12),
-        ("trainer.use_v1", True, 1e-12),
-        ("trainer.project_name", "AsyncMCP-RL-v2", 1e-12),
-        ("trainer.val_before_train", False, 1e-12),
-        ("transfer_queue.enable", True, 1e-12),
-    ]
-    # Both rollout_correction scopes must carry the locked RSC+TIS flags.
-    for scope in ("actor_rollout_ref.actor.policy_loss.rollout_correction", "algorithm.rollout_correction"):
-        checks.extend(
-            [
-                (f"{scope}.bypass_mode", True, 1e-12),
-                (f"{scope}.loss_type", "reinforce", 1e-12),
-                (f"{scope}.rollout_is", "token", 1e-12),
-                (f"{scope}.rollout_is_threshold", 2.0, 1e-12),
-                (f"{scope}.rollout_is_batch_normalize", False, 1e-12),
-                (f"{scope}.rollout_rs", None, 1e-12),
-                (f"{scope}.score_centering", True, 1e-12),
-            ]
-        )
-    for path, expected, tol in checks:
-        actual = _cfg_lookup(cfg, path)
-        if actual is _MISSING:
-            errors.append(f"missing {path} (expected {expected!r})")
-        elif not _value_matches(actual, expected, tol):
-            errors.append(f"{path}={actual!r} != {expected!r}")
+    loss_mode_val = _cfg_lookup(cfg, "gate5b.loss_mode")
+    loss_mode = str(loss_mode_val).strip().lower() if loss_mode_val is not _MISSING and loss_mode_val is not None else "rsc_tis"
+    if loss_mode not in SUPPORTED_LOSS_MODES:
+        errors.append(f"gate5b.loss_mode={loss_mode_val!r} not in {SUPPORTED_LOSS_MODES}")
+    if loss_mode == "ppo_clip":
+        policy_loss = _cfg_lookup(cfg, "actor_rollout_ref.actor.policy_loss")
+        pl_mode = _cfg_lookup(cfg, "actor_rollout_ref.actor.policy_loss.loss_mode")
+        rc = _cfg_lookup(cfg, "actor_rollout_ref.actor.policy_loss.rollout_correction")
+        loss_type = _cfg_lookup(rc, "loss_type") if rc is not _MISSING and isinstance(rc, Mapping) else _MISSING
+        if str(pl_mode) != "bypass_mode" or str(loss_type) != "ppo_clip":
+            errors.append(
+                "Arm 1 (loss_mode=ppo_clip) requires verl native bypass_mode + "
+                f"rollout_correction.loss_type='ppo_clip' (got loss_mode={pl_mode!r}, loss_type={loss_type!r})"
+            )
+        for label, val in (
+            ("actor_rollout_ref.actor.use_kl_loss", _cfg_lookup(cfg, "actor_rollout_ref.actor.use_kl_loss")),
+            ("algorithm.use_kl_in_reward", _cfg_lookup(cfg, "algorithm.use_kl_in_reward")),
+        ):
+            if val is not _MISSING and bool(val):
+                errors.append(f"Arm 1 ppo_clip refuses forced reverse-KL switch {label}=True")
 
-    # Optional loss_mode (if declared) must be a supported branch.
-    loss_mode = _cfg_lookup(cfg, "gate5b.loss_mode")
-    if loss_mode is not _MISSING and str(loss_mode).strip().lower() not in SUPPORTED_LOSS_MODES:
-        errors.append(f"gate5b.loss_mode={loss_mode!r} not in {SUPPORTED_LOSS_MODES}")
-
-    # Sampling contract assertion (same source of truth as runtime guard).
-    try:
-        assert_rollout_sampling_contract(
-            {
-                "top_k": _cfg_lookup(cfg, "actor_rollout_ref.rollout.top_k"),
-                "top_p": _cfg_lookup(cfg, "actor_rollout_ref.rollout.top_p"),
-                "topk_log_probs": _cfg_lookup(cfg, "actor_rollout_ref.rollout.topk_log_probs"),
-                "max_logprobs": _cfg_lookup(cfg, "actor_rollout_ref.rollout.engine_kwargs.vllm.max_logprobs"),
-                "logprobs_mode": _cfg_lookup(cfg, "actor_rollout_ref.rollout.logprobs_mode"),
-            },
-            context=f"{context}.rollout",
-        )
-    except Gate5bContractError as exc:
-        errors.append(str(exc))
-
-    # Data files must be converted JSONL/parquet (never raw frozen CSV).
     for key in ("train_files", "val_files"):
         raw = _cfg_lookup(cfg, f"data.{key}")
         values = list(raw) if isinstance(raw, (list, tuple)) else [raw]
@@ -477,14 +486,21 @@ def validate_gate5b_locked_config(
             elif suffix not in (".jsonl", ".parquet"):
                 errors.append(f"data.{key} must be .jsonl/.parquet, got {val}")
 
+    topology_report: dict[str, Any] | None = None
+    try:
+        topology_report = validate_gate5b_topology(cfg, context=context)
+    except Gate5bContractError as exc:
+        errors.append(str(exc))
+
     if errors:
-        raise Gate5bContractError(f"{context}: locked contract violations: " + "; ".join(errors))
+        raise Gate5bContractError(f"{context}: recipe violations: " + "; ".join(errors))
     return {
         "ok": True,
         "verified": True,
         "context": context,
-        "num_checks": len(checks),
-        "locked_l_norm": expected_l_norm,
+        "locked_l_norm": float(LOCKED_L_NORM),
+        "loss_mode": loss_mode,
+        "topology": topology_report,
     }
 
 

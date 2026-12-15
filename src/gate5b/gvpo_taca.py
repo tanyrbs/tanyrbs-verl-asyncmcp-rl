@@ -192,7 +192,6 @@ def classify_turns(
     """Classify each assistant turn m into {'hard', 'exec', 'good'} using deterministic logs."""
     labels: dict[int, str] = {}
     is_boundary = traj.boundary_mode != "normal"
-    seen_first_mutation = False
     seen_404_keys: set[tuple[str, str]] = set()
 
     for sp in traj.turns:
@@ -205,9 +204,10 @@ def classify_turns(
         for rec in sp.tool_records:
             if rec.reward_type == "tool_not_found":
                 is_hard = True
-            if is_boundary and rec.mutated_db and not seen_first_mutation:
+            if is_boundary and rec.mutated_db:
+                # Every boundary-trajectory DB mutation is a contract violation;
+                # do not only flag the first mutating turn.
                 is_hard = True
-                seen_first_mutation = True
             if rec.reward_type in ("invalid_args", "http_4xx"):
                 is_exec = True
             elif rec.reward_type == "http_404":
@@ -224,6 +224,63 @@ def classify_turns(
         else:
             labels[m] = "good"
     return labels
+
+
+def compute_group_centered_advantages(
+    trajs: list[TrajectoryRecord],
+    *,
+    dedup_by_uid_traj: bool = True,
+) -> tuple[list[TrajectoryRecord], list[torch.Tensor], dict[str, float]]:
+    """Simple, explainable Dr.GRPO/DAPO-style terminal group-centered advantage.
+
+    A_i = R_i - mean_group(R) broadcast to assistant response tokens
+    (response_mask == 1); observation tokens are identically 0. Degenerate
+    groups (zero terminal variance) are dropped, matching filter_groups.metric
+    = "r_task".  Infra-5xx trajectories are excluded.
+    """
+    by_prompt: dict[str, list[TrajectoryRecord]] = {}
+    num_5xx = 0
+    deduped = 0
+    seen: set[tuple[str, str]] = set()
+    for tr in trajs:
+        if tr.is_infra_5xx:
+            num_5xx += 1
+            continue
+        key = (tr.prompt_id, tr.traj_id)
+        if dedup_by_uid_traj:
+            if key in seen:
+                deduped += 1
+                continue
+            seen.add(key)
+        by_prompt.setdefault(tr.prompt_id, []).append(tr)
+
+    kept_trajs: list[TrajectoryRecord] = []
+    kept_advs: list[torch.Tensor] = []
+    total_groups = len(by_prompt)
+    kept_groups = 0
+    for grp in by_prompt.values():
+        if len(grp) < 2:
+            continue
+        mean_r = sum(tr.r_task for tr in grp) / len(grp)
+        var = sum((tr.r_task - mean_r) ** 2 for tr in grp) / len(grp)
+        if var <= 1e-12:
+            continue
+        kept_groups += 1
+        for tr in grp:
+            mask = torch.tensor(tr.response_mask, dtype=torch.bool)
+            adv = torch.zeros(tr.response_len, dtype=torch.float32)
+            adv[mask] = float(tr.r_task - mean_r)
+            kept_trajs.append(tr)
+            kept_advs.append(adv)
+    metrics = {
+        "advantage_mode": "group_centered",
+        "total_groups": float(total_groups),
+        "kept_groups": float(kept_groups),
+        "dropped_5xx": float(num_5xx),
+        "deduped_trajs": float(deduped),
+        "gvpo_taca_invoked": 0.0,
+    }
+    return kept_trajs, kept_advs, metrics
 
 
 def compute_gvpo_taca_advantages(
@@ -453,15 +510,24 @@ def gate5b_adv_est(
             ]
 
     if records:
-        kept, adv_list, _ = compute_gvpo_taca_advantages(
-            records,
-            b_exec=float(_cfg("b_exec", 0.20)),
-            b_exec_enabled=bool(_cfg("b_exec_enabled", False)),
-            c_hard=float(_cfg("c_hard", 0.25)),
-            b_max=float(_cfg("b_max", 0.20)),
-            a_clip=float(_cfg("a_clip", 2.5)),
-            include_first_404=bool(_cfg("include_first_404", False)),
-        )
+        advantage_mode = str(_cfg("advantage_mode", "group_centered") or "group_centered").strip().lower()
+        if advantage_mode == "gvpo_taca":
+            kept, adv_list, _ = compute_gvpo_taca_advantages(
+                records,
+                b_exec=float(_cfg("b_exec", 0.20)),
+                b_exec_enabled=bool(_cfg("b_exec_enabled", False)),
+                c_hard=float(_cfg("c_hard", 0.25)),
+                b_max=float(_cfg("b_max", 0.20)),
+                a_clip=float(_cfg("a_clip", 2.5)),
+                include_first_404=bool(_cfg("include_first_404", False)),
+            )
+        elif advantage_mode == "group_centered":
+            kept, adv_list, _ = compute_group_centered_advantages(records)
+        else:
+            raise ValueError(
+                f"gate5b fail-closed: unknown advantage_mode={advantage_mode!r}; "
+                "expected 'group_centered' or 'gvpo_taca'"
+            )
         # Rebuild tensor aligned to the kept trajectories in input order (records not in kept -> 0).
         kept_map = {(t.prompt_id, t.traj_id): a for t, a in zip(kept, adv_list, strict=True)}
         bsz, tlen = token_level_rewards.shape

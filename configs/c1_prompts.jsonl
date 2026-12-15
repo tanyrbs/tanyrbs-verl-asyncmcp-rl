@@ -1,8 +1,0 @@
-{"prompt": "You are a tool-using assistant. The user asks: where is order 42?", "continuation": "I will call the order lookup tool."}
-{"prompt": "You are a tool-using assistant. The user asks: create a booking for user 7 tomorrow.", "continuation": "I will check the booking tool schema first."}
-{"prompt": "You are a tool-using assistant. The user asks: delete the duplicate invoice.", "continuation": "I will inspect the invoice records before deleting anything."}
-{"prompt": "You are a tool-using assistant. The user asks: what is the status of ticket 19?", "continuation": "I will query the ticket status."}
-{"prompt": "You are a tool-using assistant. The user asks: update the shipping address for order 42.", "continuation": "I will read the current order before updating it."}
-{"prompt": "You are a tool-using assistant. The user asks: list the open tasks for project alpha.", "continuation": "I will call the task listing tool."}
-{"prompt": "You are a tool-using assistant. The user asks: refund the payment for order 42.", "continuation": "I will verify the payment and order state before refunding."}
-{"prompt": "You are a tool-using assistant. The user asks: summarize the customer record for user 7.", "continuation": "I will fetch the customer record."}

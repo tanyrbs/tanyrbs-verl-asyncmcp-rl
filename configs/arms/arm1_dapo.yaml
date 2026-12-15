@@ -1,0 +1,22 @@
+# Arm 1: DAPO Clip-Higher + token IS semantics (verl native ppo_clip).
+# The policy loss is verl@9cd40aa's native bypass_mode + loss_type=ppo_clip
+# path: ratio = pi_current / pi_rollout with clip [0.2, 0.28] and
+# score_centering=true. TIS semantics are carried by the clipped ratio itself;
+# gate5b loss_mode=ppo_clip adds zero extra KL hook term (native only).
+gate5b:
+  loss_mode: ppo_clip
+
+actor_rollout_ref:
+  actor:
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    policy_loss:
+      loss_mode: bypass_mode
+      rollout_correction:
+        bypass_mode: true
+        loss_type: ppo_clip
+        rollout_is: token
+        rollout_is_threshold: 2.0
+        rollout_is_batch_normalize: false
+        rollout_rs: null
+        score_centering: true

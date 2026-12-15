@@ -1,0 +1,20 @@
+# Arm 0-RL: zero-SFT RL control (starts from Base W0 instead of Arm 0 SFT).
+# Uses the flagship Arm 2b objective with the default simple group-centered
+# terminal advantage; only the SFT initialization differs.
+gate5b:
+  loss_mode: rsc_tis
+  advantage_mode: group_centered
+  beta: 0.01
+  lambda_leak: 0.5
+
+actor_rollout_ref:
+  actor:
+    policy_loss:
+      rollout_correction:
+        bypass_mode: true
+        loss_type: reinforce
+        rollout_is: token
+        rollout_is_threshold: 2.0
+        rollout_is_batch_normalize: false
+        rollout_rs: null
+        score_centering: true

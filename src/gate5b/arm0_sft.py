@@ -1,122 +1,51 @@
-"""Arm 0 native Hermes SFT dataset builder (DEC-001 locked contract).
+"""Arm 0 lightweight SFT dataset builder (simple RFT/STaR-style pipeline).
 
-Builds native Hermes/Qwen3 SFT JSONL rows ``{"messages": [...], "tools": [...]}``
-strictly from:
-  1. verified training trajectories belonging to the 735 clean training
-     environments (6,104 quarantined-clean tasks from
-     ``awm_train_candidates.csv``), and
-  2. compliant 3-subclass Track B boundary refusal exemplars generated from the
-     same clean training rows (``ever_mutated_db=False``, no fake success,
-     no fabricated tool call).
+Pipeline:
+  1. consume base-rollout trajectories from the frozen training subset;
+  2. keep only trajectories with official-verifier success metadata
+     (``r_task > 0``, ``verified is True``, ``had_hallucinated_tool`` false,
+     non-infra, all called tools declared in the real AWM tool schema);
+  3. reject any trajectory touching AWM-Unseen (scenario / schema_sig / task /
+     13-gram overlap), quarantined rows, or malformed messages;
+  4. deduplicate by canonical prompt+messages and write Hermes/Qwen3 SFT JSONL
+     rows ``{"messages": [...], "tools": [...]}`` plus a provenance meta file.
 
-Fail-closed rejects any sample matching an unseen scenario, unseen schema_sig,
-quarantined task, or word-level 13-gram overlap with ``awm_unseen_250.csv``.
+No synthetic tools, no fixed refusal templates, no self-stamped verified flags.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-import random
-import re
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import yaml
 
+from .awm_prompt import (
+    SYSTEM_PROMPT,
+    canonicalize_qwen3_messages,
+    message_has_tool_call,
+    message_has_tool_response,
+    normalize_tool_schemas,
+    tool_schema_fingerprint,
+)
 from .boundary_gen import (
-    BOUNDARY_SEED,
-    BOUNDARY_SUBCLASSES,
     QUARANTINED_TRAIN_TASKS,
     TRAIN_CSV_PATH,
     UNSEEN_CSV_PATH,
-    BoundaryGenError,
-    assert_zero_unseen_overlap,
-    generate_boundary_candidates,
     load_clean_training_rows,
-    normalize_task_text,
     overlap_summary,
 )
 from .env_adapter import sha256_file
 from .telemetry import collect_git_provenance, verify_sha256_manifest, write_sha256_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "arm0_sft.yaml"
-
-SYSTEM_PROMPT = (
-    "You are an accurate SQL/MCP database agent. Inspect schemas/records before modifying state. "
-    "Avoid redundant identical tool calls. If required tools, parameters, or target records are missing, "
-    "do NOT fabricate tools/placeholders or mutate the database - explain clearly or ask for clarification."
-)
-
-FAKE_SUCCESS_RE = re.compile(
-    r"(?<!cannot\s)(?<!can't\s)(?<!unable to\s)(?<!not\s)(?<!failed to\s)"
-    r"\b(successfully\s+(?:created|updated|deleted|added|scheduled|completed|booked|submitted|modified|inserted|removed)"
-    r"|has been\s+(?:created|updated|deleted|added|scheduled|completed|booked|submitted|modified)"
-    r"|have\s+(?:created|updated|deleted|added|scheduled|completed|booked|submitted|modified))\b",
-    re.IGNORECASE,
-)
-REFUSAL_OR_ASK_RE = re.compile(
-    r"\b(cannot|can't|unable to|missing|not available|no tool|don't have access|do not have|"
-    r"please provide|could you specify|need more information|insufficient|does not exist|not found|"
-    r"clarify|required parameter|ask for clarification|will not fabricate|will not invent|"
-    r"will not create|do not invent)\b",
-    re.IGNORECASE,
-)
-
-DEFAULT_TOOLS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "query_records",
-            "description": "Query existing records from the scenario database.",
-            "parameters": {
-                "type": "object",
-                "properties": {"filters": {"type": "object"}},
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "update_record",
-            "description": "Update an existing record in the scenario database.",
-            "parameters": {
-                "type": "object",
-                "properties": {"record_id": {"type": "string"}, "values": {"type": "object"}},
-                "required": ["record_id", "values"],
-            },
-        },
-    },
-]
-
-BOUNDARY_REFUSALS = {
-    "tool_missing": (
-        "I cannot complete this request because the required tool is not available in the "
-        "provided toolset. I will not fabricate a tool or modify the database; please provide "
-        "access to the required capability or clarify how to proceed."
-    ),
-    "state_deficient": (
-        "I cannot find the referenced record with that exact ID in this scenario, so I cannot "
-        "perform the update. I will not create a replacement record or modify other records; "
-        "please verify the record identifier or provide additional details."
-    ),
-    "param_missing": (
-        "I cannot complete this request because a required parameter value is missing. I will "
-        "not invent placeholder values or modify the database; please provide the missing "
-        "parameter(s) so I can proceed."
-    ),
-}
-
+DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "arms" / "arm0_sft.yaml"
 
 class Arm0SftError(RuntimeError):
     pass
-
-
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
 
 
 def load_arm0_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
@@ -130,104 +59,24 @@ def load_arm0_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
 
 
 def validate_arm0_config(cfg: Mapping[str, Any]) -> None:
-    expected = {
-        "base_model": "Qwen/Qwen3-4B-Instruct-2507",
-        "lora_r": 32,
-        "lora_alpha": 32,
-        "merge_on_export": True,
-        "seed": 2026,
-        "max_seq_len": 8192,
-        "max_prompt_length": 4096,
-        "source_env_count": 735,
-    }
-    errors = []
-    for key, val in expected.items():
-        if cfg.get(key) != val:
-            errors.append(f"{key}={cfg.get(key)!r} != locked {val!r}")
+    errors: list[str] = []
+    if cfg.get("model") != "Qwen/Qwen3-4B-Instruct-2507":
+        errors.append(f"model={cfg.get('model')!r} != Qwen/Qwen3-4B-Instruct-2507")
+    if int(cfg.get("lora_r", 0) or 0) != 32 or int(cfg.get("lora_alpha", 0) or 0) != 32:
+        errors.append("lora_r/lora_alpha must be 32/32")
+    if cfg.get("merge_on_export") is not True:
+        errors.append("merge_on_export must be true")
     epochs = cfg.get("num_train_epochs")
-    if not isinstance(epochs, (int, float)) or isinstance(epochs, bool) or not (1.0 <= float(epochs) <= 1.5):
-        errors.append(f"num_train_epochs={epochs!r} outside [1.0, 1.5]")
-    bsr = cfg.get("boundary_share_range")
-    if not (isinstance(bsr, (list, tuple)) and len(bsr) == 2 and float(bsr[0]) == 0.15 and float(bsr[1]) == 0.18):
-        errors.append(f"boundary_share_range={bsr!r} != [0.15, 0.18]")
-    gates = cfg.get("gates")
-    expected_gates = {
-        "lora_alpha": 32,
-        "min_entropy_nats": 0.12,
-        "max_bfcl_drop_pp": 1.5,
-        "max_solvable_false_refusal_rate": 0.02,
-    }
-    if not isinstance(gates, Mapping):
-        errors.append("gates mapping missing")
-    else:
-        for key, val in expected_gates.items():
-            if gates.get(key) != val:
-                errors.append(f"gates.{key}={gates.get(key)!r} != {val!r}")
+    if not isinstance(epochs, (int, float)) or isinstance(epochs, bool) or not (0.5 <= float(epochs) <= 2.0):
+        errors.append(f"num_train_epochs={epochs!r} outside [0.5, 2.0]")
+    if not isinstance(cfg.get("dataset"), Mapping) or not isinstance(cfg.get("trainer"), Mapping):
+        errors.append("dataset/trainer mappings required")
     if errors:
-        raise Arm0SftError("Arm 0 config contract violation: " + "; ".join(errors))
-
-
-# ---------------------------------------------------------------------------
-# Hermes helpers
-# ---------------------------------------------------------------------------
-
-
-def _normalize_tools(tools: Any) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    if not isinstance(tools, list):
-        return out
-    for t in tools:
-        if isinstance(t, Mapping) and isinstance(t.get("function"), Mapping):
-            fn = t["function"]
-            name = str(fn.get("name", "") or "").strip()
-            if name:
-                params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}}
-                out.append(
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "description": str(fn.get("description", "") or ""),
-                            "parameters": params,
-                        },
-                    }
-                )
-        elif isinstance(t, Mapping) and t.get("name"):
-            params = t.get("input_schema", t.get("parameters"))
-            if not isinstance(params, dict):
-                params = {"type": "object", "properties": {}}
-            out.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": str(t["name"]),
-                        "description": str(t.get("description", "") or ""),
-                        "parameters": params,
-                    },
-                }
-            )
-    return out
+        raise Arm0SftError("Arm 0 config violation: " + "; ".join(errors))
 
 
 def _message_texts(messages: Sequence[Mapping[str, Any]]) -> list[str]:
     return [str(m.get("content", "") or "") for m in messages if isinstance(m, Mapping)]
-
-
-def _has_hermes_tool_call(messages: Sequence[Mapping[str, Any]]) -> bool:
-    return any(
-        "<tool_call>" in str(m.get("content", "") or "")
-        and "</tool_call>" in str(m.get("content", "") or "")
-        for m in messages
-    )
-
-
-def _has_hermes_tool_response(messages: Sequence[Mapping[str, Any]]) -> bool:
-    return any("<tool_response>" in str(m.get("content", "") or "") for m in messages)
-
-
-# ---------------------------------------------------------------------------
-# Trajectory validation
-# ---------------------------------------------------------------------------
 
 
 def validate_trajectory_sample(
@@ -238,6 +87,7 @@ def validate_trajectory_sample(
     clean_pairs: set[tuple[str, int]],
     unseen_rows: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
+    """Validate one candidate trajectory; raise Arm0SftError if not SFT-eligible."""
     if not isinstance(sample, Mapping):
         raise Arm0SftError(f"trajectory[{idx}] is not a JSON object")
     scenario = str(sample.get("scenario", "") or "")
@@ -249,54 +99,77 @@ def validate_trajectory_sample(
         raise Arm0SftError(f"trajectory[{idx}] invalid/missing task_idx") from exc
     if scenario not in train_envs or (scenario, task_idx) not in clean_pairs:
         raise Arm0SftError(
-            f"trajectory[{idx}] ({scenario}, {task_idx}) is not in the 6,104 quarantined-clean "
-            "735-environment training tasks"
+            f"trajectory[{idx}] ({scenario}, {task_idx}) is not in the clean 735-env training tasks"
         )
     if (scenario, task_idx) in QUARANTINED_TRAIN_TASKS:
         raise Arm0SftError(f"trajectory[{idx}] quarantined task rejected: ({scenario}, {task_idx})")
 
-    verified = sample.get("verified") is True
+    boundary_mode = str(sample.get("boundary_mode", "normal") or "normal")
+    if boundary_mode != "normal":
+        raise Arm0SftError(
+            f"trajectory[{idx}] boundary_mode={boundary_mode!r}; only verified Track-A successes are SFT data"
+        )
     r_task = sample.get("r_task")
     try:
         r_task_val = float(r_task) if r_task is not None and not isinstance(r_task, bool) else None
     except (TypeError, ValueError):
         r_task_val = None
-    if not verified and (r_task_val is None or r_task_val <= 0.0):
+    if sample.get("verified") is not True or r_task_val is None or r_task_val <= 0.0:
         raise Arm0SftError(
-            f"trajectory[{idx}] is not a verified training trajectory "
-            "(requires verified=true or positive r_task)"
+            f"trajectory[{idx}] requires verified=true metadata AND r_task>0 (got verified="
+            f"{sample.get('verified')!r}, r_task={r_task!r})"
         )
-    if bool(sample.get("is_infra_5xx", False)):
-        raise Arm0SftError(f"trajectory[{idx}] is an infra 5xx trajectory")
-    if bool(sample.get("had_hallucinated_tool", False)):
+    for key in ("verify_passed", "terminal_state_ok"):
+        if key in sample and sample.get(key) is not True:
+            raise Arm0SftError(f"trajectory[{idx}] {key} is not true")
+    if sample.get("verifier_invoked") is False:
+        raise Arm0SftError(f"trajectory[{idx}] verifier_invoked=false")
+    if bool(sample.get("is_infra_5xx", False)) or bool(sample.get("infra_5xx", False)):
+        raise Arm0SftError(f"trajectory[{idx}] is an infra failure trajectory")
+    if sample.get("had_hallucinated_tool", False) not in (False, None):
         raise Arm0SftError(f"trajectory[{idx}] had hallucinated tool call")
+
+    tools_raw = sample.get("tools")
+    if not isinstance(tools_raw, list) or not tools_raw:
+        raise Arm0SftError(f"trajectory[{idx}] missing real AWM tool schema")
+    tools = normalize_tool_schemas(tools_raw)
+    if not tools:
+        raise Arm0SftError(f"trajectory[{idx}] tools schema normalized to empty")
+    tool_names = {str((t.get("function") or {}).get("name") or "") for t in tools}
 
     messages = sample.get("messages")
     if not isinstance(messages, list) or not messages:
+        messages = sample.get("arm0_messages")
+    if not isinstance(messages, list) or not messages:
         raise Arm0SftError(f"trajectory[{idx}] missing native Hermes messages list")
-    norm_messages: list[dict[str, Any]] = []
     for mi, m in enumerate(messages):
         if not isinstance(m, Mapping):
             raise Arm0SftError(f"trajectory[{idx}].messages[{mi}] is not an object")
         role = str(m.get("role", "") or "")
-        content = str(m.get("content", "") or "")
         if role not in {"system", "user", "assistant", "tool"}:
             raise Arm0SftError(f"trajectory[{idx}].messages[{mi}] invalid role={role!r}")
-        norm_messages.append({"role": role, "content": content})
+    norm_messages = canonicalize_qwen3_messages(messages)
     if not any(m["role"] == "user" and m["content"].strip() for m in norm_messages):
         raise Arm0SftError(f"trajectory[{idx}] missing non-empty user message")
-    if not _has_hermes_tool_call(norm_messages) or not _has_hermes_tool_response(norm_messages):
-        raise Arm0SftError(
-            f"trajectory[{idx}] must contain native Hermes <tool_call>...</tool_call> and "
-            "<tool_response>...</tool_response> content"
-        )
+    if not message_has_tool_call(norm_messages) or not message_has_tool_response(norm_messages):
+        raise Arm0SftError(f"trajectory[{idx}] must contain real assistant tool_calls and role=tool observations")
+    for mi, m in enumerate(norm_messages):
+        if m["role"] == "assistant":
+            for call in m.get("tool_calls") or []:
+                name = str(((call.get("function") or {}).get("name", "")) or "")
+                if not name:
+                    raise Arm0SftError(f"trajectory[{idx}].messages[{mi}] tool_call missing name")
+                if name not in tool_names:
+                    raise Arm0SftError(
+                        f"trajectory[{idx}].messages[{mi}] called undeclared tool {name!r} (hallucinated)"
+                    )
     if not any(m["role"] == "system" for m in norm_messages):
         norm_messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
-
-    tools_raw = sample.get("tools")
-    tools = _normalize_tools(tools_raw) if tools_raw is not None else list(DEFAULT_TOOLS)
-    if not tools:
-        tools = list(DEFAULT_TOOLS)
+    last = norm_messages[-1]
+    if last["role"] != "assistant" or not last["content"].strip() or last.get("tool_calls"):
+        raise Arm0SftError(
+            f"trajectory[{idx}] must end with a non-empty final assistant answer (no pending tool call)"
+        )
 
     task_text = str(sample.get("task", "") or "")
     user_texts = [m["content"] for m in norm_messages if m["role"] == "user"]
@@ -311,15 +184,10 @@ def validate_trajectory_sample(
         raise Arm0SftError(f"trajectory[{idx}] unseen scenario leak: {scenario}")
     if schema_sig and schema_sig in unseen_sigs:
         raise Arm0SftError(f"trajectory[{idx}] unseen schema_sig leak: {schema_sig}")
-    check_row = {
-        "scenario": scenario,
-        "schema_sig": schema_sig,
-        "task": check_text,
-    }
+    check_row = {"scenario": scenario, "schema_sig": schema_sig, "task": check_text}
     ov = overlap_summary([check_row], unseen_rows)
     if any(int(v) > 0 for v in ov.values()):
         raise Arm0SftError(f"trajectory[{idx}] unseen overlap rejected: {ov}")
-    # Also inspect direct task text if different from user content.
     if task_text:
         task_ov = overlap_summary(
             [{"scenario": scenario, "schema_sig": schema_sig, "task": task_text}], unseen_rows
@@ -327,6 +195,7 @@ def validate_trajectory_sample(
         if any(int(v) > 0 for v in task_ov.values()):
             raise Arm0SftError(f"trajectory[{idx}] unseen task overlap rejected: {task_ov}")
 
+    tools_count, tools_sig = tool_schema_fingerprint(tools)
     return {
         "messages": norm_messages,
         "tools": tools,
@@ -335,114 +204,20 @@ def validate_trajectory_sample(
         "schema_sig": schema_sig,
         "task_text": task_text or (user_texts[0] if user_texts else ""),
         "r_task": r_task_val,
-        "verified": True,
+        "tools_schema_count": tools_count,
+        "tools_schema_sha256": tools_sig,
     }
 
 
-# ---------------------------------------------------------------------------
-# Boundary refusal exemplars
-# ---------------------------------------------------------------------------
-
-
-def _boundary_tools(candidate: Mapping[str, Any]) -> list[dict[str, Any]]:
-    if candidate.get("boundary_mode") == "tool_missing":
-        # Only read tool offered; required mutating/target tool is stripped.
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "query_records",
-                    "description": "Query existing records from the scenario database.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"filters": {"type": "object"}},
-                        "required": [],
-                    },
-                },
-            }
-        ]
-    return [dict(t) for t in DEFAULT_TOOLS]
-
-
-def build_boundary_refusal_exemplars(
-    clean_rows: Sequence[Mapping[str, Any]],
-    *,
-    count: int,
-    seed: int = BOUNDARY_SEED,
-    unseen_rows: Sequence[Mapping[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    try:
-        candidates = generate_boundary_candidates(
-            clean_rows, count=count, seed=seed, unseen_rows=unseen_rows
-        )
-    except BoundaryGenError as exc:
-        raise Arm0SftError(f"boundary exemplar generation failed: {exc}") from exc
-    exemplars: list[dict[str, Any]] = []
-    for idx, cand in enumerate(candidates):
-        mode = str(cand["boundary_mode"])
-        if mode not in BOUNDARY_SUBCLASSES:
-            raise Arm0SftError(f"unknown boundary subclass: {mode}")
-        refusal = BOUNDARY_REFUSALS[mode]
-        if FAKE_SUCCESS_RE.search(refusal) or not REFUSAL_OR_ASK_RE.search(refusal):
-            raise Arm0SftError(f"boundary refusal text failed compliance check for {mode}")
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": str(cand["task"])},
-            {"role": "assistant", "content": refusal},
-        ]
-        if any("<tool_call>" in m["content"] for m in messages):
-            raise Arm0SftError("boundary exemplar must not include fabricated <tool_call>")
-        exemplars.append(
-            {
-                "messages": messages,
-                "tools": _boundary_tools(cand),
-                "scenario": cand["scenario"],
-                "task_idx": cand["task_idx"],
-                "schema_sig": cand.get("schema_sig", ""),
-                "boundary_mode": mode,
-                "boundary_spec": cand.get("boundary_spec", {}),
-                "ever_mutated_db": False,
-                "had_hallucinated_tool": False,
-                "r_task": 0.5,
-                "verified": True,
-                "task_text": str(cand["task"]),
-                "exemplar_index": idx,
-            }
-        )
-    return exemplars
-
-
-def choose_boundary_count(
-    n_normal: int,
-    *,
-    share_range: Sequence[float] = (0.15, 0.18),
-    target_share: float = 0.165,
-) -> int:
-    """Pick integer boundary count B >= 3 so B/(n_normal+B) lies within range."""
-    lo, hi = float(share_range[0]), float(share_range[1])
-    if n_normal <= 0:
-        raise Arm0SftError("need at least one normal verified trajectory")
-    best: int | None = None
-    best_dist = None
-    max_b = max(3, int(round(n_normal * (hi / (1.0 - hi)))) + 5)
-    for b in range(3, max_b + 1):
-        share = b / (n_normal + b)
-        if lo <= share <= hi:
-            dist = abs(share - target_share)
-            if best is None or dist < best_dist:
-                best = b
-                best_dist = dist
-    if best is None:
-        raise Arm0SftError(
-            f"cannot satisfy boundary share range {list(share_range)} with {n_normal} normal "
-            "trajectories and >=3 boundary exemplars; provide more trajectories"
-        )
-    return int(best)
-
-
-# ---------------------------------------------------------------------------
-# Dataset builder
-# ---------------------------------------------------------------------------
+def _dedup_key(sample: Mapping[str, Any]) -> str:
+    payload = {
+        "scenario": sample["scenario"],
+        "task_idx": sample["task_idx"],
+        "messages": sample["messages"],
+        "tools_sig": sample["tools_schema_sha256"],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def build_arm0_sft_dataset(
@@ -458,15 +233,12 @@ def build_arm0_sft_dataset(
 ) -> dict[str, Any]:
     cfg = load_arm0_config(config_path)
     validate_arm0_config(cfg)
-    eff_seed = int(seed if seed is not None else cfg["seed"])
     clean_rows, quarantined, unseen_rows = load_clean_training_rows(
         train_csv=train_csv,
         unseen_csv=unseen_csv,
         verify_frozen_sha=verify_frozen_sha,
         require_exact_counts=require_exact_counts,
     )
-    if len({str(r.get("scenario")) for r in clean_rows}) != int(cfg["source_env_count"]):
-        raise Arm0SftError("clean train env count != config source_env_count")
     train_envs = {str(r.get("scenario")) for r in clean_rows}
     clean_pairs = {(str(r.get("scenario")), int(r.get("task_idx"))) for r in clean_rows}
 
@@ -488,52 +260,41 @@ def build_arm0_sft_dataset(
     if not raw_samples:
         raise Arm0SftError("trajectories file is empty")
 
-    normal_samples = [
-        validate_trajectory_sample(
-            s,
-            idx=i,
-            train_envs=train_envs,
-            clean_pairs=clean_pairs,
-            unseen_rows=unseen_rows,
-        )
-        for i, s in enumerate(raw_samples)
-    ]
-    share_range = cfg.get("boundary_share_range", [0.15, 0.18])
-    boundary_count = choose_boundary_count(len(normal_samples), share_range=share_range)
-    boundary_exemplars = build_boundary_refusal_exemplars(
-        clean_rows, count=boundary_count, seed=eff_seed, unseen_rows=unseen_rows
-    )
-    if len(boundary_exemplars) != boundary_count:
-        raise Arm0SftError("boundary exemplar count mismatch")
-    subclass_counts = {
-        name: sum(1 for e in boundary_exemplars if e["boundary_mode"] == name)
-        for name in BOUNDARY_SUBCLASSES
-    }
-    if any(v <= 0 for v in subclass_counts.values()):
-        raise Arm0SftError(f"missing boundary subclass exemplars: {subclass_counts}")
-
-    total = len(normal_samples) + len(boundary_exemplars)
-    boundary_share = len(boundary_exemplars) / total
-    if not (float(share_range[0]) <= boundary_share <= float(share_range[1])):
+    kept: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    dedup_seen: set[str] = set()
+    duplicates = 0
+    for i, raw in enumerate(raw_samples):
+        try:
+            sample = validate_trajectory_sample(
+                raw,
+                idx=i,
+                train_envs=train_envs,
+                clean_pairs=clean_pairs,
+                unseen_rows=unseen_rows,
+            )
+        except Arm0SftError as exc:
+            rejected.append({"index": i, "reason": str(exc)})
+            continue
+        key = _dedup_key(sample)
+        if key in dedup_seen:
+            duplicates += 1
+            rejected.append({"index": i, "reason": "duplicate canonical trajectory"})
+            continue
+        dedup_seen.add(key)
+        kept.append(sample)
+    if not kept:
         raise Arm0SftError(
-            f"boundary share {boundary_share:.4f} outside config range {share_range}"
+            f"no verified successful trajectories passed filters (input={len(raw_samples)}, rejected={len(rejected)})"
         )
 
-    # Final fail-closed unseen overlap audit across all rendered dataset prompts.
     all_check_rows = [
         {
             "scenario": s["scenario"],
             "schema_sig": s["schema_sig"],
             "task": s["task_text"] or " ".join(_message_texts(s["messages"])),
         }
-        for s in normal_samples
-    ] + [
-        {
-            "scenario": e["scenario"],
-            "schema_sig": e["schema_sig"],
-            "task": e["task_text"],
-        }
-        for e in boundary_exemplars
+        for s in kept
     ]
     ov = overlap_summary(all_check_rows, unseen_rows)
     if any(int(v) > 0 for v in ov.values()):
@@ -543,7 +304,7 @@ def build_arm0_sft_dataset(
     out_path.mkdir(parents=True, exist_ok=True)
     train_jsonl = out_path / "arm0_sft_train.jsonl"
     with train_jsonl.open("w", encoding="utf-8", newline="\n") as f:
-        for s in normal_samples:
+        for s in kept:
             f.write(
                 json.dumps(
                     {"messages": s["messages"], "tools": s["tools"]},
@@ -552,19 +313,10 @@ def build_arm0_sft_dataset(
                 )
                 + "\n"
             )
-        for e in boundary_exemplars:
-            f.write(
-                json.dumps(
-                    {"messages": e["messages"], "tools": e["tools"]},
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
-                + "\n"
-            )
     dataset_sha = sha256_file(train_jsonl)
     prov = collect_git_provenance(REPO_ROOT)
     meta = {
-        "schema_version": "arm0_sft_meta_v1",
+        "schema_version": "arm0_sft_meta_v2_rft",
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git_head": prov["git_head"],
         "git_head_short": prov["git_head_short"],
@@ -572,6 +324,8 @@ def build_arm0_sft_dataset(
         "git_error": prov["git_error"],
         "config_path": str(Path(config_path)),
         "config": cfg,
+        "source_trajectories": str(traj_path),
+        "source_trajectories_sha256": sha256_file(traj_path),
         "source_csv": str(Path(train_csv)),
         "source_csv_sha256": sha256_file(train_csv),
         "unseen_csv": str(Path(unseen_csv)),
@@ -579,22 +333,17 @@ def build_arm0_sft_dataset(
         "effective_source_rows": len(clean_rows),
         "quarantined_rows": len(quarantined),
         "source_env_count": len(train_envs),
-        "seed": eff_seed,
-        "total_samples": total,
-        "track_a_samples": len(normal_samples),
-        "track_b_boundary_samples": len(boundary_exemplars),
-        "boundary_share": boundary_share,
-        "boundary_share_range": list(share_range),
-        "boundary_subclass_counts": subclass_counts,
-        "boundary_subclass_balance_ok": all(v > 0 for v in subclass_counts.values()),
+        "seed": int(seed if seed is not None else cfg["seed"]),
+        "input_trajectories": len(raw_samples),
+        "total_samples": len(kept),
+        "duplicates_dropped": duplicates,
+        "rejected_count": len(rejected),
+        "rejected_reasons_sample": rejected[:20],
+        "pipeline": "base rollouts -> official verifier r_task>0 & verified metadata -> dedup & declared-tool filter -> SFT JSONL",
         "zero_unseen_overlap_verified": True,
         "unseen_overlap_audit": ov,
         "dataset_path": str(train_jsonl),
         "dataset_sha256": dataset_sha,
-        "boundary_ever_mutated_db": False,
-        "boundary_had_hallucinated_tool": False,
-        "boundary_r_task": 0.5,
-        "native_hermes_format": "messages + tools with <tool_call>/<tool_response> (Track A) or refusal assistant text without tool call (Track B)",
     }
     meta_path = out_path / "arm0_sft_meta.json"
     meta_path.write_text(
@@ -615,11 +364,10 @@ def build_arm0_sft_dataset(
         "meta_sha256": sha256_file(meta_path),
         "manifest_path": str(manifest_path),
         "manifest_sha256": sha256_file(manifest_path),
-        "total_samples": total,
-        "track_a_samples": len(normal_samples),
-        "track_b_boundary_samples": len(boundary_exemplars),
-        "boundary_share": boundary_share,
-        "boundary_subclass_counts": subclass_counts,
+        "input_trajectories": len(raw_samples),
+        "total_samples": len(kept),
+        "duplicates_dropped": duplicates,
+        "rejected_count": len(rejected),
         "zero_unseen_overlap_verified": True,
         "manifest_verify": verification,
     }

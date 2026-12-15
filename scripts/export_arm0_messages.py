@@ -2,9 +2,12 @@
 """Convert AWMMCPAgentLoop trajectory JSONL/evidence to Arm 0 SFT input JSONL.
 
 The agent loop emits both raw ``messages`` and normalized ``arm0_messages``
-(with tool observations wrapped as ``<tool_response>`` and assistant
-``<tool_call>`` text preserved).  This producer closes the gap between real
-rollout trajectories and ``scripts/build_arm0_sft_dataset.py``.
+(canonical Qwen3/Hermes: assistant structured ``tool_calls`` with cleaned
+content and ``role="tool"`` raw observations).  This producer closes the gap
+between real rollout trajectories and ``scripts/build_arm0_sft_dataset.py``;
+it never wraps tool content in ``<tool_response>`` (the Qwen3 chat template
+adds exactly one wrapper) and never self-stamps ``verified=true`` for
+unverified rows.
 
 Input rows may be:
 - a trajectory evidence row containing ``arm0_messages``/``messages``,
@@ -26,6 +29,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from gate5b.awm_prompt import canonicalize_qwen3_messages, normalize_tool_schemas  # noqa: E402
 
 
 def _load_rows(path: Path) -> list[dict[str, Any]]:
@@ -59,37 +64,35 @@ def _load_rows(path: Path) -> list[dict[str, Any]]:
 
 
 def convert_row(row: dict[str, Any], *, include_unverified: bool = False) -> dict[str, Any] | None:
+    del include_unverified  # verified-success export only; arm0_sft validates again.
     r_task = row.get("r_task")
     try:
         r_task_val = float(r_task) if r_task is not None and not isinstance(r_task, bool) else None
     except (TypeError, ValueError):
         r_task_val = None
-    verified = bool(row.get("verified") is True or (r_task_val is not None and r_task_val > 0.0))
+    verified = bool(
+        row.get("verified") is True
+        and r_task_val is not None
+        and r_task_val > 0.0
+        and row.get("had_hallucinated_tool", False) in (False, None)
+        and str(row.get("boundary_mode", "normal") or "normal") == "normal"
+    )
     if bool(row.get("infra_5xx", False)):
         return None
-    if not verified and not include_unverified:
+    if not verified:
         return None
     messages = row.get("arm0_messages")
     if not isinstance(messages, list) or not messages:
         messages = row.get("messages")
     if not isinstance(messages, list) or not messages:
         return None
-    norm_messages = []
-    for msg in messages:
-        if not isinstance(msg, dict):
-            continue
-        role = str(msg.get("role", "") or "")
-        if role not in {"system", "user", "assistant", "tool"}:
-            continue
-        content = str(msg.get("content", "") or "")
-        if role == "tool" and "<tool_response>" not in content:
-            content = f"<tool_response>{content}</tool_response>"
-        norm_messages.append({"role": role, "content": content})
+    norm_messages = canonicalize_qwen3_messages(messages)
     if not norm_messages:
         return None
     tools = row.get("tools") if isinstance(row.get("tools"), list) else []
+    tools = normalize_tool_schemas(tools)
     if not tools:
-        tools = []
+        return None
     sample: dict[str, Any] = {
         "messages": norm_messages,
         "tools": tools,
@@ -98,8 +101,12 @@ def convert_row(row: dict[str, Any], *, include_unverified: bool = False) -> dic
         "schema_sig": str(row.get("schema_sig", "") or ""),
         "task": str(row.get("task", row.get("task_text", "")) or ""),
         "r_task": r_task_val,
-        "verified": True,
-        "boundary_mode": str(row.get("boundary_mode", "normal") or "normal"),
+        "verified": row.get("verified"),
+        "had_hallucinated_tool": row.get("had_hallucinated_tool", False),
+        "verify_passed": row.get("verify_passed"),
+        "terminal_state_ok": row.get("terminal_state_ok"),
+        "verifier_invoked": row.get("verifier_invoked"),
+        "boundary_mode": "normal",
         "source_prompt_id": row.get("prompt_id"),
         "source_traj_id": row.get("traj_id"),
     }

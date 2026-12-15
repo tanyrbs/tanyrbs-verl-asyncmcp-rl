@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from .awm_prompt import DEFAULT_PROMPT_TOKEN_CAP_MARGIN, derive_prompt_token_cap
 from .boundary_gen import (
     BOUNDARY_SEED,
     BOUNDARY_SUBCLASSES,
@@ -55,9 +56,12 @@ BOUNDARY_SHARE_RANGE = (0.15, 0.18)
 SUBCLASS_FRACTION_RANGE = (0.25, 0.42)
 STD_MAX_NUM_TOOLS = 42
 HEAVY_MAX_NUM_TOOLS = 72
-MAX_PROMPT_LENGTH = 4096
-MAX_MODEL_LEN = 8192
-DYNAMIC_PROMPT_TOKEN_CAP = 3840
+MAX_PROMPT_LENGTH = 8192
+MAX_MODEL_LEN = 16384
+# Derived from configured prompt length minus safety margin (8192-256=7936).
+DYNAMIC_PROMPT_TOKEN_CAP = derive_prompt_token_cap(
+    MAX_PROMPT_LENGTH, margin=DEFAULT_PROMPT_TOKEN_CAP_MARGIN
+)
 
 BUCKET_STD = "bucket_std"
 BUCKET_HEAVY = "bucket_heavy"

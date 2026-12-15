@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Portable 0 GPU-h Gate 5b reproducibility environment helper.
+"""Portable reproducibility environment helper.
 
 Single source of truth for locked commits and package versions is
-``docs/audit/environment.lock`` (read directly via ``tomllib``; versions are
+``environment.lock`` (read directly via ``tomllib``; versions are
 never duplicated in this script).
 
 Modes:
@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_LOCK_PATH = REPO_ROOT / "docs" / "audit" / "environment.lock"
+DEFAULT_LOCK_PATH = REPO_ROOT / "environment.lock"
 
 REPO_URLS = {
     "verl": "https://github.com/volcengine/verl.git",
@@ -109,7 +109,7 @@ def _profile_packages(section: Mapping[str, Any], *, exclude: set[str], vllm_fro
 
 
 def load_repro_env_lock(lock_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-    """Read docs/audit/environment.lock into canonical profiles (no hardcoded versions)."""
+    """Read environment.lock into canonical profiles (no hardcoded versions)."""
     path = Path(lock_path) if lock_path is not None else DEFAULT_LOCK_PATH
     if not path.is_file():
         raise ReproEnvError(f"environment lockfile not found: {path}")
@@ -288,7 +288,7 @@ def render_install_commands(lock: Mapping[str, Any]) -> str:
     other_verl = {k: v for k, v in verl["packages"].items() if k not in ("torch", "verl")}
     lines: list[str] = [
         "#!/usr/bin/env bash",
-        "# Gate 5b portable reproducible environment bootstrap (Linux / Colab / AutoDL).",
+        "# Portable reproducible environment bootstrap (Linux / Colab / AutoDL).",
         f"# Single source of truth: {Path(lock['lock_path']).name} sha256={lock['lock_sha256']}",
         "set -euo pipefail",
         "",
@@ -354,7 +354,7 @@ def render_install_commands(lock: Mapping[str, Any]) -> str:
         lines.append(f'"$BFCL_VENV/bin/python" -m pip install {pins}')
     lines += [
         "",
-        "# --- verify each isolated venv against docs/audit/environment.lock ---",
+        "# --- verify each isolated venv against environment.lock ---",
         '"$VERL_VENV/bin/python" scripts/bootstrap_repro_env.py --check-env --profile verl',
         '"$OPENENV_VENV/bin/python" scripts/bootstrap_repro_env.py --check-env --profile openenv',
         '"$BFCL_VENV/bin/python" scripts/bootstrap_repro_env.py --check-env --profile bfcl',
@@ -472,7 +472,7 @@ def ensure_openenv_readonly(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--lock-file", default=None, help="Override docs/audit/environment.lock path")
+    ap.add_argument("--lock-file", default=None, help="Override environment.lock path")
     ap.add_argument("--check-env", action="store_true", help="Audit current interpreter/venv packages (JSON report)")
     ap.add_argument(
         "--profile",
@@ -535,3 +535,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

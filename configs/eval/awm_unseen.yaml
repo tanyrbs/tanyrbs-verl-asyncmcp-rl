@@ -1,0 +1,22 @@
+# AWM-Unseen (80 envs / 250 tasks) evaluation protocol.
+# Turn / response budgets match the training recipe in configs/base.yaml:
+# max_assistant_turns=8, total response tokens <= max_response_length=2048.
+model: Qwen/Qwen3-4B-Instruct-2507
+pool: POOL-AWM-UNSEEN-250
+csv: data/frozen/awm_unseen_250.csv
+csv_sha256: 546c4634111a89181b02169341431c0e6d55e67eafd4510d40f3380f1b4f9cf8
+seeds: [2026, 2027, 2028, 2029]
+avg_at_n: 4
+temperature: 0.6
+top_p: 1.0
+top_k: 63
+max_turns: 8
+max_tokens: 512
+max_parallel_calls: 1
+max_response_tokens: 2048
+max_context: 16384
+concurrency: 24
+bootstrap:
+  n_boot: 10000
+  seed: 2026
+  estimator: cluster_ratio_task_weighted

@@ -484,13 +484,21 @@ def compute_score(
             verify_payload = {**verify_payload, "reward_type": extra_rt}
     verify_parsed = parse_verify_outcome(verify_payload, info.get("verify_passed"))
     explicit_verify = bool(verify_parsed["recognized"])
+    # A producer explicitly setting verifier_invoked=False must fail closed instead
+    # of being rescued by stale terminal_state_ok/success keys; legacy callers that
+    # omit the flag keep the previous fallback behaviour.
+    verifier_allowed = info.get("verifier_invoked", True) is not False
     verifier_invoked = bool(
         boundary_mode in BOUNDARY_MODES
         or explicit_verify
-        or ("db_path" in info and "expected_state" in info)
-        or ("terminal_state_ok" in info)
-        or ("success" in info)
-        or (info.get("verifier_invoked") is True and explicit_verify)
+        or (
+            verifier_allowed
+            and (
+                ("db_path" in info and "expected_state" in info)
+                or ("terminal_state_ok" in info)
+                or ("success" in info)
+            )
+        )
     )
     base_meta["verifier_invoked"] = bool(verifier_invoked)
     base_meta["verify_passed"] = bool(verify_parsed["passed"]) if explicit_verify else None
@@ -601,11 +609,11 @@ def compute_score(
                     },
                 )
             ok = bool(verify_parsed["passed"])
-        elif "terminal_state_ok" in info:
+        elif "terminal_state_ok" in info and verifier_allowed:
             ok = bool(info.get("terminal_state_ok"))
-        elif "db_path" in info and "expected_state" in info:
+        elif "db_path" in info and "expected_state" in info and verifier_allowed:
             ok = verify_terminal_state(info["db_path"], info["expected_state"])
-        elif "success" in info:
+        elif "success" in info and verifier_allowed:
             ok = bool(info.get("success"))
         else:
             # Fail-closed: never emit r_task=-1.0 with verifier_invoked=False.

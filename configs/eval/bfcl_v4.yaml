@@ -1,0 +1,39 @@
+# BFCL v4 Path B (offline deterministic categories) evaluation protocol.
+# We report raw accuracy per category over the 20 included categories and do
+# NOT claim the official weighted Overall score (official Overall = Agentic 40%
+# + Multi-Turn 30% + Live 10% + Non-Live 10% + Hallucination 10%; Web Search and
+# format sensitivity are excluded in this offline setup).
+protocol: bfcl_v4_path_b
+handler: QwenFCHandler
+endpoint: /v1/completions
+tool_call_parser: null
+model: Qwen/Qwen3-4B-Instruct-2507-FC
+max_model_len: 32768
+temperature: 0.001
+repeats:
+  screening: 1
+  finalist: 3
+categories:
+  - simple_python
+  - simple_java
+  - simple_javascript
+  - multiple
+  - parallel
+  - parallel_multiple
+  - irrelevance
+  - live_simple
+  - live_multiple
+  - live_parallel
+  - live_parallel_multiple
+  - live_irrelevance
+  - live_relevance
+  - multi_turn_base
+  - multi_turn_miss_func
+  - multi_turn_miss_param
+  - multi_turn_long_context
+  - memory_kv
+  - memory_vector
+  - memory_rec_sum
+excluded:
+  - web_search
+  - format_sensitivity

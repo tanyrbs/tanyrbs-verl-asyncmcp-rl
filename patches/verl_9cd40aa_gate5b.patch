@@ -46,7 +46,6 @@ index 228be5d..27b2e66 100644
          return output
  
 diff --git a/verl/trainer/ppo/score_centering.py b/verl/trainer/ppo/score_centering.py
-index 64f7fdf..88112bc 100644
 --- a/verl/trainer/ppo/score_centering.py
 +++ b/verl/trainer/ppo/score_centering.py
 @@ -21,10 +21,15 @@ predefined approximation; an incomplete head is never treated as the whole suppo
@@ -135,42 +134,32 @@ index 64f7fdf..88112bc 100644
  def _vocab_start(vocab_size: int, process_group) -> int:
      if process_group is None:
          return 0
-@@ -535,6 +603,25 @@ def score_centering_logits_processor(
+@@ -535,6 +603,16 @@ def score_centering_logits_processor(
      correction, log_support_mass, sampler_head_mass, train_head_mass = score_centering_auto_correction(
          train_head_log_probs, topk_log_probs.squeeze(0), weight_fn, complete, advantages
      )
-+    # GATE5B: exact in-support fp32 KL components (q normalized on support S, p^S = log_softmax over S).
-+    # sc_d_kl_rev_in = D_KL(p^S || q) and sc_d_kl_fwd_in = D_KL(q || p^S), both differentiable w.r.t. theta.
-+    gate5b_sampler_lp = topk_log_probs.squeeze(0).float()
-+    gate5b_in_support = gate5b_sampler_lp.isfinite()
-+    gate5b_train_head_fp32 = train_head_log_probs.float()
-+    gate5b_masked = gate5b_train_head_fp32.masked_fill(~gate5b_in_support, float("-inf"))
-+    gate5b_log_support_mass = torch.logsumexp(gate5b_masked, dim=-1)
-+    gate5b_log_p_s = torch.log_softmax(gate5b_masked, dim=-1).masked_fill(~gate5b_in_support, 0.0)
-+    gate5b_sampler_unnorm = gate5b_sampler_lp.masked_fill(~gate5b_in_support, float("-inf"))
-+    gate5b_log_q = torch.log_softmax(gate5b_sampler_unnorm, dim=-1).masked_fill(~gate5b_in_support, 0.0)
-+    gate5b_q = torch.where(gate5b_in_support, gate5b_log_q.exp(), torch.zeros_like(gate5b_log_p_s))
-+    gate5b_p_s = torch.where(gate5b_in_support, gate5b_log_p_s.exp(), torch.zeros_like(gate5b_log_p_s))
-+    gate5b_log_ratio = torch.where(
-+        gate5b_in_support,
-+        (gate5b_log_p_s - gate5b_log_q).clamp(-20.0, 20.0),
-+        torch.zeros_like(gate5b_log_p_s),
-+    )
-+    gate5b_d_kl_rev_in = (gate5b_p_s * gate5b_log_ratio).sum(-1)
-+    gate5b_d_kl_fwd_in = (gate5b_q * (gate5b_log_q - gate5b_log_p_s)).sum(-1)
++    gate5b_kl_extra = {}
++    if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
++        # GATE5B: canonical exact in-support fp32 KL components (no clamp).
++        from gate5b.rsc_tis import support_kl_in
++
++        gate5b_kl = support_kl_in(train_head_log_probs, topk_log_probs.squeeze(0))
++        gate5b_kl_extra = {
++            "sc_d_kl_rev_in": gate5b_kl["d_kl_rev_in"].unsqueeze(0),
++            "sc_d_kl_fwd_in": gate5b_kl["d_kl_fwd_in"].unsqueeze(0),
++        }
      tail_mass = (1 - sampler_head_mass).clamp(min=0)
      return {
          "sc_correction": correction.unsqueeze(0),
-@@ -544,6 +631,8 @@ def score_centering_logits_processor(
+@@ -544,6 +622,7 @@ def score_centering_logits_processor(
          "sc_support_aligned": complete.float().unsqueeze(0),
          "sc_sampler_tail_mass": tail_mass.unsqueeze(0),
          "sc_support_unknown": ((~complete) & (tail_mass <= 1e-6)).float().unsqueeze(0),
-+        "sc_d_kl_rev_in": gate5b_d_kl_rev_in.unsqueeze(0),
-+        "sc_d_kl_fwd_in": gate5b_d_kl_fwd_in.unsqueeze(0),
++        **gate5b_kl_extra,
      }
  
  
-@@ -599,6 +688,9 @@ def score_centering_ppo_loss(
+@@ -599,6 +678,9 @@ def score_centering_ppo_loss(
              "score centering is enabled but the logits processor did not run: the trainer must set the "
              "score_centering micro-batch flag (supported by the v1 trainer only)."
          )
@@ -180,15 +169,13 @@ index 64f7fdf..88112bc 100644
      if "sc_log_support_mass" in model_output:
          # score the sampled token under the trainer renormalized over the sampler's support; the engines
          # nest each output on its own offsets, so the shift is applied to the flat values
-@@ -607,4 +699,23 @@ def score_centering_ppo_loss(
+@@ -607,4 +689,15 @@ def score_centering_ppo_loss(
          model_output["log_probs"] = torch.nested.nested_tensor_from_jagged(
              log_probs.values() - log_support_mass.values(), log_probs.offsets()
          )
 -    return ppo_loss(config, model_output, data, dp_group)
 +    loss, metrics = ppo_loss(config, model_output, data, dp_group)
-+    if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1" and (
-+        "sc_d_kl_rev_in" in gate5b_model_output or "sc_d_kl_fwd_in" in gate5b_model_output
-+    ):
++    if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
 +        from gate5b.rsc_tis import mount_support_guarded_kl
 +
 +        loss, metrics = mount_support_guarded_kl(
@@ -197,14 +184,44 @@ index 64f7fdf..88112bc 100644
 +            data,
 +            loss,
 +            metrics,
-+            beta=float(os.environ.get("GATE5B_BETA", "0.01")),
-+            lambda_leak=float(os.environ.get("GATE5B_LAMBDA_LEAK", "0.5")),
-+            loss_mode=os.environ.get("GATE5B_LOSS_MODE"),
-+            l_norm=(float(os.environ["GATE5B_L_NORM"]) if os.environ.get("GATE5B_L_NORM") else 512.0),
-+            effective_lag=(float(os.environ["GATE5B_EFFECTIVE_LAG"]) if os.environ.get("GATE5B_EFFECTIVE_LAG") else None),
-+            sfc_beta_0=(float(os.environ["GATE5B_SFC_BETA_0"]) if os.environ.get("GATE5B_SFC_BETA_0") else None),
 +        )
 +    return loss, metrics
+diff --git a/verl/workers/config/rollout_correction.py b/verl/workers/config/rollout_correction.py
+--- a/verl/workers/config/rollout_correction.py
++++ b/verl/workers/config/rollout_correction.py
+@@ -14,6 +14,7 @@
+ 
+ from dataclasses import dataclass
++import math
+ from typing import Optional
+ 
+ from verl.base_config import BaseConfig
+ 
+@@ -160,9 +161,24 @@
+     rollout_rs: Optional[str] = None
+     rollout_rs_threshold: Optional[str | float] = None
+     bypass_mode: bool = False
+     loss_type: str = "ppo_clip"
+     score_centering: bool = False
++    gate5b_loss_mode: Optional[str] = None
++    rsc_beta: float = 0.01
++    rsc_lambda_leak: float = 0.5
++    sfc_beta_0: float = 0.08
+ 
+     def __post_init__(self):
++        if self.gate5b_loss_mode is not None:
++            mode = str(self.gate5b_loss_mode).strip().lower()
++            if mode not in ("rsc_tis", "sfc_kl", "ppo_clip"):
++                raise ValueError(
++                    "gate5b_loss_mode must be one of 'rsc_tis', 'sfc_kl', 'ppo_clip'."
++                )
++            object.__setattr__(self, "gate5b_loss_mode", mode)
++        for name in ("rsc_beta", "rsc_lambda_leak", "sfc_beta_0"):
++            value = getattr(self, name)
++            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) < 0.0:
++                raise ValueError(f"{name} must be a finite non-negative number, got {value!r}.")
+         if not self.score_centering:
+             return
 diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_loop_tq.py
 index 47200c1..0e97721 100644
 --- a/verl/trainer/ppo/v1/agent_loop_tq.py
@@ -247,60 +264,22 @@ index 47200c1..0e97721 100644
          # NOTE: agent loop may has multiple outputs, put each output into TransferQueue.
          keys, fields, tags = [], [], []
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index b308a54..02fa4f6 100644
+index b308a54..938e9e2 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
-@@ -106,6 +106,40 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
+@@ -106,6 +106,11 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
      params["temperature"] = 0
  
  
 +if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
-+    # GATE5B env-guarded plugin import hook (driver side; Ruling 2).
++    # GATE5B env-guarded plugin import hook (driver side).
 +    import gate5b.register  # noqa: F401
-+
-+
-+def _gate5b_assert_locked_sampling(config: Any) -> None:
-+    """Fail-closed runtime check that rollout sampling invariants were not overwritten."""
-+    rollout = config.actor_rollout_ref.rollout
-+    vllm_kwargs = (rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
-+    actual = {
-+        "top_k": rollout.get("top_k"),
-+        "top_p": rollout.get("top_p"),
-+        "topk_log_probs": rollout.get("topk_log_probs"),
-+        "max_logprobs": vllm_kwargs.get("max_logprobs"),
-+        "logprobs_mode": rollout.get("logprobs_mode"),
-+    }
-+    expected = {
-+        "top_k": 63,
-+        "top_p": 1.0,
-+        "topk_log_probs": 64,
-+        "max_logprobs": 64,
-+        "logprobs_mode": "processed_logprobs",
-+    }
-+    for key, value in expected.items():
-+        got = actual[key]
-+        ok = (
-+            isinstance(got, (int, float)) and abs(float(got) - float(value)) <= 1e-12
-+            if isinstance(value, float)
-+            else got == value
-+        )
-+        if not ok:
-+            raise ValueError(f"gate5b locked rollout contract violated: {key}={got!r} != {value!r}")
 +
 +
  logger = logging.getLogger(__name__)
  logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
  
-@@ -119,6 +153,8 @@ class PPOTrainer(ABC):
- 
-     def __init__(self, config: DictConfig):
-         self.config = config
-+        if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
-+            _gate5b_assert_locked_sampling(config)
-         self.checkpoint_callback = build_checkpoint_callback(config)
-         self.use_critic = need_critic(self.config)
-         self.use_reference_policy = need_reference_policy(self.config)
-@@ -1800,16 +1836,31 @@ class PPOTrainer(ABC):
+@@ -1800,16 +1805,32 @@ class PPOTrainer(ABC):
              metrics.update(is_metrics)
  
          # 3. compute advantages
@@ -324,6 +303,7 @@ index b308a54..02fa4f6 100644
 +                batch_keys=batch.keys,
 +                response_mask=hook_mask,
 +                config=self.config,
++                partition_id=batch.partition_id,
 +            )
 +            if hook_out is not None:
 +                data.batch["advantages"], data.batch["returns"] = hook_out
@@ -342,12 +322,5 @@ index b308a54..02fa4f6 100644
  
          # 4. write nested advantages and returns back to TransferQueue
          fields = ["advantages", "returns"]
-@@ -1858,6 +1909,8 @@ class PPOTrainer(ABC):
  
-     def _update_actor(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
-         """Update the actor network."""
-+        if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
-+            _gate5b_assert_locked_sampling(self.config)
-         ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
-         ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
-         calculate_entropy = self.config.actor_rollout_ref.actor.calculate_entropy or (
+         output: TensorDict = self.actor_rollout_wg.update_actor(batch)

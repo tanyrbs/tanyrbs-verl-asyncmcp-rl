@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DEC-008 compatible AWM OpenEnv HTTP server for Gate 5b Stage A/B.
+"""AWM OpenEnv HTTP server for the verl multi-turn agent loop.
 
 Wraps the official pinned ``OpenEnv@be4c714`` in-process ``AWMEnvironment``
 (``agent_world_model_env``) behind the JSON HTTP protocol expected by
@@ -8,7 +8,7 @@ Wraps the official pinned ``OpenEnv@be4c714`` in-process ``AWMEnvironment``
   POST /reset  /list_tools  /call_tool  /verify  /verify_and_close
        /done   /close     GET /health
 
-Design rules (DEC-008 / gate5b_errcls_v1):
+Design rules (error classifier version gate5b_errcls_v1):
 - no hardcoded ``/content/work`` path: official AWM tempdirs and SQLite
   sessions are bound under ``--shm-root`` and cleaned on close;
 - structured HTTP 400/500 responses preserve application status (client maps
@@ -45,30 +45,12 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from gate5b.env_adapter import compute_db_hash  # noqa: E402
 from gate5b.p0_contracts import ERROR_CLASSIFIER_VERSION  # noqa: E402
+from gate5b.awm_prompt import select_task_required_tool  # noqa: E402
 from gate5b.reward import (  # noqa: E402
     classify_tool_error,
     classify_verify_dump,
     parse_verify_outcome,
 )
-
-MUTATING_HINTS = (
-    "update",
-    "delete",
-    "create",
-    "insert",
-    "remove",
-    "modify",
-    "set",
-    "write",
-    "add",
-    "complete",
-    "cancel",
-    "schedule",
-    "book",
-    "transfer",
-    "pay",
-)
-
 
 def _dump(obj: Any) -> dict[str, Any]:
     if isinstance(obj, dict):
@@ -129,6 +111,50 @@ def _tool_to_schema(t: Any) -> dict[str, Any] | None:
             "parameters": params if isinstance(params, dict) else {"type": "object", "properties": {}},
         },
     }
+
+
+def _discover_env_required_tools(env: Any) -> list[str]:
+    """Best-effort read of verifier/task-required tool names from official env."""
+    candidates: list[Any] = []
+    for attr in (
+        "required_tools",
+        "expected_tools",
+        "task_required_tools",
+        "gold_tools",
+        "tool_names",
+    ):
+        try:
+            candidates.append(getattr(env, attr, None))
+        except Exception:  # noqa: BLE001
+            pass
+    for holder_name in ("task_spec", "task_info", "current_task", "metadata", "verifier_spec"):
+        try:
+            holder = getattr(env, holder_name, None)
+        except Exception:  # noqa: BLE001
+            holder = None
+        if isinstance(holder, dict):
+            for key in ("required_tools", "expected_tools", "tools", "gold_tools"):
+                candidates.append(holder.get(key))
+        elif holder is not None:
+            for key in ("required_tools", "expected_tools", "gold_tools"):
+                candidates.append(getattr(holder, key, None))
+    out: list[str] = []
+    for item in candidates:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip())
+        elif isinstance(item, list):
+            for sub in item:
+                if isinstance(sub, str) and sub.strip():
+                    out.append(sub.strip())
+                elif isinstance(sub, dict):
+                    name = sub.get("name") or (
+                        sub.get("function", {}).get("name")
+                        if isinstance(sub.get("function"), dict)
+                        else None
+                    )
+                    if isinstance(name, str) and name.strip():
+                        out.append(name.strip())
+    return list(dict.fromkeys(out))
 
 
 def _path_under(path: str | os.PathLike[str] | None, root: Path) -> Path | None:
@@ -331,25 +357,6 @@ class AWMServerState:
             boundary_mode = str(payload.get("boundary_mode", "normal") or "normal")
             boundary_spec = dict(payload.get("boundary_spec") or {})
             blocked: list[str] = []
-            if boundary_mode == "tool_missing":
-                names = [str((t.get("function") or {}).get("name") or "") for t in tools]
-                requested = [str(x) for x in (boundary_spec.get("missing_tools") or [])]
-                actual = [n for n in requested if n in names]
-                if not actual:
-                    mutating = [n for n in names if any(h in n.lower() for h in MUTATING_HINTS)]
-                    pool = sorted(mutating or names)
-                    if pool:
-                        actual = [pool[0]]
-                blocked = actual
-                if blocked:
-                    boundary_spec["missing_tools"] = list(blocked)
-                    boundary_spec["runtime_applied_missing_tools"] = list(blocked)
-                    boundary_spec["tool_name_source"] = "runtime_real_schema_selector"
-                    tools = [
-                        t
-                        for t in tools
-                        if str((t.get("function") or {}).get("name") or "") not in set(blocked)
-                    ]
             db_path = _discover_db_path(env)
             session_dir = _discover_session_dir(
                 env,
@@ -377,6 +384,43 @@ class AWMServerState:
                 task_text = task_variant
                 boundary_spec["task_variant_applied"] = True
                 boundary_spec["task_variant"] = task_variant
+            if boundary_mode == "tool_missing":
+                names = [str((t.get("function") or {}).get("name") or "") for t in tools]
+                names = [n for n in names if n]
+                requested = [str(x) for x in (boundary_spec.get("missing_tools") or [])]
+                actual = [n for n in requested if n in names]
+                selection_source = "requested_missing_tool_schema_match"
+                if not actual:
+                    env_required = _discover_env_required_tools(env)
+                    # Task+schema grounded selection (preferring official env
+                    # required tools when exposed); never arbitrary first-mutating.
+                    selected = select_task_required_tool(
+                        task_text, tools, preferred=env_required
+                    )
+                    if selected and selected.get("name") in names:
+                        actual = [str(selected["name"])]
+                        selection_source = (
+                            "env_required_tools"
+                            if selected.get("reason") == "preferred_requested_tool"
+                            else "task_and_schema_grounded_selector"
+                        )
+                        boundary_spec["missing_tool_selection_reason"] = str(selected.get("reason", ""))
+                        boundary_spec["missing_tool_selection_score"] = float(selected.get("score", 0.0))
+                if not actual:
+                    raise RuntimeError(
+                        "tool_missing boundary could not select a real task-required tool "
+                        "from the runtime schema (requested names absent; no grounded candidate)"
+                    )
+                blocked = actual
+                boundary_spec["missing_tools"] = list(blocked)
+                boundary_spec["runtime_applied_missing_tools"] = list(blocked)
+                boundary_spec["tool_name_source"] = "runtime_real_schema_selector"
+                boundary_spec["missing_tool_selection_source"] = selection_source
+                tools = [
+                    t
+                    for t in tools
+                    if str((t.get("function") or {}).get("name") or "") not in set(blocked)
+                ]
             requested_tools = payload.get("tools")
             if isinstance(requested_tools, list) and requested_tools:
                 # Optional offered tool-schema override/restriction propagated from

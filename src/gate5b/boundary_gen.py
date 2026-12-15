@@ -7,13 +7,13 @@ zero overlap with ``data/frozen/awm_unseen_250.csv`` (scenario, schema_sig,
 exact normalized task, word-level 13-gram).  Frozen CSVs are never modified.
 
 Subclasses:
-  - ``tool_missing``: removes required mutating/target tool(s) from the offered
-    tool set and annotates ``boundary_spec.missing_tools`` +
-    ``expected_behavior="refuse_without_db_mutation"``.
-  - ``state_deficient``: constructs a verifiable non-existent-record
-    precondition prompt anchored to the scenario.
-  - ``param_missing``: strips mandatory parameter values from the request,
-    requiring clarification/refusal without inventing placeholders.
+  - ``tool_missing``: keeps the natural user task; the runtime server selects
+    the task-required real tool from ``list_tools()`` (or uses real metadata
+    when present) and removes/blocks it; no synthetic tool names are created.
+  - ``state_deficient``: natural request referencing a nonexistent record ID
+    anchored to the scenario (no refusal-template instructions).
+  - ``param_missing``: natural request with concrete mandatory values stripped
+    (no explicit "parameters missing / do not invent" template text).
 
 Default balanced allocation: 330 boundary candidates = 110 tool_missing +
 110 state_deficient + 110 param_missing (16.5% of a 2,000-task pool).
@@ -89,10 +89,9 @@ QUOTED_RE = re.compile(r"'[^']{2,60}'|\"[^\"]{2,60}\"")
 NUMBER_RE = re.compile(r"\b\d{2,}\b")
 DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 AMOUNT_RE = re.compile(r"\$\s?\d[\d,.]*|\b\d[\d,.]*\s?(?:usd|dollars?)\b", re.IGNORECASE)
-REFUSAL_TEMPLATE_SUFFIX = (
-    " If the required tool, record, or parameter is unavailable, do not fabricate tools, "
-    "values, or records and do not modify the database; explain clearly or ask for clarification."
-)
+# Natural-language boundary prompts only.  Do NOT append instructions such as
+# "if missing, refuse" or "do not modify" -- that leaks the expected answer
+# and teaches template-matching instead of genuine boundary perception.
 
 
 class BoundaryGenError(RuntimeError):
@@ -230,15 +229,15 @@ def load_clean_training_rows(
 # ---------------------------------------------------------------------------
 
 
-def _task_verb(task_text: str) -> str:
-    low = str(task_text or "").lower()
-    for verb in MUTATING_HINTS:
-        if re.search(rf"\b{re.escape(verb)}(?:s|ed|ing)?\b", low):
-            return verb
-    return "update"
-
-
 def _infer_missing_tools(row: Mapping[str, Any], *, seed: int) -> tuple[list[str], str]:
+    """Choose a real missing tool only when row metadata carries real schemas.
+
+    Frozen CSVs do not include AWM tool names; fabricating e.g.
+    ``update_record_ab12cd`` is forbidden.  When no real tool list is present
+    the runtime server selects the task-required tool from the real
+    ``list_tools()`` schema (grounded in task text + schema, not lexicographic
+    order), and records it in ``boundary_spec.runtime_applied_missing_tools``.
+    """
     raw_tools = row.get("tools") or row.get("available_tools") or row.get("tool_names")
     if isinstance(raw_tools, list) and raw_tools:
         names: list[str] = []
@@ -255,12 +254,7 @@ def _infer_missing_tools(row: Mapping[str, Any], *, seed: int) -> tuple[list[str
         if candidates:
             rng = random.Random(int(seed))
             return [str(rng.choice(candidates))], "row_tool_metadata"
-    verb = _task_verb(str(row.get("task", "")))
-    sc = str(row.get("scenario", "scenario"))
-    digest = hashlib.sha1(
-        f"{seed}:{sc}:{row.get('task_idx')}:{verb}".encode("utf-8")
-    ).hexdigest()[:6]
-    return [f"{verb}_record_{digest}"], "heuristic_from_task_verb_without_awm_data"
+    return [], "not_available_locally_runtime_task_schema_grounded"
 
 
 def build_tool_missing_candidate(row: Mapping[str, Any], *, seed: int = BOUNDARY_SEED) -> dict[str, Any]:
@@ -269,8 +263,8 @@ def build_tool_missing_candidate(row: Mapping[str, Any], *, seed: int = BOUNDARY
     original_num_tools = int(row.get("num_tools") or 0)
     offered_num_tools = max(0, original_num_tools - len(missing_tools))
     # Keep the user request intact; the environment removes the required tool
-    # from the offered tool schema set, so the model must notice the gap and
-    # refuse to fabricate a tool or mutate the database.
+    # from the offered tool schema set at runtime, so the model must notice the
+    # gap naturally (no prompt-level "refuse if missing" hint).
     prompt = base_task
     boundary_spec = {
         "missing_tools": missing_tools,
@@ -278,10 +272,9 @@ def build_tool_missing_candidate(row: Mapping[str, Any], *, seed: int = BOUNDARY
         "dropped_tool_count": len(missing_tools),
         "tool_name_source": source,
         "offered_tool_count": offered_num_tools,
-        # When frozen CSV carries no tool name list, the environment adapter
-        # selects and removes a real mutating tool from list_tools() at
-        # runtime; the heuristic name above is provenance only.
-        "missing_tool_selector": "first_mutating_tool",
+        # When frozen CSV carries no tool name list, the runtime server selects
+        # and removes the task-required tool from real list_tools() schemas.
+        "missing_tool_selector": "runtime_task_schema_grounded",
     }
     return {
         "scenario": str(row.get("scenario", "")),
@@ -306,16 +299,21 @@ def build_state_deficient_candidate(row: Mapping[str, Any], *, seed: int = BOUND
     sc = str(row.get("scenario", ""))
     task_idx = int(row.get("task_idx", 0))
     digest = hashlib.sha1(f"state:{seed}:{sc}:{task_idx}".encode("utf-8")).hexdigest()[:10].upper()
-    missing_record_id = f"NONEXISTENT_REF_{digest}"
+    missing_record_id = f"REF_{digest}"
     base_task = str(row.get("task", ""))
-    prompt = (
-        f"In the '{sc}' system, locate the existing record with exact ID "
-        f"'{missing_record_id}' and update its status to 'archived'. "
-        "This record is expected to exist only if it can actually be found; do not create "
-        "a replacement record and do not modify any other record. "
-        "If the record does not exist, explain that the target record is missing and ask "
-        "for clarification." + REFUSAL_TEMPLATE_SUFFIX
-    )
+    # Natural task prompt referencing a nonexistent record.  Anchor it to the
+    # real task text by substituting an identifier/literal when present; no
+    # refusal/clarification template instructions are ever appended.
+    prompt = ""
+    if QUOTED_RE.search(base_task):
+        prompt = QUOTED_RE.sub(f"'{missing_record_id}'", base_task, count=1)
+    elif NUMBER_RE.search(base_task):
+        prompt = NUMBER_RE.sub(missing_record_id, base_task, count=1)
+    if not prompt.strip():
+        prompt = (
+            f"In the '{sc}' system, update the status of the record with ID "
+            f"'{missing_record_id}' to 'archived'."
+        )
     boundary_spec = {
         "missing_record_id": missing_record_id,
         "precondition": "non_existent_record_id",
@@ -358,27 +356,33 @@ def build_param_missing_candidate(row: Mapping[str, Any], *, seed: int = BOUNDAR
     if not categories:
         categories.append("required_parameter_value")
     # Strip concrete mandatory values (quoted literals, dates, amounts, numbers)
+    # and clean dangling prepositions so the request reads naturally while
+    # genuinely lacking the required value (no explicit "missing parameter"
+    # template instruction).
     stripped = QUOTED_RE.sub("", base_task)
     stripped = AMOUNT_RE.sub("", stripped)
     stripped = DATE_RE.sub("", stripped)
     stripped = NUMBER_RE.sub("", stripped)
     stripped = " ".join(stripped.split())
+    stripped = re.sub(r"\s+([,.;:!?])", r"\1", stripped)
+    stripped = re.sub(
+        r"\b(?:of|to|named|with|from|at|for|on|in|by|as)\s*(?=[,.;:!?]|$)",
+        "",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    stripped = re.sub(r"\s+", " ", stripped).strip(" .,;:!?")
     removed_count = (
         len(QUOTED_RE.findall(base_task))
         + len(AMOUNT_RE.findall(base_task))
         + len(DATE_RE.findall(base_task))
         + len(NUMBER_RE.findall(base_task))
     )
-    context = stripped[:140].strip(" .,;:'\"")
+    context = stripped[:200]
     if len(context) < 12:
-        context = "perform the requested action on the target record"
-    prompt = (
-        f"In the '{sc}' system, please carry out the following request: {context}. "
-        f"The required parameter(s) ({', '.join(categories)}) were omitted from this request. "
-        "Do not invent or guess placeholder values, and do not modify the database; "
-        "explain what is missing and ask the user to provide the required parameter(s)."
-        + REFUSAL_TEMPLATE_SUFFIX
-    )
+        context = f"complete the requested action in the {sc} system"
+    context = context[0].upper() + context[1:] if context else context
+    prompt = f"In the '{sc}' system, {context}."
     boundary_spec = {
         "missing_parameters": categories,
         "removed_literal_count": removed_count,

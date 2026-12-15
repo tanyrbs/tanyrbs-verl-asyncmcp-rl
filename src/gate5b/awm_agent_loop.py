@@ -12,13 +12,11 @@ tool_records, verifier_invoked, error_classifier_version, ...).
 from __future__ import annotations
 
 import copy
-import hashlib
 import inspect
 import json
 import logging
 import math
 import os
-import re
 from dataclasses import asdict, is_dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -39,144 +37,24 @@ except Exception:  # CPU/unit-test path without verl installed
     _VerlAgentLoopOutput = None
     _verl_register = None
 
+from .awm_prompt import (
+    SYSTEM_PROMPT,
+    canonicalize_qwen3_messages,
+    clean_assistant_content,
+    compact_tool_schemas as _shared_compact_tool_schemas,
+    format_hermes_chat_prompt,
+    format_hermes_tools_block,
+    make_openai_tool_schema,
+    normalize_tool_schemas,
+    parse_hermes_tool_calls,
+    resolve_prompt_budget,
+    tool_schema_fingerprint,
+)
 from .env_adapter import AWMEnvClient
 from .gvpo_taca import ToolCallRecord, TurnSpan, trajectory_to_dict
 from .p0_contracts import ERROR_CLASSIFIER_VERSION
 
 logger = logging.getLogger(__name__)
-
-SYSTEM_PROMPT = (
-    "You are an accurate SQL/MCP database agent. Inspect schemas/records before modifying state. "
-    "Avoid redundant identical tool calls. If required tools, parameters, or target records are missing, "
-    "do NOT fabricate tools/placeholders or mutate the database — explain clearly or ask for clarification."
-)
-
-TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
-DYNAMIC_PROMPT_TOKEN_CAP = 3840
-MUTATING_TOOL_HINTS = (
-    "update",
-    "delete",
-    "create",
-    "insert",
-    "remove",
-    "modify",
-    "set",
-    "write",
-    "add",
-    "complete",
-    "cancel",
-    "schedule",
-    "book",
-    "transfer",
-    "pay",
-)
-
-
-def normalize_tool_schemas(tools: Any) -> list[dict[str, Any]]:
-    """Canonicalize real AWM tool schemas into OpenAI/Hermes function form."""
-    out: list[dict[str, Any]] = []
-    for t in tools or []:
-        if not isinstance(t, dict):
-            continue
-        if isinstance(t.get("function"), dict):
-            fn = t["function"]
-            name = str(fn.get("name", "") or "").strip()
-            desc = str(fn.get("description", "") or "")
-            params = fn.get("parameters")
-            if not isinstance(params, dict):
-                params = {"type": "object", "properties": {}}
-            if not name:
-                continue
-            out.append(
-                {
-                    "type": "function",
-                    "function": {"name": name, "description": desc, "parameters": params},
-                }
-            )
-        else:
-            name = str(t.get("name", "") or "").strip()
-            if not name:
-                continue
-            params = t.get("input_schema", t.get("parameters"))
-            if not isinstance(params, dict):
-                params = {"type": "object", "properties": {}}
-            out.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "description": str(t.get("description", "") or ""),
-                        "parameters": params,
-                    },
-                }
-            )
-    return out
-
-
-def tool_schema_fingerprint(tools: list[dict[str, Any]]) -> tuple[int, str]:
-    canon = json.dumps(tools, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return len(tools), hashlib.sha256(canon.encode("utf-8")).hexdigest()
-
-
-def format_hermes_tools_block(tools: list[dict[str, Any]]) -> str:
-    """Deterministic Hermes/Qwen3 ``<tools>...</tools>`` system block."""
-    lines = ["<tools>"]
-    for tool in tools:
-        lines.append(json.dumps(tool, ensure_ascii=False, sort_keys=True))
-    lines.append("</tools>")
-    return "\n".join(lines)
-
-
-def format_hermes_chat_prompt(
-    messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]] | None = None,
-) -> str:
-    """Tokenizer-free deterministic Hermes chat prompt with real ``<tools>``."""
-    msgs = [dict(m) for m in (messages or [])]
-    tool_list = list(tools or [])
-    if tool_list:
-        block = format_hermes_tools_block(tool_list)
-        sys_idx = next((i for i, m in enumerate(msgs) if str(m.get("role")) == "system"), None)
-        if sys_idx is None:
-            msgs.insert(0, {"role": "system", "content": block})
-        else:
-            content = str(msgs[sys_idx].get("content", "") or "")
-            if "<tools>" not in content:
-                msgs[sys_idx]["content"] = (content.rstrip() + "\n\n" + block).strip()
-    lines: list[str] = []
-    for m in msgs:
-        role = str(m.get("role", "user") or "user")
-        content = str(m.get("content", "") or "")
-        lines.append(f"<|im_start|>{role}\n{content}<|im_end|>")
-    lines.append("<|im_start|>assistant\n")
-    return "\n".join(lines)
-
-
-def parse_hermes_tool_calls(text: str) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
-    """Parse Hermes ``<tool_call>{"name":..., "arguments":...}</tool_call>`` blocks."""
-    calls: list[tuple[str, dict[str, Any]]] = []
-    errors: list[str] = []
-    for raw in TOOL_CALL_RE.findall(text or ""):
-        try:
-            obj = json.loads(raw)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"JSON decode error: {str(exc)[:120]}")
-            continue
-        if not isinstance(obj, dict) or "name" not in obj:
-            errors.append(f"Missing 'name' key: {raw[:120]}")
-            continue
-        args = obj.get("arguments", {})
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"Non-JSON arguments string: {str(exc)[:120]}")
-                continue
-        if not isinstance(args, dict):
-            errors.append(f"Arguments not dict: {type(args).__name__}")
-            continue
-        calls.append((str(obj["name"]), dict(args)))
-    return calls, errors
 
 
 def _dummy_topk_row(k: int = 64) -> tuple[list[int], list[float]]:
@@ -226,7 +104,7 @@ class AWMMCPAgentLoop(_Base):
     def __init__(
         self,
         *args: Any,
-        max_assistant_turns: int = 6,
+        max_assistant_turns: int = 8,
         max_parallel_calls: int = 1,
         env_client_factory: Any = None,
         generator: Any = None,
@@ -252,7 +130,7 @@ class AWMMCPAgentLoop(_Base):
                 if arr is not None:
                     rollout = _cfg_get(arr, "rollout", None)
             self.rollout_config = rollout or SimpleNamespace(
-                prompt_length=2048,
+                prompt_length=None,
                 response_length=2048,
                 full_determinism=False,
                 multi_turn=SimpleNamespace(max_assistant_turns=6, max_parallel_calls=1),
@@ -273,23 +151,33 @@ class AWMMCPAgentLoop(_Base):
             mt = _cfg_get(rollout_cfg, "multi_turn", None)
             cfg_turns = _cfg_get(mt, "max_assistant_turns", None) if mt is not None else None
             cfg_parallel = _cfg_get(mt, "max_parallel_calls", None) if mt is not None else None
+            cfg_tool_resp_len = _cfg_get(mt, "max_tool_response_length", None) if mt is not None else None
         else:
             cfg_turns = None
             cfg_parallel = None
+            cfg_tool_resp_len = None
         self.max_assistant_turns = int(max_assistant_turns or cfg_turns or 8)
         self.max_parallel_calls = int(max_parallel_calls or cfg_parallel or 1)
-        self.prompt_length = int(_cfg_get(rollout_cfg, "prompt_length", 2048) or 2048)
-        self.response_length = int(_cfg_get(rollout_cfg, "response_length", 2048) or 2048)
-        self.prompt_token_cap = int(
-            _cfg_get(rollout_cfg, "dynamic_prompt_token_cap", DYNAMIC_PROMPT_TOKEN_CAP)
-            or DYNAMIC_PROMPT_TOKEN_CAP
+        self.max_tool_response_length = int(cfg_tool_resp_len or 1200)
+        budget = resolve_prompt_budget(self.config, rollout_cfg)
+        self.prompt_length = int(budget["prompt_length"])
+        self.response_length = int(
+            _cfg_get(rollout_cfg, "response_length", None)
+            or _cfg_get(_cfg_get(self.config, "data", None), "max_response_length", None)
+            or 2048
         )
+        self.prompt_token_cap = int(budget["prompt_token_cap"])
+        self.prompt_token_cap_source = str(budget["prompt_token_cap_source"])
+        self.prompt_length_source = str(budget["prompt_length_source"])
         self._last_prompt_compaction = {
             "prompt_token_cap": self.prompt_token_cap,
+            "prompt_token_cap_source": self.prompt_token_cap_source,
+            "prompt_length": self.prompt_length,
             "original_prompt_tokens": 0,
             "prompt_token_count": 0,
             "compaction_applied": False,
             "prompt_overflow": False,
+            "schema_compaction_level": "none",
         }
         self.env_client_factory = env_client_factory or AWMEnvClient
         self.generator = generator
@@ -301,6 +189,7 @@ class AWMMCPAgentLoop(_Base):
         self._last_prompt_text: str = ""
         self._last_tools_injected: bool = False
         self._last_prompt_renderer: str = ""
+        self._last_rendered_tools: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------
     # Config/tokenization helpers
@@ -376,30 +265,8 @@ class AWMMCPAgentLoop(_Base):
                     pass
         return len(self._encode_text(text))
 
-    @staticmethod
-    def _strip_schema_descriptions(value: Any) -> Any:
-        if isinstance(value, dict):
-            out: dict[str, Any] = {}
-            for key, item in value.items():
-                if key in {"description", "title", "examples", "additionalProperties", "$schema"}:
-                    continue
-                out[key] = AWMMCPAgentLoop._strip_schema_descriptions(item)
-            return out
-        if isinstance(value, list):
-            return [AWMMCPAgentLoop._strip_schema_descriptions(v) for v in value]
-        return value
-
     def _compact_tool_schemas(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        compacted: list[dict[str, Any]] = []
-        for tool in tools:
-            item = copy.deepcopy(tool)
-            fn = item.get("function") if isinstance(item, dict) else None
-            if isinstance(fn, dict):
-                fn["description"] = str(fn.get("description", "") or "")[:48]
-                if isinstance(fn.get("parameters"), dict):
-                    fn["parameters"] = self._strip_schema_descriptions(fn["parameters"])
-            compacted.append(item)
-        return compacted
+        return _shared_compact_tool_schemas(tools, description_limit=48)
 
     def _render_once(
         self, messages: list[dict[str, Any]], tool_list: list[dict[str, Any]]
@@ -421,32 +288,38 @@ class AWMMCPAgentLoop(_Base):
     def _render_messages_text(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
     ) -> tuple[str, bool, str]:
-        """Render chat prompt with real tool schemas + dynamic token cap/compaction.
+        """Render chat prompt with eval-aligned schema compaction + dynamic cap.
 
-        The policy declared in ``tool_schema_length_audit.json`` is enforced at
-        runtime: prompts above ``prompt_token_cap`` first get deterministic
-        Hermes schema compaction (strip descriptions / shrink tool descriptions)
-        and are re-measured.  If still over cap, fail closed instead of silent
-        truncation.
+        Stage 1 uses the exact eval-aligned schema profile
+        (``make_openai_tool_schema``: desc[:96] + compact nested schema desc[:48]).
+        If the rendered prompt still exceeds ``prompt_token_cap``, stage 2 applies
+        deterministic aggressive compaction (desc[:48] + stripped parameter
+        descriptions) and re-measures.  Still-over-cap prompts fail closed; no
+        silent truncation is ever allowed.
         """
-        original_tools = list(tools or [])
-        text, injected, renderer = self._render_once(messages, original_tools)
+        raw_tools = list(tools or [])
+        canonical_tools = make_openai_tool_schema(raw_tools) if raw_tools else []
+        text, injected, renderer = self._render_once(messages, canonical_tools)
         original_tokens = self._count_prompt_tokens(text)
         info: dict[str, Any] = {
             "prompt_token_cap": int(self.prompt_token_cap),
+            "prompt_token_cap_source": str(self.prompt_token_cap_source),
+            "prompt_length": int(self.prompt_length),
             "original_prompt_tokens": int(original_tokens),
             "prompt_token_count": int(original_tokens),
             "compaction_applied": False,
             "prompt_overflow": False,
+            "schema_compaction_level": "eval_aligned" if canonical_tools else "none",
         }
-        self._last_rendered_tools = original_tools
-        if original_tokens > self.prompt_token_cap and original_tools:
-            compacted = self._compact_tool_schemas(original_tools)
+        self._last_rendered_tools = canonical_tools
+        if original_tokens > self.prompt_token_cap and canonical_tools:
+            compacted = self._compact_tool_schemas(canonical_tools)
             text2, injected2, renderer2 = self._render_once(messages, compacted)
             compacted_tokens = self._count_prompt_tokens(text2)
             info["compaction_applied"] = True
             info["compacted_prompt_tokens"] = int(compacted_tokens)
             info["prompt_token_count"] = int(compacted_tokens)
+            info["schema_compaction_level"] = "aggressive"
             if compacted_tokens <= self.prompt_token_cap:
                 self._last_prompt_compaction = info
                 self._last_rendered_tools = compacted
@@ -456,7 +329,9 @@ class AWMMCPAgentLoop(_Base):
             raise RuntimeError(
                 "gate5b fail-closed: prompt length "
                 f"{compacted_tokens} exceeds dynamic_prompt_token_cap={self.prompt_token_cap} "
-                "even after deterministic Hermes schema compaction (no silent truncation)"
+                "(derived from prompt_length="
+                f"{self.prompt_length} minus margin; no silent truncation; "
+                "contract/config length update requires anti/user decision)"
             )
         if original_tokens > self.prompt_token_cap:
             info["prompt_overflow"] = True
@@ -484,24 +359,27 @@ class AWMMCPAgentLoop(_Base):
 
     async def _build_initial_prompt(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[int]:
         if hasattr(self, "ct_build_initial_tokens"):
+            preview_text, rendered_ok, renderer = self._render_messages_text(messages, tools)
+            effective_tools = getattr(self, "_last_rendered_tools", tools)
             try:
-                preview_text, rendered_ok, renderer = self._render_messages_text(messages, tools)
-                effective_tools = getattr(self, "_last_rendered_tools", tools)
                 ids = await self.ct_build_initial_tokens(messages, tools=effective_tools)
-                if len(ids) > self.prompt_token_cap:
-                    self._last_prompt_compaction["prompt_overflow"] = True
-                    raise RuntimeError(
-                        f"gate5b fail-closed: ct_build_initial_tokens length {len(ids)} > cap "
-                        f"{self.prompt_token_cap}"
-                    )
-                self._last_prompt_text = preview_text
-                self._last_tools_injected = bool(effective_tools) and bool(rendered_ok)
-                self._last_prompt_renderer = f"verl_ct_build_initial_tokens:{renderer}"
-                return [int(x) for x in ids]
             except Exception as exc:  # noqa: BLE001
                 if isinstance(exc, RuntimeError) and "gate5b fail-closed" in str(exc):
                     raise
-                logger.warning("ct_build_initial_tokens failed; using fallback tokenization", exc_info=True)
+                raise RuntimeError(
+                    "gate5b fail-closed: verl Continuous Token ct_build_initial_tokens failed; "
+                    f"refusing silent fallback tokenization: {type(exc).__name__}: {exc}"
+                ) from exc
+            if len(ids) > self.prompt_token_cap:
+                self._last_prompt_compaction["prompt_overflow"] = True
+                raise RuntimeError(
+                    f"gate5b fail-closed: ct_build_initial_tokens length {len(ids)} > cap "
+                    f"{self.prompt_token_cap}"
+                )
+            self._last_prompt_text = preview_text
+            self._last_tools_injected = bool(effective_tools) and bool(rendered_ok)
+            self._last_prompt_renderer = f"verl_ct_build_initial_tokens:{renderer}"
+            return [int(x) for x in ids]
         return self._encode_messages_fallback(messages, tools)
 
     # ------------------------------------------------------------------
@@ -640,11 +518,91 @@ class AWMMCPAgentLoop(_Base):
             return
         self._append_topk_for_slice([0] * int(count), [])
 
+    def _assert_metadata_aligned(self, where: str) -> None:
+        n = len(self._response_mask)
+        arrays = (
+            ("response_ids", self._response_ids),
+            ("response_logprobs", self._response_logprobs),
+            ("response_tool_token_mask", self._response_tool_token_mask),
+            ("response_topk_ids", self._response_topk_ids),
+            ("response_topk_log_probs", self._response_topk_log_probs),
+            ("response_support_complete", self._response_support_complete),
+        )
+        for name, arr in arrays:
+            if len(arr) != n:
+                raise RuntimeError(
+                    f"gate5b fail-closed: {where}: {name} length {len(arr)} != response_mask length {n}"
+                )
+
+    def _trim_removed_prefix_metadata(self, removed: int, *, where: str) -> int:
+        """Mirror Continuous Token removed_prefix_token_count on response metadata.
+
+        Returns the surviving response-prefix length before the new merge.
+        """
+        if removed < 0:
+            raise RuntimeError(f"gate5b fail-closed: {where}: negative removed_prefix_token_count={removed}")
+        if removed == 0:
+            return len(self._response_mask)
+        old_len = len(self._response_mask)
+        if removed > old_len:
+            raise RuntimeError(
+                f"gate5b fail-closed: {where}: removed_prefix_token_count={removed} > response length {old_len}"
+            )
+        for name, arr in (
+            ("response_topk_ids", self._response_topk_ids),
+            ("response_topk_log_probs", self._response_topk_log_probs),
+            ("response_support_complete", self._response_support_complete),
+            ("response_tool_token_mask", self._response_tool_token_mask),
+        ):
+            if len(arr) < removed:
+                raise RuntimeError(
+                    f"gate5b fail-closed: {where}: {name} length {len(arr)} < removed_prefix_token_count={removed}"
+                )
+            del arr[-removed:]
+        surviving = old_len - removed
+        clipped_turns: list[TurnSpan] = []
+        for sp in self._turns:
+            if sp.start_tok >= surviving:
+                continue
+            clipped_turns.append(
+                TurnSpan(
+                    turn_idx=sp.turn_idx,
+                    start_tok=min(sp.start_tok, surviving),
+                    end_tok=min(sp.end_tok, surviving),
+                    is_tool_turn=sp.is_tool_turn,
+                    tool_records=sp.tool_records,
+                )
+            )
+        self._turns = clipped_turns
+        return surviving
+
     def _summarize_topk_check(self) -> dict[str, Any]:
         """Summarize assistant-token top-k support/head telemetry for evidence."""
         assistant_idx = [i for i, bit in enumerate(self._response_mask) if int(bit) == 1]
         n = len(assistant_idx)
-        if n == 0 or len(self._response_topk_ids) != len(self._response_mask):
+        n_mask = len(self._response_mask)
+        length_mismatch = (
+            len(self._response_topk_ids) != n_mask
+            or len(self._response_topk_log_probs) != n_mask
+            or len(self._response_support_complete) != n_mask
+        )
+        if length_mismatch:
+            return {
+                "num_rows": float(n),
+                "error": (
+                    "top-k metadata length mismatch: "
+                    f"mask={n_mask}, ids={len(self._response_topk_ids)}, "
+                    f"log_probs={len(self._response_topk_log_probs)}, "
+                    f"support_complete={len(self._response_support_complete)}"
+                ),
+                "dup_slot_rows": float("nan"),
+                "rank64_neginf_frac": 0.0,
+                "sc_support_aligned": 0.0,
+                "sc_support_unknown": 1.0,
+                "q_mass_mean": 0.0,
+                "unaligned_token_count": int(n) if n else 1,
+            }
+        if n == 0:
             return {
                 "num_rows": 0.0,
                 "dup_slot_rows": 0.0,
@@ -748,6 +706,9 @@ class AWMMCPAgentLoop(_Base):
         infra_flag = inject_5xx
         verifier_invoked = False
         verify_result: dict[str, Any] = {}
+        traj_min_global_steps: int | None = None
+        traj_max_global_steps: int | None = None
+        traj_global_steps: int | None = None
         metrics: dict[str, Any] = {
             "generate_sequences": 0.0,
             "tool_calls": 0.0,
@@ -769,6 +730,8 @@ class AWMMCPAgentLoop(_Base):
                 env = self.env_client_factory(**factory_kwargs)
             except TypeError:
                 env = self.env_client_factory()
+            if hasattr(env, "max_obs_chars") and self.max_tool_response_length > 0:
+                env.max_obs_chars = int(self.max_tool_response_length)
             boundary_spec = (
                 dict(extra_info.get("boundary_spec"))
                 if isinstance(extra_info.get("boundary_spec"), dict)
@@ -839,7 +802,6 @@ class AWMMCPAgentLoop(_Base):
                     + (f" ({tools_error})" if tools_error else "")
                 )
             tools_schema = normalize_tool_schemas(tools_schema)
-            tools_schema_count, tools_schema_sha256 = tool_schema_fingerprint(tools_schema)
             task_text = str(reset_resp.get("task") or "")
             if boundary_mode != "normal" and (boundary_task_variant or raw_prompt_task):
                 # Environment reset must not overwrite the Track-B task variant
@@ -859,6 +821,11 @@ class AWMMCPAgentLoop(_Base):
             self._last_tools_injected = False
             self._last_prompt_renderer = ""
             prompt_ids = await self._build_initial_prompt(messages, tools_schema)
+            # Keep the exact rendered/compacted schema for CT context merges and
+            # evidence fingerprints (not the pre-compaction raw schema).
+            effective_tools_schema = list(getattr(self, "_last_rendered_tools", None) or tools_schema)
+            tools_schema = effective_tools_schema
+            tools_schema_count, tools_schema_sha256 = tool_schema_fingerprint(tools_schema)
             prompt_compaction = dict(self._last_prompt_compaction)
             prompt_token_count = len(prompt_ids)
             rendered_prompt_text = str(self._last_prompt_text or "")
@@ -883,13 +850,36 @@ class AWMMCPAgentLoop(_Base):
                         priority=priority,
                     )
                     norm = self._normalize_generation(gen_res)
+                    gen_extra = norm.get("extra_fields") or {}
+                    gen_global_steps = gen_extra.get("global_steps")
+                    gen_min_steps = gen_extra.get("min_global_steps", gen_global_steps)
+                    gen_max_steps = gen_extra.get("max_global_steps", gen_global_steps)
+                    if gen_global_steps is not None:
+                        traj_global_steps = int(gen_global_steps)
+                    if gen_min_steps is not None:
+                        gen_min_int = int(gen_min_steps)
+                        traj_min_global_steps = (
+                            gen_min_int
+                            if traj_min_global_steps is None
+                            else min(traj_min_global_steps, gen_min_int)
+                        )
+                    if gen_max_steps is not None:
+                        gen_max_int = int(gen_max_steps)
+                        traj_max_global_steps = (
+                            gen_max_int
+                            if traj_max_global_steps is None
+                            else max(traj_max_global_steps, gen_max_int)
+                        )
                     token_ids = norm["token_ids"]
                     text = norm["text"]
                     if not token_ids:
+                        if text:
+                            messages.append({"role": "assistant", "content": text})
                         final_text = text or final_text
                         break
                     old_len = len(self._response_mask)
                     used_verl_merge = False
+                    base_len = old_len
                     if hasattr(self, "ct_merge_assistant_token"):
                         try:
                             merge_result, new_mask, new_logprobs = await self.ct_merge_assistant_token(
@@ -899,15 +889,24 @@ class AWMMCPAgentLoop(_Base):
                                 self._response_logprobs if self._response_logprobs else None,
                                 assistant_logprobs=norm["log_probs"],
                             )
-                            runtime_token_ids = list(merge_result.token_ids)
-                            self._response_mask = [int(x) for x in new_mask]
-                            self._response_logprobs = (
-                                [float(x) for x in new_logprobs] if new_logprobs is not None else [0.0] * len(new_mask)
-                            )
-                            used_verl_merge = True
-                        except Exception:  # noqa: BLE001
-                            logger.warning("ct_merge_assistant_token failed; using fallback append", exc_info=True)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("ct_merge_assistant_token failed", exc_info=True)
+                            raise RuntimeError(
+                                "gate5b fail-closed: verl Continuous Token assistant merge failed; "
+                                "refusing silent unaligned token append"
+                            ) from exc
+                        removed = int(getattr(merge_result, "removed_prefix_token_count", 0) or 0)
+                        base_len = self._trim_removed_prefix_metadata(
+                            removed, where="ct_merge_assistant_token"
+                        )
+                        runtime_token_ids = list(merge_result.token_ids)
+                        self._response_mask = [int(x) for x in new_mask]
+                        self._response_logprobs = (
+                            [float(x) for x in new_logprobs] if new_logprobs is not None else [0.0] * len(new_mask)
+                        )
+                        used_verl_merge = True
                     if not used_verl_merge:
+                        # CPU/unit-test path without verl's Continuous Token helper.
                         runtime_token_ids.extend(token_ids)
                         self._response_mask.extend([1] * len(token_ids))
                         lp = norm["log_probs"]
@@ -916,17 +915,28 @@ class AWMMCPAgentLoop(_Base):
                         else:
                             self._response_logprobs.extend([0.0] * len(token_ids))
                     new_len = len(self._response_mask)
-                    added = max(0, new_len - old_len)
+                    if new_len < base_len:
+                        raise RuntimeError(
+                            "gate5b fail-closed: assistant merge shrank response below surviving prefix "
+                            f"({new_len} < {base_len})"
+                        )
+                    if len(runtime_token_ids) < new_len:
+                        raise RuntimeError(
+                            "gate5b fail-closed: runtime_token_ids shorter than response metadata after "
+                            f"assistant merge ({len(runtime_token_ids)} < {new_len})"
+                        )
+                    added = new_len - base_len
                     if len(self._response_logprobs) < new_len:
                         self._response_logprobs.extend([0.0] * (new_len - len(self._response_logprobs)))
                     elif len(self._response_logprobs) > new_len:
                         self._response_logprobs = self._response_logprobs[:new_len]
-                    self._response_ids = list(runtime_token_ids[-len(self._response_mask) :]) if self._response_mask else []
+                    self._response_ids = list(runtime_token_ids[-new_len:]) if new_len else []
                     self._response_tool_token_mask.extend([0] * added)
-                    assistant_start = old_len
+                    assistant_start = base_len
                     assistant_end = new_len
                     gen_rows = self._extract_gen_head_rows(norm)
-                    self._append_topk_for_slice(self._response_mask[old_len:new_len], gen_rows)
+                    self._append_topk_for_slice(self._response_mask[base_len:new_len], gen_rows)
+                    self._assert_metadata_aligned("ct_merge_assistant_token")
 
                     calls, parse_errors = parse_hermes_tool_calls(text)
                     selected = calls[: self.max_parallel_calls] if self.max_parallel_calls > 0 else calls
@@ -935,8 +945,6 @@ class AWMMCPAgentLoop(_Base):
                         for pos in range(assistant_start, assistant_end):
                             if self._response_mask[pos] == 1:
                                 self._response_tool_token_mask[pos] = 1
-                        previous_messages = list(messages)
-                        assistant_msg: dict[str, Any] = {"role": "assistant", "content": text}
                         tool_calls_json: list[dict[str, Any]] = []
                         for j, (name, args) in enumerate(selected):
                             cid = f"call_{turn_idx}_{j}"
@@ -950,8 +958,20 @@ class AWMMCPAgentLoop(_Base):
                                     },
                                 }
                             )
-                        assistant_msg["tool_calls"] = tool_calls_json
+                        assistant_msg: dict[str, Any] = {
+                            "role": "assistant",
+                            # Keep content free of raw <tool_call> tags: structured
+                            # tool_calls carry the call; Qwen3's template renders them.
+                            "content": clean_assistant_content(text),
+                            "tool_calls": tool_calls_json,
+                        }
                         messages.append(assistant_msg)
+                        # Continuous Token must only append newly appended context
+                        # (tool messages) after the generated assistant tokens that
+                        # are already present in runtime_token_ids. Snapshot after
+                        # appending the assistant message to avoid re-rendering and
+                        # duplicating the assistant turn (TITO).
+                        previous_messages = list(messages)
                         tool_messages: list[dict[str, Any]] = []
                         for j, (name, args) in enumerate(selected):
                             cid = f"call_{turn_idx}_{j}"
@@ -961,12 +981,26 @@ class AWMMCPAgentLoop(_Base):
                             self._tool_records.append(rec)
                             if call_res.get("is_infra_5xx"):
                                 infra_flag = True
+                            obs_content = str(call_res.get("obs_text", ""))
+                            if self.max_tool_response_length > 0 and len(obs_content) > self.max_tool_response_length:
+                                obs_content = (
+                                    obs_content[: self.max_tool_response_length] + "... [truncated]"
+                                )
+                            # Native Qwen3/Hermes protocol: tool observations stay
+                            # role="tool" with raw content; the official chat template
+                            # renders them as user <tool_response> turns exactly once.
                             tool_messages.append(
-                                {"role": "tool", "content": str(call_res.get("obs_text", "")), "tool_call_id": cid}
+                                {
+                                    "role": "tool",
+                                    "content": obs_content,
+                                    "tool_call_id": cid,
+                                }
                             )
                         messages.extend(tool_messages)
                         obs_merged = False
-                        if hasattr(self, "ct_merge_context_msg") and not infra_flag:
+                        if infra_flag:
+                            break
+                        if hasattr(self, "ct_merge_context_msg"):
                             try:
                                 obs_prev_len = len(self._response_mask)
                                 merge_result, new_mask, new_logprobs = await self.ct_merge_context_msg(
@@ -977,6 +1011,10 @@ class AWMMCPAgentLoop(_Base):
                                     self._response_logprobs if self._response_logprobs else None,
                                     tools=tools_schema,
                                 )
+                                removed = int(getattr(merge_result, "removed_prefix_token_count", 0) or 0)
+                                base_len = self._trim_removed_prefix_metadata(
+                                    removed, where="ct_merge_context_msg"
+                                )
                                 runtime_token_ids = list(merge_result.token_ids)
                                 self._response_mask = [int(x) for x in new_mask]
                                 self._response_logprobs = (
@@ -984,23 +1022,46 @@ class AWMMCPAgentLoop(_Base):
                                     if new_logprobs is not None
                                     else [0.0] * len(new_mask)
                                 )
-                                added_obs = max(0, len(self._response_mask) - obs_prev_len)
+                                new_len = len(self._response_mask)
+                                if base_len < 0 or new_len < base_len:
+                                    raise RuntimeError(
+                                        "gate5b fail-closed: context merge shrank response below surviving "
+                                        f"prefix ({new_len} < {base_len})"
+                                    )
+                                if len(runtime_token_ids) < new_len:
+                                    raise RuntimeError(
+                                        "gate5b fail-closed: runtime_token_ids shorter than response metadata "
+                                        f"after context merge ({len(runtime_token_ids)} < {new_len})"
+                                    )
+                                if any(int(bit) != 0 for bit in self._response_mask[base_len:new_len]):
+                                    raise RuntimeError(
+                                        "gate5b fail-closed: context merge appended non-observation mask bits"
+                                    )
+                                added_obs = new_len - base_len
                                 self._response_tool_token_mask.extend([0] * added_obs)
-                                self._response_ids = list(runtime_token_ids[-len(self._response_mask) :]) if self._response_mask else []
+                                self._response_ids = list(runtime_token_ids[-new_len:]) if new_len else []
                                 self._append_dummy_obs_topk(added_obs)
+                                if len(self._response_logprobs) < new_len:
+                                    self._response_logprobs.extend(
+                                        [0.0] * (new_len - len(self._response_logprobs))
+                                    )
+                                elif len(self._response_logprobs) > new_len:
+                                    self._response_logprobs = self._response_logprobs[:new_len]
+                                self._assert_metadata_aligned("ct_merge_context_msg")
                                 obs_merged = True
-                            except Exception:  # noqa: BLE001
-                                logger.warning("ct_merge_context_msg failed; using fallback observation tokens", exc_info=True)
-                        if not obs_merged:
-                            for tm in tool_messages:
-                                obs_ids = self._encode_text(tm["content"])
-                                n_obs = len(obs_ids)
-                                runtime_token_ids.extend(obs_ids)
-                                self._response_mask.extend([0] * n_obs)
-                                self._response_logprobs.extend([0.0] * n_obs)
-                                self._response_tool_token_mask.extend([0] * n_obs)
-                                self._response_ids = list(runtime_token_ids[-len(self._response_mask) :]) if self._response_mask else []
-                                self._append_dummy_obs_topk(n_obs)
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("ct_merge_context_msg failed", exc_info=True)
+                                raise RuntimeError(
+                                    "gate5b fail-closed: Continuous Token context merge failed; "
+                                    "refusing to append unformatted observation tokens"
+                                ) from exc
+                        if not obs_merged and not infra_flag:
+                            # Fail closed: bare re-tokenization of observation text
+                            # would desynchronize token-in-token-out prefixes.
+                            raise RuntimeError(
+                                "gate5b fail-closed: verl Continuous Token ct_merge_context_msg "
+                                "is unavailable; refusing bare observation re-tokenization"
+                            )
                         self._turns.append(
                             TurnSpan(
                                 turn_idx=turn_idx,
@@ -1023,6 +1084,8 @@ class AWMMCPAgentLoop(_Base):
                             tool_records=[],
                         )
                     )
+                    if text:
+                        messages.append({"role": "assistant", "content": clean_assistant_content(text) or text})
                     final_text = text
                     break
 
@@ -1125,25 +1188,10 @@ class AWMMCPAgentLoop(_Base):
                 and "reward_type" not in verify_result_payload
             ):
                 verify_result_payload["reward_type"] = verify_result.get("verifier_reward_type")
-            arm0_messages: list[dict[str, Any]] = []
-            for msg in messages:
-                if not isinstance(msg, dict):
-                    continue
-                role = str(msg.get("role", "") or "")
-                content = str(msg.get("content", "") or "")
-                if role == "tool":
-                    content = f"<tool_response>{content}</tool_response>"
-                arm0_messages.append(
-                    {
-                        "role": role,
-                        "content": content,
-                        **(
-                            {"tool_call_id": msg.get("tool_call_id")}
-                            if msg.get("tool_call_id") is not None
-                            else {}
-                        ),
-                    }
-                )
+            # Canonical Qwen3/Hermes messages: structured assistant tool_calls,
+            # cleaned assistant content, role="tool" observations without a
+            # pre-applied <tool_response> wrapper (template wraps exactly once).
+            arm0_messages = canonicalize_qwen3_messages(messages)
             effective_boundary_spec = (
                 dict(getattr(env, "boundary_spec", {}) or boundary_spec)
                 if boundary_mode != "normal"
@@ -1182,6 +1230,12 @@ class AWMMCPAgentLoop(_Base):
                 "tool_rewards": [],
                 "metrics": metrics,
             }
+            if traj_min_global_steps is not None:
+                extra_fields["min_global_steps"] = int(traj_min_global_steps)
+            if traj_max_global_steps is not None:
+                extra_fields["max_global_steps"] = int(traj_max_global_steps)
+            if traj_global_steps is not None:
+                extra_fields["global_steps"] = int(traj_global_steps)
             if self._response_topk_ids:
                 extra_fields["response_topk_ids"] = np.asarray(self._response_topk_ids, dtype=np.int32)
                 extra_fields["response_topk_log_probs"] = np.asarray(
