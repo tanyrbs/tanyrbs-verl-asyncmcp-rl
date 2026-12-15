@@ -112,12 +112,15 @@ def _extract_records_from_extra_items(extras: Any) -> list[Any]:
         item = getattr(extra, "data", extra)
         if not isinstance(item, dict):
             continue
-        if isinstance(item.get("gate5b_traj"), dict):
-            raw_records.append(item["gate5b_traj"])
-            continue
+        # reward_extra_info["gate5b_traj"] is the post-reward authoritative
+        # trajectory (Track B +0.5/-1.0, had_hallucinated_tool override).
+        # The top-level agent-loop copy predates reward sync and must only be
+        # used when the reward copy is absent.
         rinfo = item.get("reward_extra_info", {})
         if isinstance(rinfo, dict) and isinstance(rinfo.get("gate5b_traj"), dict):
             raw_records.append(rinfo["gate5b_traj"])
+        elif isinstance(item.get("gate5b_traj"), dict):
+            raw_records.append(item["gate5b_traj"])
     return raw_records
 
 

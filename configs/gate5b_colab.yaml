@@ -186,6 +186,36 @@ gate5b:
   rollout_rs: null
   actor_use_kl_loss: false
   inject_fault_5xx: false
+  # Multi-arm selector (default flagship Arm 2b: rsc_tis); consumed by runner.apply_arm_preset.
+  loss_mode: rsc_tis
+  sfc_beta_0: 0.08
+  effective_lag: 1.0
+  arm_presets:
+    arm2b:
+      loss_mode: rsc_tis
+      beta: 0.01
+      lambda_leak: 0.5
+      tis_cap: 2.0
+      rollout_is: token
+      rollout_is_threshold: 2.0
+      score_centering: true
+      l_norm: 512
+    arm1:
+      loss_mode: dapo_tis
+      clip_ratio_low: 0.2
+      clip_ratio_high: 0.28
+      tis_cap: 2.0
+      rollout_is: token
+      rollout_is_threshold: 2.0
+      score_centering: true
+      l_norm: 512
+    arm2a:
+      loss_mode: sfc_kl
+      sfc_beta_0: 0.08
+      rollout_is: null
+      rollout_is_threshold: null
+      score_centering: true
+      l_norm: 512
 
 trainer:
   nnodes: 1

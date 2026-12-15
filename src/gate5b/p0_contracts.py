@@ -666,15 +666,66 @@ def validate_adapter_weight_files(
 # ---------------------------------------------------------------------------
 
 
+def _rollout_evidence_key(rec: Mapping[str, Any], result: Mapping[str, Any], idx: int) -> str:
+    """Resolve a rollout-unique evidence key (prompt_id + traj_id).
+
+    Prompt-level ``uid`` values are reused across n rollouts of one prompt and
+    must never collapse distinct reward records in the finished partition.
+    Explicit ``evidence_uid`` / TQ trajectory keys are preferred; otherwise
+    ``prompt_id::traj_id`` is derived when available.
+    """
+    traj = result.get("gate5b_traj") if isinstance(result.get("gate5b_traj"), Mapping) else {}
+    for src in (rec, result, traj):
+        for key in ("evidence_uid", "trajectory_key"):
+            val = src.get(key)
+            if val not in (None, ""):
+                return str(val)
+    pid = None
+    tid = None
+    for src in (rec, result, traj):
+        if pid is None:
+            pid = src.get("prompt_id")
+        if tid is None:
+            tid = src.get("traj_id")
+    if pid not in (None, "") and tid not in (None, ""):
+        return f"{pid}::{tid}"
+    for src in (rec, result):
+        for key in ("key", "uid"):
+            val = src.get(key)
+            if val not in (None, ""):
+                return str(val)
+    if pid not in (None, ""):
+        return str(pid)
+    return f"record_{idx}"
+
+
 def route_trajectory_partitions(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """Route trajectories to finished vs failure_keys, never leaking 5xx into finished."""
+    """Route trajectories to finished vs failure_keys, never leaking 5xx into finished.
+
+    Keys are rollout-unique: duplicate prompt-level uids are disambiguated via
+    prompt_id::traj_id (or an ordinal suffix as last resort) so n rollouts of a
+    prompt never overwrite each other in ``finished``.
+    """
     finished: dict[str, dict[str, Any]] = {}
     failure_keys: set[str] = set()
-    for rec in records:
-        key = str(rec["key"])
+    seen_keys: set[str] = set()
+    for idx, rec in enumerate(records):
         result = rec.get("result", rec.get("reward_extra_info", rec)) or {}
         if not isinstance(result, Mapping):
             result = {}
+        raw_key = rec.get("key")
+        key = str(raw_key) if raw_key not in (None, "") else _rollout_evidence_key(rec, result, idx)
+        if key in seen_keys:
+            alt = _rollout_evidence_key(rec, result, idx)
+            if alt != key and alt not in seen_keys:
+                key = alt
+            elif alt in seen_keys or alt == key:
+                base = key
+                suffix = 2
+                while f"{base}__{suffix}" in seen_keys:
+                    suffix += 1
+                key = f"{base}__{suffix}"
+        seen_keys.add(key)
         infra_5xx = bool(
             rec.get("infra_5xx", False)
             or result.get("infra_5xx", False)

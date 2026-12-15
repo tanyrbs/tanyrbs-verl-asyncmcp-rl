@@ -558,7 +558,11 @@ class AWMEnvClient:
         boundary_mode: str = "normal",
         seed: int = 0,
         boundary_spec: dict[str, Any] | None = None,
+        task_variant: str | None = None,
+        task: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        task_text = task_variant if task_variant is not None else task
         payload = {
             "scenario": str(scenario),
             "task_idx": int(task_idx),
@@ -566,6 +570,11 @@ class AWMEnvClient:
             "seed": int(seed),
             "boundary_spec": dict(boundary_spec or {}),
         }
+        if task_text not in (None, ""):
+            payload["task_variant"] = str(task_text)
+            payload["task"] = str(task_text)
+        if tools is not None:
+            payload["tools"] = list(tools)
         resp = self._post("/reset", payload)
         self.reset_response = resp
         self._reset_done = True
@@ -574,7 +583,10 @@ class AWMEnvClient:
         self.tools = list(resp.get("tools") or [])
         self.task = str(resp.get("task") or "")
         self.boundary_mode = payload["boundary_mode"]
-        self.configure_boundary(self.boundary_mode, dict(boundary_spec or resp.get("boundary_spec") or {}))
+        self.configure_boundary(
+            self.boundary_mode,
+            dict(resp.get("boundary_spec") or boundary_spec or {}),
+        )
         self._seen_calls = set()
         self.tool_records = []
         self.infra_5xx = bool(resp.get("is_infra_5xx", False))

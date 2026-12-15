@@ -175,6 +175,7 @@ gate5b:
   lambda_leak: 0.5
   tis_cap: 2.0
   sfc_beta_0: 0.08
+  effective_lag: 1.0
   lr: 1.0e-5
   l_norm: 512
   top_k: 63

@@ -857,7 +857,7 @@ def test_1step_evaluator_good_and_bad() -> None:
         "config": {
             "top_k": 63, "top_p": 1.0, "topk_log_probs": 64, "max_logprobs": 64,
             "logprobs_mode": "processed_logprobs", "lora_alpha": 32, "lora_rank": 32,
-            "seed": 2026,
+            "seed": 2026, "lr": 1.0e-5, "lr_warmup_steps": 0, "lr_scheduler_type": "constant",
         },
         "lora_alpha": 32,
         "topk_check": {
@@ -1363,7 +1363,7 @@ def _good_1step_evidence() -> dict:
         "config": {
             "top_k": 63, "top_p": 1.0, "topk_log_probs": 64, "max_logprobs": 64,
             "logprobs_mode": "processed_logprobs", "lora_alpha": 32, "lora_rank": 32,
-            "seed": 2026,
+            "seed": 2026, "lr": 1.0e-5, "lr_warmup_steps": 0, "lr_scheduler_type": "constant",
         },
         "lora_alpha": 32,
         "topk_check": {
@@ -2378,7 +2378,7 @@ def test_awm_agent_loop_full_mock_roundtrip_to_1step_pass(tmp_path: Path, monkey
         "config": {
             "top_k": 63, "top_p": 1.0, "topk_log_probs": 64, "max_logprobs": 64,
             "logprobs_mode": "processed_logprobs", "lora_alpha": 32, "lora_rank": 32,
-            "seed": 2026,
+            "seed": 2026, "lr": 1.0e-5, "lr_warmup_steps": 0, "lr_scheduler_type": "constant",
         },
         "lora_alpha": 32,
         "topk_check": {
@@ -2850,6 +2850,14 @@ def test_dec010_clean_awm_stage12_dedup_verifiers_and_short_task_filter(tmp_path
 def _fake_composed_cfg_1step() -> dict:
     return {
         "actor_rollout_ref": {
+            "actor": {
+                "optim": {
+                    "lr": 1.0e-5,
+                    "lr_warmup_steps": 0,
+                    "lr_scheduler_type": "constant",
+                    "min_lr_ratio": 0.5,
+                }
+            },
             "model": {"lora_alpha": 32, "lora_rank": 32},
             "rollout": {
                 "top_k": 63,
@@ -2989,9 +2997,9 @@ def test_p0_1_runtime_evidence_producers_and_assemble_1step_evidence(tmp_path: P
     assert evidence["awm"]["gvpo_taca_invoked"] is True
     assert evidence["awm"]["verifier_invoked"] is True
     assert evidence["awm"]["r_task_values"] == [1.0]
-    assert evidence["partitions"]["injected_5xx_key"] == "u5xx_0_0"
-    assert "u5xx_0_0" in evidence["partitions"]["failure_keys"]
-    assert "u5xx_0_0" not in evidence["partitions"]["finished"]
+    assert evidence["partitions"]["injected_5xx_key"] == "p_fault::t_fault"
+    assert "p_fault::t_fault" in evidence["partitions"]["failure_keys"]
+    assert "p_fault::t_fault" not in evidence["partitions"]["finished"]
     verdict = step1.evaluate_1step_evidence(evidence)
     assert verdict["passed"] is True, verdict
 

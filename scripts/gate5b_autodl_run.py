@@ -29,9 +29,12 @@ from gate5b.runner import (  # noqa: E402
     RunnerError,
     build_main_ppo_cmd,
     compose_verl_config,
+    extract_filter_group_metrics_from_log,
+    extract_lr_values_from_log,
     find_verl_dir,
     prepare_gate5b_prompt_jsonl,
     resolve_model_path_info,
+    run_logged_command,
     run_patch_validation,
     subprocess_env,
     write_meta_and_manifest,
@@ -45,6 +48,7 @@ MAX_GPU_HOURS_TOTAL = 1.0
 MAX_GPU_HOURS_PER_STEP = 0.30
 MAX_VRAM_GIB = 18.5
 MAX_STEPS = 10
+DEFAULT_TIMEOUT_SECONDS = 3600.0
 
 
 def check_autodl_gates(
@@ -303,7 +307,7 @@ def assemble_autodl_report(
 def build_autodl_overrides(out_dir: Path, *, steps: int) -> dict[str, Any]:
     if steps not in (1, MAX_STEPS):
         raise ValueError(f"Stage B allows 1-step multigpu check or 10-step timing gate only, got {steps}")
-    return {
+    overrides: dict[str, Any] = {
         "trainer.total_training_steps": steps,
         "actor_rollout_ref.actor.optim.total_training_steps": steps,
         "data.train_batch_size": 16 if steps == MAX_STEPS else 2,
@@ -314,6 +318,10 @@ def build_autodl_overrides(out_dir: Path, *, steps: int) -> dict[str, Any]:
         "trainer.default_local_dir": str(out_dir / f"checkpoints_{steps}step"),
         "gate5b.inject_fault_5xx": False,
     }
+    if steps == 1:
+        overrides["actor_rollout_ref.actor.optim.lr_warmup_steps"] = 0
+        overrides["actor_rollout_ref.actor.optim.lr_scheduler_type"] = "constant"
+    return overrides
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -322,6 +330,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--verl-dir", default=None)
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "runs" / "gate5b_autodl"))
     ap.add_argument("--model-path", default=None, help="Override base model path")
+    ap.add_argument(
+        "--pool-jsonl",
+        default=None,
+        help="Optional pool_prod_2000.jsonl / candidates.jsonl source (preserves boundary metadata + heavy bucket)",
+    )
+    ap.add_argument("--max-num-tools", type=int, default=None)
+    ap.add_argument("--no-boundary", action="store_true")
+    ap.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     ap.add_argument(
         "--arm-preset",
         default=None,
@@ -362,7 +378,14 @@ def main(argv: list[str] | None = None) -> int:
     if verl_dir is None:
         print("ERROR: --verl-dir (or GATE5B_VERL_DIR) is required", file=sys.stderr)
         return 2
-    prompt_info = prepare_gate5b_prompt_jsonl(out_dir, limit=16)
+    csv_max_tools = args.max_num_tools if args.max_num_tools is not None else (None if args.pool_jsonl else 42)
+    prompt_info = prepare_gate5b_prompt_jsonl(
+        out_dir,
+        limit=16,
+        source_jsonl=args.pool_jsonl,
+        max_num_tools=csv_max_tools,
+        include_boundary=not args.no_boundary,
+    )
     model_info = resolve_model_path_info(getattr(args, "model_path", None))
     model_path = model_info["model_path"]
     ov_1 = build_autodl_overrides(out_dir, steps=1)
@@ -407,9 +430,15 @@ def main(argv: list[str] | None = None) -> int:
         "data_train_files": prompt_info["path"],
         "data_val_files": prompt_info["path"],
         "data_files_prepared_jsonl": True,
-        "data_source_frozen_csv_sha256": prompt_info["source_sha256"],
-        "data_source_frozen_csv_expected_sha256": prompt_info["source_expected"],
+        "data_source_kind": prompt_info.get("source_kind", "frozen_csv"),
+        "data_source_path": prompt_info.get("source_jsonl") or prompt_info.get("source_csv"),
+        "data_source_sha256": prompt_info.get("source_sha256"),
+        "data_source_jsonl_sha256": prompt_info.get("source_jsonl_sha256"),
+        "data_source_frozen_csv_sha256": prompt_info.get("source_csv_sha256"),
+        "data_source_frozen_csv_expected_sha256": prompt_info.get("source_expected"),
+        "data_boundary_subclass_counts": prompt_info.get("boundary_subclass_counts"),
         "prompts_source": prompt_info,
+        "timeout_seconds_per_stage": float(args.timeout_seconds),
         "patch_validation": patch_status,
         "dry_run": bool(args.dry_run),
         "budget_gpu_hours": MAX_GPU_HOURS_TOTAL,
@@ -425,25 +454,43 @@ def main(argv: list[str] | None = None) -> int:
 
     reset_runtime_evidence(stage_b_dir)
     env1 = subprocess_env(verl_dir, composed_config=cfg_1step_path)
-    t1 = time.perf_counter()
-    proc1 = subprocess.run(cmd_1step, cwd=str(REPO_ROOT), env=env1)
-    meta["returncode_1step"] = proc1.returncode
-    meta["wall_seconds_1step"] = time.perf_counter() - t1
-    if proc1.returncode != 0:
-        meta["status"] = "stage_b_1step_failed"
+    run1 = run_logged_command(
+        cmd_1step,
+        cwd=REPO_ROOT,
+        env=env1,
+        log_path=stage_b_dir / "verl_run.log",
+        timeout_seconds=args.timeout_seconds,
+    )
+    meta["returncode_1step"] = run1["returncode"]
+    meta["wall_seconds_1step"] = run1["elapsed_seconds"]
+    meta["timed_out_1step"] = bool(run1["timed_out"])
+    meta["logs_1step"] = run1["log_path"]
+    meta["actual_lr_values_1step"] = extract_lr_values_from_log(run1["log_text"])
+    meta["filter_groups_1step"] = extract_filter_group_metrics_from_log(run1["log_text"])
+    if run1["returncode"] != 0:
+        meta["status"] = "stage_b_1step_timeout" if run1["timed_out"] else "stage_b_1step_failed"
         write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_autodl"})
-        return proc1.returncode
+        return 124 if run1["timed_out"] else run1["returncode"]
     reset_runtime_evidence(step_dir)
     env10 = subprocess_env(verl_dir, composed_config=cfg_10step_path)
-    t10 = time.perf_counter()
-    proc10 = subprocess.run(cmd_10step, cwd=str(REPO_ROOT), env=env10)
-    meta["returncode_10step"] = proc10.returncode
-    wall_10 = time.perf_counter() - t10
+    run10 = run_logged_command(
+        cmd_10step,
+        cwd=REPO_ROOT,
+        env=env10,
+        log_path=step_dir / "verl_run.log",
+        timeout_seconds=args.timeout_seconds,
+    )
+    meta["returncode_10step"] = run10["returncode"]
+    wall_10 = run10["elapsed_seconds"]
     meta["wall_seconds_10step"] = wall_10
-    if proc10.returncode != 0:
-        meta["status"] = "step_time_gate_failed"
+    meta["timed_out_10step"] = bool(run10["timed_out"])
+    meta["logs_10step"] = run10["log_path"]
+    meta["actual_lr_values_10step"] = extract_lr_values_from_log(run10["log_text"])
+    meta["filter_groups_10step"] = extract_filter_group_metrics_from_log(run10["log_text"])
+    if run10["returncode"] != 0:
+        meta["status"] = "step_time_gate_timeout" if run10["timed_out"] else "step_time_gate_failed"
         write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_autodl"})
-        return proc10.returncode
+        return 124 if run10["timed_out"] else run10["returncode"]
     stage_b_ev = collect_runtime_evidence(stage_b_dir)
     step_ev = collect_runtime_evidence(step_dir)
     stage_b_metrics = dict(stage_b_ev["actor_metrics"][0]) if stage_b_ev["actor_metrics"] else {}

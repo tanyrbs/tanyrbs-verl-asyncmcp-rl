@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
@@ -34,9 +35,12 @@ from gate5b.runner import (  # noqa: E402
     RunnerError,
     build_main_ppo_cmd,
     compose_verl_config,
+    extract_filter_group_metrics_from_log,
+    extract_lr_values_from_log,
     find_verl_dir,
     prepare_gate5b_prompt_jsonl,
     resolve_model_path_info,
+    run_logged_command,
     run_patch_validation,
     subprocess_env,
     write_meta_and_manifest,
@@ -52,6 +56,7 @@ LOCKED_STEPS = 3
 CHANGED_FRAC_MIN = 0.05
 LOGPROBSHIFT_FLOOR = 1.0e-4
 NOISE_MULTIPLIER = 3.0
+DEFAULT_TIMEOUT_SECONDS = 3000.0
 
 
 def _mean(values: Any) -> float:
@@ -97,6 +102,7 @@ def evaluate_movement_gate(
     noise_multiplier: float = NOISE_MULTIPLIER,
     lr: float = LOCKED_LR,
     steps: int = LOCKED_STEPS,
+    actual_lr_values: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Evaluate movement gate reports and return verdict (pure, no GPU)."""
     real = _extract_probe_metrics(real_report)
@@ -134,8 +140,25 @@ def evaluate_movement_gate(
     bf16_ok = real["bf16_changed_frac"] >= changed_frac_min and real["bf16_logp_shift"] > bf16_logp_threshold
     fp32_ok = real["fp32_changed_frac"] >= changed_frac_min and real["fp32_logp_shift"] > fp32_logp_threshold
 
+    actual_lr_list: list[float] | None = None
+    actual_lr_ok = True
+    if actual_lr_values is not None:
+        actual_lr_list = []
+        try:
+            for v in actual_lr_values:
+                fv = float(v)
+                if math.isfinite(fv):
+                    actual_lr_list.append(fv)
+        except (TypeError, ValueError):
+            actual_lr_list = []
+        actual_lr_ok = bool(actual_lr_list) and len(actual_lr_list) >= int(steps) and all(
+            abs(v - float(LOCKED_LR)) <= 1e-9 for v in actual_lr_list
+        )
+
     if lr != LOCKED_LR or steps != LOCKED_STEPS:
         verdict = "CONTRACT_VIOLATION_LR_OR_STEPS"
+    elif not actual_lr_ok:
+        verdict = "CONTRACT_VIOLATION_ACTUAL_LR"
     elif not positive_controls_pass:
         verdict = "POSITIVE_CONTROL_FAILED"
     elif bf16_ok:
@@ -151,6 +174,8 @@ def evaluate_movement_gate(
         "prompt_kind": "synthetic_weight_movement_probe_not_awm_eval",
         "lr": lr,
         "steps": steps,
+        "actual_lr_values": actual_lr_list,
+        "actual_lr_ok": bool(actual_lr_ok),
         "thresholds": {
             "changed_frac_min": changed_frac_min,
             # Backward-compatible aliases (bf16 same-dtype values)
@@ -190,6 +215,10 @@ def build_3step_overrides(out_dir: Path) -> dict[str, Any]:
         "trainer.total_training_steps": LOCKED_STEPS,
         "actor_rollout_ref.actor.optim.total_training_steps": LOCKED_STEPS,
         "actor_rollout_ref.actor.optim.lr": LOCKED_LR,
+        # 3-step movement gate must apply locked lr=1e-5 on all 3 optimizer
+        # steps; cosine warmup=5 would yield 0/2e-6/4e-6 instead.
+        "actor_rollout_ref.actor.optim.lr_warmup_steps": 0,
+        "actor_rollout_ref.actor.optim.lr_scheduler_type": "constant",
         "data.train_batch_size": 8,
         "actor_rollout_ref.actor.ppo_mini_batch_size": 8,
         "actor_rollout_ref.rollout.n": 8,
@@ -362,6 +391,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--verl-dir", default=None)
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "runs" / "gate5b_colab" / "movement_3step"))
     ap.add_argument("--prompts", default=str(REPO_ROOT / "configs" / "c1_prompts.jsonl"))
+    ap.add_argument(
+        "--pool-jsonl",
+        default=None,
+        help="Optional pool_prod_2000.jsonl / candidates.jsonl source (preserves boundary metadata + heavy bucket)",
+    )
+    ap.add_argument(
+        "--max-num-tools",
+        type=int,
+        default=None,
+        help="Optional num_tools cap (CSV smoke defaults to 42; pool JSONL defaults to no cap)",
+    )
+    ap.add_argument("--no-boundary", action="store_true")
+    ap.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help="Hard wall-clock watchdog for the verl process (mitigates N5 unbounded filter_groups refill)",
+    )
     ap.add_argument("--base-model", default=None, help="Override base model path (else resolve_model_path)")
     ap.add_argument("--model-path", default=None, help="Alias for --base-model")
     ap.add_argument("--lr", type=float, default=LOCKED_LR)
@@ -395,7 +442,14 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --verl-dir (or GATE5B_VERL_DIR) is required", file=sys.stderr)
         return 2
     overrides = build_3step_overrides(out_dir)
-    prompt_info = prepare_gate5b_prompt_jsonl(out_dir, limit=8)
+    csv_max_tools = args.max_num_tools if args.max_num_tools is not None else (None if args.pool_jsonl else 42)
+    prompt_info = prepare_gate5b_prompt_jsonl(
+        out_dir,
+        limit=8,
+        source_jsonl=args.pool_jsonl,
+        max_num_tools=csv_max_tools,
+        include_boundary=not args.no_boundary,
+    )
     overrides["data.train_files"] = prompt_info["path"]
     overrides["data.val_files"] = prompt_info["path"]
     model_info = resolve_model_path_info(args.model_path or args.base_model)
@@ -421,13 +475,19 @@ def main(argv: list[str] | None = None) -> int:
         "data_train_files": prompt_info["path"],
         "data_val_files": prompt_info["path"],
         "data_files_prepared_jsonl": True,
-        "data_source_frozen_csv_sha256": prompt_info["source_sha256"],
-        "data_source_frozen_csv_expected_sha256": prompt_info["source_expected"],
+        "data_source_kind": prompt_info.get("source_kind", "frozen_csv"),
+        "data_source_path": prompt_info.get("source_jsonl") or prompt_info.get("source_csv"),
+        "data_source_sha256": prompt_info.get("source_sha256"),
+        "data_source_jsonl_sha256": prompt_info.get("source_jsonl_sha256"),
+        "data_source_frozen_csv_sha256": prompt_info.get("source_csv_sha256"),
+        "data_source_frozen_csv_expected_sha256": prompt_info.get("source_expected"),
+        "data_boundary_subclass_counts": prompt_info.get("boundary_subclass_counts"),
         "prompt_kind": "synthetic_weight_movement_probe_not_awm_eval",
         "prompts_source": prompt_info,
         "overrides": overrides,
         "prompts": args.prompts,
         "command": cmd,
+        "timeout_seconds": float(args.timeout_seconds),
         "patch_validation": patch_status,
         "dry_run": bool(args.dry_run),
         "reused_probes": ["scripts/merge_movement_probe.py", "scripts/bf16_merge_ulp_probe.py"],
@@ -441,16 +501,46 @@ def main(argv: list[str] | None = None) -> int:
     from gate5b.evidence_collector import reset_runtime_evidence
 
     reset_runtime_evidence(out_dir)
-    proc = subprocess.run(
+    log_path = out_dir / "verl_run.log"
+    run = run_logged_command(
         cmd,
-        cwd=str(REPO_ROOT),
+        cwd=REPO_ROOT,
         env=subprocess_env(verl_dir, composed_config=config_path),
+        log_path=log_path,
+        timeout_seconds=args.timeout_seconds,
     )
-    meta["returncode"] = proc.returncode
-    if proc.returncode != 0:
-        meta["status"] = "verl_failed"
+    meta["returncode"] = run["returncode"]
+    meta["runtime_log_path"] = run["log_path"]
+    meta["elapsed_seconds"] = run["elapsed_seconds"]
+    meta["timed_out"] = bool(run["timed_out"])
+    actual_lr_values = extract_lr_values_from_log(run["log_text"])
+    meta["actual_lr_values"] = actual_lr_values
+    meta["filter_groups"] = extract_filter_group_metrics_from_log(run["log_text"])
+    if run["returncode"] != 0:
+        meta["status"] = "watchdog_timeout" if run["timed_out"] else "verl_failed"
         write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_movement_3step"})
-        return proc.returncode
+        return 124 if run["timed_out"] else run["returncode"]
+    # Acceptance requires actual optimizer LR evidence for all 3 steps (not only config).
+    if not actual_lr_values or len(actual_lr_values) < LOCKED_STEPS or any(
+        abs(v - LOCKED_LR) > 1e-9 for v in actual_lr_values
+    ):
+        verdict_out = {
+            "verdict": "CONTRACT_VIOLATION_ACTUAL_LR",
+            "passed": False,
+            "lr": LOCKED_LR,
+            "steps": LOCKED_STEPS,
+            "actual_lr_values": actual_lr_values,
+            "config_lr_warmup_steps": overrides.get("actor_rollout_ref.actor.optim.lr_warmup_steps"),
+            "config_lr_scheduler_type": overrides.get("actor_rollout_ref.actor.optim.lr_scheduler_type"),
+            "reason": "missing or non-locked actual lr metrics for 3 optimizer steps",
+        }
+        (out_dir / "movement_verdict.json").write_text(
+            json.dumps(verdict_out, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        meta["status"] = "lr_contract_failed"
+        write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_movement_3step", "verdict": verdict_out["verdict"]})
+        print(json.dumps(verdict_out, ensure_ascii=False, indent=2))
+        return 6
 
     try:
         adapter_dir = ensure_peft_adapter_exported(
@@ -496,11 +586,21 @@ def main(argv: list[str] | None = None) -> int:
             return 4
         reports[name] = json.loads(probe_out.read_text(encoding="utf-8"))
     verdict = evaluate_movement_gate(
-        reports["real"], reports["zero"], reports["10x"], reports["100x"], lr=args.lr, steps=args.steps
+        reports["real"],
+        reports["zero"],
+        reports["10x"],
+        reports["100x"],
+        lr=args.lr,
+        steps=args.steps,
+        actual_lr_values=actual_lr_values,
     )
     git_prov = collect_git_provenance()
     verdict_out = {
         **verdict,
+        "config_lr_warmup_steps": overrides.get("actor_rollout_ref.actor.optim.lr_warmup_steps"),
+        "config_lr_scheduler_type": overrides.get("actor_rollout_ref.actor.optim.lr_scheduler_type"),
+        "actual_lr_values": actual_lr_values,
+        "filter_groups": meta.get("filter_groups"),
         "git_head": git_prov["git_head"],
         "git_head_short": git_prov["git_head_short"],
         "git_dirty": git_prov["git_dirty"],

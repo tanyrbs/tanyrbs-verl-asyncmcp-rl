@@ -811,6 +811,31 @@ def build_from_outcomes(
         mode = str(row["boundary_mode"])
         boundary_subclass = mode if mode != "normal" else None
         extra = dict(row.get("extra_info") if isinstance(row.get("extra_info"), dict) else {})
+        task = str(row.get("task", "") or "")
+        if not task:
+            raise PoolBuildError(f"selected outcome {row['prompt_id']} missing task text")
+        awm_env_spec = {
+            "scenario": row["scenario"],
+            "task_idx": int(row["task_idx"]),
+            "boundary_mode": mode,
+            "boundary_spec": row.get("boundary_spec") or {},
+            "task_variant": task,
+            "seed": int(seed),
+            "server_url_env": "GATE5B_AWM_SERVER_URL",
+            "reset_endpoint": "/reset",
+            "call_tool_endpoint": "/call_tool",
+            "list_tools_action": "list_tools",
+            "verify_endpoint": "/verify_and_close",
+            "done_keep_session": False,
+            "sqlite_dir_policy": "/dev/shm",
+        }
+        verifier_spec = {
+            "verifier_mode": "code",
+            "verify_endpoint": "/verify_and_close",
+            "track": "B" if mode != "normal" else "A",
+            "deterministic": True,
+            "db_hash_tables": True,
+        }
         extra.update(
             {
                 "prompt_id": row["prompt_id"],
@@ -819,6 +844,8 @@ def build_from_outcomes(
                 "boundary_mode": mode,
                 "boundary_subclass": boundary_subclass,
                 "boundary_spec": row.get("boundary_spec") or {},
+                "task_variant": task,
+                "original_task": str(row.get("original_task", task) or task),
                 "track": "A" if mode == "normal" else "B",
                 "candidate_class": "mixed",
                 "pass_count": row["pass_count"],
@@ -827,11 +854,11 @@ def build_from_outcomes(
                 "schema_sig": str(row.get("schema_sig", "")),
                 "source_csv_sha256": source_sha,
                 "seed": int(seed),
+                "awm_env_spec": awm_env_spec,
+                "verifier_spec": verifier_spec,
+                "agent_name": "awm_mcp_agent",
             }
         )
-        task = str(row.get("task", "") or "")
-        if not task:
-            raise PoolBuildError(f"selected outcome {row['prompt_id']} missing task text")
         pool_row = {
             "prompt_id": row["prompt_id"],
             "scenario": row["scenario"],

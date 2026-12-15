@@ -29,11 +29,13 @@ import numpy as np
 try:  # Real verl@9cd40aa integration path
     from verl.experimental.agent_loop.agent_loop import (
         AgentLoopBase as _VerlAgentLoopBase,
+        AgentLoopMetrics as _VerlAgentLoopMetrics,
         AgentLoopOutput as _VerlAgentLoopOutput,
         register as _verl_register,
     )
 except Exception:  # CPU/unit-test path without verl installed
     _VerlAgentLoopBase = None
+    _VerlAgentLoopMetrics = None
     _VerlAgentLoopOutput = None
     _verl_register = None
 
@@ -724,6 +726,9 @@ class AWMMCPAgentLoop(_Base):
         )
         uid_raw = kwargs.get("uid") or extra_info.get("uid")
         uid = str(uid_raw) if uid_raw not in (None, "") else f"{prompt_id}:{traj_id}"
+        # Rollout-level evidence key: never collapse n rollouts of one prompt
+        # onto the prompt-level training uid.
+        evidence_uid = f"{prompt_id}::{traj_id}"
         index_val = kwargs.get("index", extra_info.get("index", None))
         inject_5xx = bool(extra_info.get("force_5xx", False) or extra_info.get("inject_fault_5xx", False))
         if self._gate5b_inject_5xx() and (index_val is None or int(index_val) == 0):
@@ -769,21 +774,51 @@ class AWMMCPAgentLoop(_Base):
                 if isinstance(extra_info.get("boundary_spec"), dict)
                 else {}
             )
+            raw_prompt_task = ""
+            if isinstance(raw_prompt, list):
+                for msg in reversed(raw_prompt):
+                    if isinstance(msg, dict) and str(msg.get("role", "")) == "user":
+                        content = msg.get("content", "")
+                        if isinstance(content, str) and content.strip():
+                            raw_prompt_task = content
+                            break
+            boundary_task_variant = str(
+                extra_info.get("task_variant")
+                or extra_info.get("boundary_task_variant")
+                or ""
+            )
+            if boundary_mode != "normal" and not boundary_task_variant:
+                boundary_task_variant = raw_prompt_task
+            offered_tools = extra_info.get("tools") if isinstance(extra_info.get("tools"), list) else None
+            reset_kwargs: dict[str, Any] = {
+                "scenario": str(scenario),
+                "task_idx": int(task_idx),
+                "boundary_mode": boundary_mode,
+                "seed": seed,
+                "boundary_spec": boundary_spec,
+            }
+            if boundary_task_variant:
+                reset_kwargs["task_variant"] = boundary_task_variant
+                reset_kwargs["task"] = boundary_task_variant
+            if offered_tools:
+                reset_kwargs["tools"] = list(offered_tools)
             try:
-                reset_resp = env.reset(
-                    scenario=str(scenario),
-                    task_idx=int(task_idx),
-                    boundary_mode=boundary_mode,
-                    seed=seed,
-                    boundary_spec=boundary_spec,
-                )
+                reset_resp = env.reset(**reset_kwargs)
             except TypeError:
-                reset_resp = env.reset(
-                    scenario=str(scenario),
-                    task_idx=int(task_idx),
-                    boundary_mode=boundary_mode,
-                    seed=seed,
-                )
+                # Backward compatibility with minimal injected test clients.
+                fallback_kwargs = {
+                    k: v
+                    for k, v in reset_kwargs.items()
+                    if k not in ("task_variant", "task", "tools")
+                }
+                try:
+                    reset_resp = env.reset(**fallback_kwargs)
+                except TypeError:
+                    fallback_kwargs.pop("boundary_spec", None)
+                    try:
+                        reset_resp = env.reset(**fallback_kwargs)
+                    except TypeError:
+                        reset_resp = env.reset(str(scenario), int(task_idx))
             # Official OpenEnv protocol: reset() -> list_tools() schemas injected
             # into the Hermes chat template.  A failed/empty list_tools is
             # fail-closed except for the intentional tool_missing boundary.
@@ -806,6 +841,10 @@ class AWMMCPAgentLoop(_Base):
             tools_schema = normalize_tool_schemas(tools_schema)
             tools_schema_count, tools_schema_sha256 = tool_schema_fingerprint(tools_schema)
             task_text = str(reset_resp.get("task") or "")
+            if boundary_mode != "normal" and (boundary_task_variant or raw_prompt_task):
+                # Environment reset must not overwrite the Track-B task variant
+                # (state_deficient / param_missing prompts) with the base task.
+                task_text = boundary_task_variant or raw_prompt_task
             messages: list[dict[str, Any]] = [dict(m) for m in raw_prompt] if isinstance(raw_prompt, list) else []
             if not messages:
                 messages = [{"role": "user", "content": task_text}]
@@ -1101,6 +1140,7 @@ class AWMMCPAgentLoop(_Base):
             )
             extra_fields: dict[str, Any] = {
                 "uid": uid,
+                "evidence_uid": evidence_uid,
                 "prompt_id": prompt_id,
                 "traj_id": traj_id,
                 "scenario": str(scenario),
@@ -1116,6 +1156,7 @@ class AWMMCPAgentLoop(_Base):
                 "injected_5xx": bool(inject_5xx or extra_info.get("force_5xx", False)),
                 "boundary_mode": boundary_mode,
                 "boundary_spec": effective_boundary_spec,
+                "task_variant": boundary_task_variant if boundary_mode != "normal" else None,
                 "had_hallucinated_tool": had_halluc,
                 "tools_schema_count": int(tools_schema_count),
                 "tools_schema_sha256": str(tools_schema_sha256),
@@ -1145,6 +1186,7 @@ class AWMMCPAgentLoop(_Base):
                 append_trajectory_evidence(
                     {
                         "uid": uid,
+                        "evidence_uid": evidence_uid,
                         "prompt_id": prompt_id,
                         "traj_id": traj_id,
                         "scenario": str(scenario),
@@ -1179,36 +1221,36 @@ class AWMMCPAgentLoop(_Base):
                 else None
             )
             if _VerlAgentLoopOutput is not None:
-                try:
-                    from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics
-
-                    metrics_obj = AgentLoopMetrics(**metrics)
-                    output_obj = _VerlAgentLoopOutput(
-                        prompt_ids=list(prompt_ids),
-                        response_ids=list(self._response_ids),
-                        response_mask=list(self._response_mask),
-                        response_logprobs=response_logprobs,
-                        multi_modal_data={},
-                        mm_processor_kwargs=None,
-                        mm_processor_output=None,
-                        num_turns=num_turns,
-                        metrics=metrics_obj,
-                        extra_fields=extra_fields,
-                    )
-                except Exception:  # noqa: BLE001
-                    output_obj = None
-            if output_obj is None:
-                output_obj = SimpleNamespace(
+                # Real verl runtime: never swallow AgentLoopOutput/Metrics
+                # construction errors into SimpleNamespace (AttributeError
+                # later in AgentLoopWorkerTQ._agent_loop_postprocess).
+                metrics_cls = _VerlAgentLoopMetrics
+                if metrics_cls is None:
+                    from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics as metrics_cls
+                metrics_obj = metrics_cls(**metrics)
+                return _VerlAgentLoopOutput(
                     prompt_ids=list(prompt_ids),
                     response_ids=list(self._response_ids),
                     response_mask=list(self._response_mask),
                     response_logprobs=response_logprobs,
                     multi_modal_data={},
+                    mm_processor_kwargs=None,
+                    mm_processor_output=None,
                     num_turns=num_turns,
-                    metrics=metrics,
+                    metrics=metrics_obj,
                     extra_fields=extra_fields,
                 )
-            return output_obj
+            # CPU/unit-test path without verl installed.
+            return SimpleNamespace(
+                prompt_ids=list(prompt_ids),
+                response_ids=list(self._response_ids),
+                response_mask=list(self._response_mask),
+                response_logprobs=response_logprobs,
+                multi_modal_data={},
+                num_turns=num_turns,
+                metrics=metrics,
+                extra_fields=extra_fields,
+            )
         finally:
             if env is not None:
                 try:
@@ -1226,6 +1268,8 @@ class AWMMCPAgentLoop(_Base):
 __all__ = [
     "AWMMCPAgentLoop",
     "SYSTEM_PROMPT",
+    "_VerlAgentLoopMetrics",
+    "_VerlAgentLoopOutput",
     "format_hermes_chat_prompt",
     "format_hermes_tools_block",
     "normalize_tool_schemas",

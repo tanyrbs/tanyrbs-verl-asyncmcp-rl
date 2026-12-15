@@ -44,13 +44,17 @@ from gate5b.runner import (  # noqa: E402
     RunnerError,
     build_main_ppo_cmd,
     compose_verl_config,
+    extract_filter_group_metrics_from_log,
     find_verl_dir,
     prepare_gate5b_prompt_jsonl,
     resolve_model_path_info,
+    run_logged_command,
     run_patch_validation,
     subprocess_env,
     write_meta_and_manifest,
 )
+
+DEFAULT_TIMEOUT_SECONDS = 1800.0
 from gate5b.telemetry import (  # noqa: E402
     collect_git_provenance,
     write_sha256_manifest,
@@ -61,6 +65,11 @@ def build_1step_overrides(out_dir: Path, *, inject_5xx: bool = True) -> dict[str
     return {
         "trainer.total_training_steps": 1,
         "actor_rollout_ref.actor.optim.total_training_steps": 1,
+        "actor_rollout_ref.actor.optim.lr": 1.0e-5,
+        # Short 1-step smoke: cosine warmup=5 would make the only optimizer
+        # update run at LR=0.0.  Use constant LR with zero warmup.
+        "actor_rollout_ref.actor.optim.lr_warmup_steps": 0,
+        "actor_rollout_ref.actor.optim.lr_scheduler_type": "constant",
         "data.train_batch_size": 2,
         "actor_rollout_ref.actor.ppo_mini_batch_size": 2,
         "actor_rollout_ref.rollout.n": 2,
@@ -102,6 +111,38 @@ def evaluate_1step_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
         seed_val is not None and not isinstance(seed_val, bool) and int(seed_val) == 2026,
         f"config.seed={seed_val!r}",
     )
+    warmup_val = cfg.get("lr_warmup_steps", None)
+    check(
+        "lr_warmup_steps_zero",
+        warmup_val is not None and not isinstance(warmup_val, bool) and int(warmup_val) == 0,
+        f"config.lr_warmup_steps={warmup_val!r}",
+    )
+    check(
+        "short_lr_scheduler_constant",
+        str(cfg.get("lr_scheduler_type", "")) == "constant",
+        f"config.lr_scheduler_type={cfg.get('lr_scheduler_type')!r}",
+    )
+    try:
+        lr_val = float(cfg.get("lr"))
+        lr_ok = abs(lr_val - 1.0e-5) <= 1e-12
+    except (TypeError, ValueError):
+        lr_val = None
+        lr_ok = False
+    check("lr_locked_1e-5", lr_ok, f"config.lr={lr_val!r}")
+    actual_lr_raw = evidence.get("actual_lr_values", evidence.get("lr_metrics"))
+    if isinstance(actual_lr_raw, dict):
+        actual_lr_raw = actual_lr_raw.get("values", actual_lr_raw.get("lr_values"))
+    if actual_lr_raw is not None or evidence.get("require_actual_lr"):
+        vals: list[float] = []
+        try:
+            for v in actual_lr_raw or []:
+                fv = float(v)
+                if math.isfinite(fv):
+                    vals.append(fv)
+        except (TypeError, ValueError):
+            vals = []
+        actual_ok = bool(vals) and all(abs(v - 1.0e-5) <= 1e-9 for v in vals)
+        check("actual_lr_locked_1e-5", actual_ok, f"actual_lr_values={actual_lr_raw!r}")
 
     try:
         # Fail-closed: runtime LoRA metadata only; NEVER fall back to composed_cfg.lora_alpha.
@@ -439,6 +480,8 @@ def assemble_1step_evidence(
     composed_cfg: Any,
     shm_check: Any,
     lora_alpha_meta: Any,
+    log_text: str | None = None,
+    runtime_log_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Assemble ``out_dir/evidence.json`` from runtime evidence streams + config.
 
@@ -457,11 +500,18 @@ def assemble_1step_evidence(
     trajectories = runtime["trajectories"]
     rewards = runtime["rewards"]
     adv_records = runtime["adv_hook"]
+    if log_text is None:
+        candidate_log = Path(runtime_log_path) if runtime_log_path else out_path / "verl_run.log"
+        if candidate_log.is_file():
+            log_text = candidate_log.read_text(encoding="utf-8", errors="replace")
+            runtime_log_path = candidate_log
 
     rollout = _nested_get(cfg, "actor_rollout_ref.rollout", {}) or {}
     gate5b = _nested_get(cfg, "gate5b", {}) or {}
     model = _nested_get(cfg, "actor_rollout_ref.model", {}) or {}
     engine_vllm = _nested_get(cfg, "actor_rollout_ref.rollout.engine_kwargs.vllm", {}) or {}
+    optim = _nested_get(cfg, "actor_rollout_ref.actor.optim", {}) or {}
+    filter_groups = _nested_get(cfg, "algorithm.filter_groups", {}) or {}
     config_block = {
         "top_k": rollout.get("top_k", gate5b.get("top_k")),
         "top_p": rollout.get("top_p", gate5b.get("top_p")),
@@ -480,6 +530,13 @@ def assemble_1step_evidence(
         "reward_model_rollout_seed": _nested_get(cfg, "reward.reward_model.rollout.seed"),
         "arm_preset": gate5b.get("arm_preset"),
         "loss_mode": gate5b.get("loss_mode"),
+        "lr": optim.get("lr"),
+        "lr_warmup_steps": optim.get("lr_warmup_steps"),
+        "lr_scheduler_type": optim.get("lr_scheduler_type"),
+        "min_lr_ratio": optim.get("min_lr_ratio"),
+        "filter_groups_enable": filter_groups.get("enable"),
+        "filter_groups_metric": filter_groups.get("metric"),
+        "filter_groups_max_gen_batches": filter_groups.get("max_num_gen_batches"),
     }
     lora_info = _extract_lora_alpha_meta(lora_alpha_meta, cfg)
     lora_alpha = lora_info["lora_alpha"]
@@ -531,17 +588,31 @@ def assemble_1step_evidence(
         }
 
     # Partition rewards via the single routing helper; controlled 5xx must be in failure_keys.
+    # Evidence keys must be rollout-unique (never collapse prompt-level uid).
     partition_inputs = []
     reward_by_key: dict[str, dict[str, Any]] = {}
+    used_reward_keys: set[str] = set()
     for idx, rec in enumerate(rewards):
         if not isinstance(rec, dict):
             continue
-        key = rec.get("uid")
+        key = rec.get("evidence_uid") or rec.get("trajectory_key") or rec.get("uid")
         if key in (None, ""):
             key = rec.get("prompt_id")
         if key in (None, ""):
             key = f"reward_{idx}"
         key = str(key)
+        if key in used_reward_keys:
+            alt = None
+            if rec.get("prompt_id") not in (None, "") and rec.get("traj_id") not in (None, ""):
+                alt = f"{rec['prompt_id']}::{rec['traj_id']}"
+            if not alt or alt in used_reward_keys:
+                suffix = 2
+                base = key
+                while f"{base}__{suffix}" in used_reward_keys:
+                    suffix += 1
+                alt = f"{base}__{suffix}"
+            key = alt
+        used_reward_keys.add(key)
         reward_by_key[key] = rec
         partition_inputs.append({"key": key, "reward_extra_info": rec})
     routed = route_trajectory_partitions(partition_inputs)
@@ -628,9 +699,20 @@ def assemble_1step_evidence(
                 except (TypeError, ValueError):
                     trajectory_consistency = False
                     break
-            uid = str(t.get("uid") or "")
-            if uid and uid in reward_by_key:
-                rec_r = reward_by_key[uid].get("r_task")
+            candidate_keys = []
+            for k in ("evidence_uid", "trajectory_key", "uid"):
+                val = t.get(k)
+                if val not in (None, ""):
+                    candidate_keys.append(str(val))
+            if t.get("prompt_id") not in (None, "") and t.get("traj_id") not in (None, ""):
+                candidate_keys.append(f"{t['prompt_id']}::{t['traj_id']}")
+            matched_rec = None
+            for ck in candidate_keys:
+                if ck in reward_by_key:
+                    matched_rec = reward_by_key[ck]
+                    break
+            if matched_rec is not None:
+                rec_r = matched_rec.get("r_task")
                 if rec_r is not None and traj_r is not None:
                     try:
                         if abs(float(rec_r) - float(traj_r)) > 1e-9:
@@ -714,6 +796,13 @@ def assemble_1step_evidence(
             "actor_metrics": len(runtime["actor_metrics"]),
         },
     }
+    if log_text is not None:
+        from gate5b.runner import extract_lr_values_from_log
+
+        evidence["actual_lr_values"] = extract_lr_values_from_log(log_text)
+        evidence["filter_groups"] = extract_filter_group_metrics_from_log(log_text)
+        evidence["require_actual_lr"] = True
+        evidence["runtime_log_path"] = str(runtime_log_path) if runtime_log_path else None
     evidence_path = out_path / "evidence.json"
     evidence_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     write_sha256_manifest(out_path)
@@ -726,6 +815,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--verl-dir", default=None)
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "runs" / "gate5b_colab" / "1step"))
     ap.add_argument("--no-inject-5xx", action="store_true")
+    ap.add_argument(
+        "--pool-jsonl",
+        default=None,
+        help="Optional pool_prod_2000.jsonl / candidates.jsonl source (preserves boundary metadata + heavy bucket)",
+    )
+    ap.add_argument(
+        "--max-num-tools",
+        type=int,
+        default=None,
+        help="Optional num_tools cap (CSV smoke defaults to 42; pool JSONL defaults to no cap)",
+    )
+    ap.add_argument(
+        "--no-boundary",
+        action="store_true",
+        help="Disable Track-B boundary smoke prompts (default includes 3 subclass prompts when available)",
+    )
+    ap.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help="Hard wall-clock watchdog for the verl process (mitigates N5 unbounded filter_groups refill)",
+    )
     ap.add_argument("--model-path", default=None, help="Override base model path (else GATE5B_MODEL_PATH/local/HF id)")
     ap.add_argument(
         "--arm-preset",
@@ -778,7 +889,15 @@ def main(argv: list[str] | None = None) -> int:
     }
     run_started_at = time.time()
     overrides = build_1step_overrides(out_dir, inject_5xx=not args.no_inject_5xx)
-    prompt_info = prepare_gate5b_prompt_jsonl(out_dir, limit=16, inject_5xx=not args.no_inject_5xx)
+    csv_max_tools = args.max_num_tools if args.max_num_tools is not None else (None if args.pool_jsonl else 42)
+    prompt_info = prepare_gate5b_prompt_jsonl(
+        out_dir,
+        limit=16,
+        inject_5xx=not args.no_inject_5xx,
+        source_jsonl=args.pool_jsonl,
+        max_num_tools=csv_max_tools,
+        include_boundary=not args.no_boundary,
+    )
     overrides["data.train_files"] = prompt_info["path"]
     overrides["data.val_files"] = prompt_info["path"]
     model_info = resolve_model_path_info(args.model_path)
@@ -804,11 +923,17 @@ def main(argv: list[str] | None = None) -> int:
         "data_train_files": prompt_info["path"],
         "data_val_files": prompt_info["path"],
         "data_files_prepared_jsonl": True,
-        "data_source_frozen_csv_sha256": prompt_info["source_sha256"],
-        "data_source_frozen_csv_expected_sha256": prompt_info["source_expected"],
+        "data_source_kind": prompt_info.get("source_kind", "frozen_csv"),
+        "data_source_path": prompt_info.get("source_jsonl") or prompt_info.get("source_csv"),
+        "data_source_sha256": prompt_info.get("source_sha256"),
+        "data_source_jsonl_sha256": prompt_info.get("source_jsonl_sha256"),
+        "data_source_frozen_csv_sha256": prompt_info.get("source_csv_sha256"),
+        "data_source_frozen_csv_expected_sha256": prompt_info.get("source_expected"),
+        "data_boundary_subclass_counts": prompt_info.get("boundary_subclass_counts"),
         "prompts_source": prompt_info,
         "overrides": overrides,
         "command": cmd,
+        "timeout_seconds": float(args.timeout_seconds),
         "patch_validation": patch_status,
         "dry_run": bool(args.dry_run),
     }
@@ -821,17 +946,24 @@ def main(argv: list[str] | None = None) -> int:
 
     shm_root = get_shm_root()
     shm_before = list_shm_entries(shm_root)
-    proc = subprocess.run(
+    log_path = out_dir / "verl_run.log"
+    run = run_logged_command(
         cmd,
-        cwd=str(REPO_ROOT),
+        cwd=REPO_ROOT,
         env=subprocess_env(verl_dir, composed_config=config_path),
+        log_path=log_path,
+        timeout_seconds=args.timeout_seconds,
     )
-    meta["returncode"] = proc.returncode
+    meta["returncode"] = run["returncode"]
+    meta["runtime_log_path"] = run["log_path"]
+    meta["elapsed_seconds"] = run["elapsed_seconds"]
+    meta["timed_out"] = bool(run["timed_out"])
+    meta["filter_groups"] = extract_filter_group_metrics_from_log(run["log_text"])
     evidence_path = out_dir / "evidence.json"
-    if proc.returncode != 0:
-        meta["status"] = "verl_failed"
+    if run["returncode"] != 0:
+        meta["status"] = "watchdog_timeout" if run["timed_out"] else "verl_failed"
         write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_1step"})
-        return proc.returncode
+        return 124 if run["timed_out"] else run["returncode"]
     try:
         shm_result = assert_shm_clean(shm_before, list_shm_entries(shm_root), shm_root)
     except Exception as exc:  # noqa: BLE001
@@ -850,7 +982,11 @@ def main(argv: list[str] | None = None) -> int:
         composed_cfg=config_path,
         shm_check=shm_result,
         lora_alpha_meta=lora_meta_path,
+        log_text=run["log_text"],
+        runtime_log_path=run["log_path"],
     )
+    meta["actual_lr_values"] = evidence.get("actual_lr_values")
+    meta["filter_groups"] = evidence.get("filter_groups", meta.get("filter_groups"))
     evidence_path = out_dir / "evidence.json"
     meta["evidence_path"] = str(evidence_path)
     if not evidence_path.exists():

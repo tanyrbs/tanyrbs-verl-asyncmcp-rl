@@ -76,6 +76,7 @@ STEP4_DATA_BUNDLE_RELPATHS = [
     "src/gate5b/boundary_gen.py",
     "src/gate5b/pool_builder.py",
     "src/gate5b/arm0_sft.py",
+    "src/gate5b/runner.py",
     "src/gate5b/env_adapter.py",
     "src/gate5b/p0_contracts.py",
     "src/gate5b/gvpo_taca.py",

@@ -413,21 +413,459 @@ def compose_verl_config(
     return out_path
 
 
+def _load_jsonl_rows(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
+    import json
+
+    p = Path(path)
+    rows: list[dict[str, Any]] = []
+    with p.open(encoding="utf-8") as f:
+        for line_no, line in enumerate(f, start=1):
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RunnerError(f"invalid JSON at {p}:{line_no}: {exc}") from exc
+            if not isinstance(obj, dict):
+                raise RunnerError(f"{p}:{line_no} must be a JSON object")
+            rows.append(obj)
+    return rows
+
+
+def _row_task_text(row: dict[str, Any], extra: dict[str, Any]) -> str:
+    for src in (row, extra):
+        for key in ("task", "task_text", "task_variant", "original_task"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    prompt = row.get("prompt")
+    if isinstance(prompt, str):
+        return prompt
+    if isinstance(prompt, list):
+        for msg in reversed(prompt):
+            if isinstance(msg, dict) and str(msg.get("role", "")) == "user":
+                content = msg.get("content", "")
+                if isinstance(content, str) and content.strip():
+                    return content
+    return ""
+
+
+def _sibling_source_csv_sha256(source_jsonl: Path) -> str | None:
+    import json
+
+    for name in ("pool_meta.json", "screening_manifest.json"):
+        p = source_jsonl.parent / name
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(data, dict):
+            sha = data.get("source_csv_sha256")
+            if isinstance(sha, str) and len(sha) == 64:
+                return sha
+    return None
+
+
+def normalize_pool_row_to_verl(
+    row: dict[str, Any],
+    *,
+    source_name: str = "",
+    source_sha256: str = "",
+    source_csv_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Normalize a candidate/pool/verl row into a full verl prompt JSONL row.
+
+    Preserves Track B ``boundary_mode`` / ``boundary_spec`` / task variant and
+    builds the full ``awm_env_spec`` + ``verifier_spec`` metadata consumed by
+    ``AWMMCPAgentLoop`` and ``awm_env_server.py``.
+    """
+    if not isinstance(row, dict):
+        raise RunnerError("pool row must be a JSON object")
+    existing_extra = row.get("extra_info") if isinstance(row.get("extra_info"), dict) else {}
+    extra_base = dict(existing_extra)
+
+    def _pick(key: str, default: Any = None) -> Any:
+        val = row.get(key, None)
+        if val is not None:
+            return val
+        val = existing_extra.get(key, None)
+        return default if val is None else val
+
+    scenario = str(_pick("scenario", "") or "")
+    if not scenario:
+        raise RunnerError(f"pool row missing scenario: {row.get('prompt_id')!r}")
+    try:
+        task_idx = int(_pick("task_idx", 0))
+    except (TypeError, ValueError) as exc:
+        raise RunnerError(f"pool row invalid task_idx: {_pick('task_idx')!r}") from exc
+    mode_raw = _pick("boundary_mode", "normal")
+    boundary_mode = str(mode_raw or "normal")
+    if boundary_mode not in ("normal", "state_deficient", "tool_missing", "param_missing"):
+        raise RunnerError(f"pool row invalid boundary_mode={boundary_mode!r}")
+    boundary_spec_raw = _pick("boundary_spec", {})
+    boundary_spec = dict(boundary_spec_raw) if isinstance(boundary_spec_raw, dict) else {}
+    task = _row_task_text(row, existing_extra)
+    if not task.strip():
+        raise RunnerError(f"pool row missing task text: prompt_id={row.get('prompt_id')!r}")
+    prompt_id = str(_pick("prompt_id", "") or f"{scenario}:{task_idx}")
+    tools = _pick("tools", [])
+    if not isinstance(tools, list):
+        tools = []
+    try:
+        num_tools = int(_pick("num_tools", _pick("num_tools_declared", 0)) or 0)
+    except (TypeError, ValueError):
+        num_tools = 0
+    track = str(_pick("track", "") or ("B" if boundary_mode != "normal" else "A"))
+    seed = int(_pick("seed", 2026) or 2026)
+    source_csv_sha = str(_pick("source_csv_sha256", "") or source_csv_sha256 or "")
+    schema_sig = str(_pick("schema_sig", "") or "")
+
+    task_variant = task if boundary_mode != "normal" else str(_pick("task_variant", task) or task)
+    awm_env_spec = dict(existing_extra.get("awm_env_spec") or row.get("awm_env_spec") or {})
+    awm_env_spec.update(
+        {
+            "scenario": scenario,
+            "task_idx": task_idx,
+            "boundary_mode": boundary_mode,
+            "boundary_spec": boundary_spec,
+            "seed": seed,
+            "task_variant": task_variant,
+            "server_url_env": "GATE5B_AWM_SERVER_URL",
+            "reset_endpoint": "/reset",
+            "call_tool_endpoint": "/call_tool",
+            "list_tools_action": "list_tools",
+            "verify_endpoint": "/verify_and_close",
+            "done_keep_session": False,
+            "sqlite_dir_policy": "/dev/shm",
+        }
+    )
+    if tools:
+        awm_env_spec["tools"] = list(tools)
+    verifier_spec = dict(existing_extra.get("verifier_spec") or row.get("verifier_spec") or {})
+    verifier_spec.update(
+        {
+            "verifier_mode": "code",
+            "verify_endpoint": "/verify_and_close",
+            "track": "B" if boundary_mode != "normal" else "A",
+            "deterministic": True,
+            "db_hash_tables": True,
+        }
+    )
+    extra = dict(extra_base)
+    extra.update(
+        {
+            "prompt_id": prompt_id,
+            "scenario": scenario,
+            "task_idx": task_idx,
+            "boundary_mode": boundary_mode,
+            "boundary_subclass": boundary_mode if boundary_mode != "normal" else None,
+            "boundary_spec": boundary_spec,
+            "track": track,
+            "task_variant": task_variant,
+            "original_task": str(_pick("original_task", task) or task),
+            "tools": list(tools),
+            "num_tools_declared": num_tools,
+            "awm_env_spec": awm_env_spec,
+            "verifier_spec": verifier_spec,
+            "schema_sig": schema_sig,
+            "agent_name": "awm_mcp_agent",
+            "source_jsonl": source_name,
+            "source_jsonl_sha256": source_sha256,
+            "source_csv_sha256": source_csv_sha,
+        }
+    )
+    if "boundary_smoke" in row:
+        extra["boundary_smoke"] = bool(row["boundary_smoke"])
+    for key in ("bucket", "candidate_class", "pass_count", "k_rollouts", "boundary_smoke"):
+        val = _pick(key, None)
+        if val is not None and key not in extra:
+            extra[key] = val
+    metadata = {
+        k: extra[k]
+        for k in (
+            "prompt_id",
+            "scenario",
+            "task_idx",
+            "boundary_mode",
+            "boundary_subclass",
+            "boundary_spec",
+            "track",
+            "task_variant",
+            "original_task",
+            "tools",
+            "num_tools_declared",
+            "awm_env_spec",
+            "verifier_spec",
+            "schema_sig",
+            "agent_name",
+            "source_jsonl",
+            "source_jsonl_sha256",
+            "source_csv_sha256",
+        )
+    }
+    if "boundary_smoke" in extra:
+        metadata["boundary_smoke"] = extra["boundary_smoke"]
+    return {
+        "prompt": [{"role": "user", "content": task_variant}],
+        "data_source": "awm",
+        "agent_name": "awm_mcp_agent",
+        "reward_model": {
+            "ground_truth": {"scenario": scenario, "task_idx": task_idx}
+        },
+        "extra_info": extra,
+        **metadata,
+    }
+
+
+def export_pool_to_verl_jsonl(
+    source_jsonl: str | os.PathLike[str],
+    out_dir: str | os.PathLike[str],
+    *,
+    limit: int | None = None,
+    inject_5xx: bool = False,
+    include_boundary: bool = True,
+    max_num_tools: int | None = None,
+    output_name: str = "gate5b_prompts.jsonl",
+) -> dict[str, Any]:
+    """Convert ``pool_prod_2000.jsonl`` / ``candidates.jsonl`` to verl JSONL.
+
+    Unlike the raw frozen CSV path, pool/candidate conversion preserves all
+    Track-B boundary metadata (``boundary_spec``, task variant, subclass) and
+    never silently drops the heavy ``num_tools > 42`` bucket unless a caller
+    explicitly supplies ``max_num_tools``.
+    """
+    import json
+
+    from .env_adapter import sha256_file
+
+    source = Path(source_jsonl)
+    if not source.is_file():
+        raise RunnerError(f"pool/candidate JSONL not found: {source}")
+    raw_rows = _load_jsonl_rows(source)
+    if not raw_rows:
+        raise RunnerError(f"empty pool/candidate JSONL: {source}")
+    source_sha = sha256_file(source)
+    csv_sha = _sibling_source_csv_sha256(source)
+    if not csv_sha:
+        hexchars = set("0123456789abcdefABCDEF")
+        for row in raw_rows:
+            extra = row.get("extra_info") if isinstance(row.get("extra_info"), dict) else {}
+            val = row.get("source_csv_sha256") or extra.get("source_csv_sha256")
+            if isinstance(val, str) and len(val.strip()) == 64 and all(c in hexchars for c in val.strip()):
+                csv_sha = val.strip()
+                break
+
+    normalized_all: list[dict[str, Any]] = []
+    filtered_boundary = 0
+    filtered_tools = 0
+    for row in raw_rows:
+        existing_extra = row.get("extra_info") if isinstance(row.get("extra_info"), dict) else {}
+        mode = str(row.get("boundary_mode", existing_extra.get("boundary_mode", "normal")) or "normal")
+        if not include_boundary and mode != "normal":
+            filtered_boundary += 1
+            continue
+        try:
+            n_tools = int(
+                row.get("num_tools", existing_extra.get("num_tools_declared", existing_extra.get("num_tools", 0)))
+                or 0
+            )
+        except (TypeError, ValueError):
+            n_tools = 0
+        if max_num_tools is not None and n_tools > int(max_num_tools):
+            filtered_tools += 1
+            continue
+        normalized_all.append(
+            normalize_pool_row_to_verl(
+                row,
+                source_name=source.name,
+                source_sha256=source_sha,
+                source_csv_sha256=csv_sha,
+            )
+        )
+    if not normalized_all:
+        raise RunnerError(f"no prompts selected from {source} (filters removed all rows)")
+
+    def _row_mode(row: dict[str, Any]) -> str:
+        return str((row.get("extra_info") or {}).get("boundary_mode", "normal"))
+
+    if limit is None or int(limit) >= len(normalized_all):
+        selected = list(normalized_all)
+    else:
+        target = max(0, int(limit))
+        normal_rows = [r for r in normalized_all if _row_mode(r) == "normal"]
+        boundary_rows = [r for r in normalized_all if _row_mode(r) != "normal"]
+        selected = []
+        if target == 0:
+            pass
+        elif include_boundary and boundary_rows:
+            subclasses_present = {m for m in ("tool_missing", "state_deficient", "param_missing") if any(_row_mode(r) == m for r in boundary_rows)}
+            import math
+
+            desired_boundary = max(
+                min(len(subclasses_present), target),
+                min(len(boundary_rows), int(math.ceil(target * 0.165))),
+            )
+            if target < len(subclasses_present):
+                desired_boundary = target
+            desired_boundary = min(desired_boundary, len(boundary_rows), target)
+            # Round-robin boundary subclasses first (guarantees 3-subclass coverage).
+            buckets: dict[str, list[dict[str, Any]]] = {}
+            order: list[str] = []
+            for r in boundary_rows:
+                m = _row_mode(r)
+                if m not in buckets:
+                    buckets[m] = []
+                    order.append(m)
+                buckets[m].append(r)
+            picked_boundary: list[dict[str, Any]] = []
+            while len(picked_boundary) < desired_boundary:
+                progressed = False
+                for m in order:
+                    bucket = buckets[m]
+                    if bucket and len(picked_boundary) < desired_boundary:
+                        picked_boundary.append(bucket.pop(0))
+                        progressed = True
+                if not progressed:
+                    break
+            selected.extend(picked_boundary)
+        remaining = target - len(selected)
+        if remaining > 0:
+            if normal_rows:
+                # Round-robin across scenarios to avoid single-env concentration.
+                buckets_n: dict[str, list[dict[str, Any]]] = {}
+                order_n: list[str] = []
+                for r in normal_rows:
+                    sc = str((r.get("extra_info") or {}).get("scenario", ""))
+                    if sc not in buckets_n:
+                        buckets_n[sc] = []
+                        order_n.append(sc)
+                    buckets_n[sc].append(r)
+                while len(selected) < target:
+                    progressed = False
+                    for sc in order_n:
+                        bucket = buckets_n[sc]
+                        if bucket and len(selected) < target:
+                            selected.append(bucket.pop(0))
+                            progressed = True
+                    if not progressed:
+                        break
+            else:
+                extras = [r for r in boundary_rows if r not in selected]
+                selected.extend(extras[:remaining])
+        if len(selected) > target:
+            selected = selected[:target]
+
+    for idx, row in enumerate(selected):
+        extra = dict(row.get("extra_info") or {})
+        if inject_5xx and idx == 0:
+            extra["force_5xx"] = True
+            extra["injected_5xx"] = True
+        else:
+            extra.pop("force_5xx", None)
+            extra.pop("injected_5xx", None)
+        row["extra_info"] = extra
+
+    out_dir_p = Path(out_dir)
+    out_dir_p.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir_p / output_name
+    with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+        for row in selected:
+            f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+
+    boundary_counts = {m: 0 for m in ("tool_missing", "state_deficient", "param_missing")}
+    for row in selected:
+        m = _row_mode(row)
+        if m in boundary_counts:
+            boundary_counts[m] += 1
+    num_boundary = sum(boundary_counts.values())
+    num_normal = len(selected) - num_boundary
+    return {
+        "path": str(out_path),
+        "sha256": sha256_file(out_path),
+        "num_prompts": len(selected),
+        "inject_5xx": bool(inject_5xx),
+        "injected_5xx_prompt_index": 0 if inject_5xx else None,
+        "source_kind": "pool_jsonl",
+        "source_jsonl": str(source),
+        "source_jsonl_sha256": source_sha,
+        "source_sha256": source_sha,
+        "source_csv_sha256": csv_sha,
+        "source_total_rows": len(raw_rows),
+        "selected_rows": len(selected),
+        "limit": limit,
+        "include_boundary": bool(include_boundary),
+        "max_num_tools": max_num_tools,
+        "num_tools_filtered_count": filtered_tools,
+        "boundary_filtered_count": filtered_boundary,
+        "num_normal": num_normal,
+        "num_boundary": num_boundary,
+        "boundary_subclass_counts": boundary_counts,
+        "round_robin": True,
+        "distinct_scenarios": len(
+            {str((r.get("extra_info") or {}).get("scenario", "")) for r in selected}
+        ),
+    }
+
+
+# Backward/friendly alias for callers that name the converter as a JSONL exporter.
+export_verl_prompt_jsonl = export_pool_to_verl_jsonl
+
+
+def prepare_pool_prompt_jsonl(
+    source_jsonl: str | os.PathLike[str],
+    out_dir: str | os.PathLike[str],
+    **kwargs: Any,
+) -> dict[str, Any]:
+    return export_pool_to_verl_jsonl(source_jsonl, out_dir, **kwargs)
+
+
+_UNSET_MAX_TOOLS = object()
+
+
 def prepare_gate5b_prompt_jsonl(
     out_dir: str | os.PathLike[str],
     *,
     limit: int = 16,
     source_csv: str | os.PathLike[str] | None = None,
+    source_jsonl: str | os.PathLike[str] | None = None,
+    pool_jsonl: str | os.PathLike[str] | None = None,
     inject_5xx: bool = False,
-    max_num_tools: int | None = 42,
+    max_num_tools: Any = _UNSET_MAX_TOOLS,
+    include_boundary: bool = False,
+    boundary_per_subclass: int = 1,
 ) -> dict[str, Any]:
     """Build a verl-loadable JSONL prompt file from frozen AWM CSV (read-only source).
 
     DEC-010: applies ``filter_quarantined_train_rows`` (immutable quarantine set
     + short task-text filter), optional ``max_num_tools`` smoke safety filter,
     and round-robin selection across distinct scenarios so the first N prompts
-    are not concentrated in only a couple of scenarios.
+    are not concentrated in only a couple of scenarios.  With
+    ``include_boundary=True`` a deterministic Track-B smoke set (one per
+    ``tool_missing`` / ``state_deficient`` / ``param_missing``) is appended with
+    full ``boundary_spec`` metadata so the boundary reward/advantage path is
+    exercised by Stage A smoke runs.
     """
+    jsonl_source = source_jsonl or pool_jsonl
+    if max_num_tools is _UNSET_MAX_TOOLS:
+        # CSV Stage-A smoke keeps the 42-tool cap; pool/candidate JSONL preserves
+        # the production heavy bucket unless a caller explicitly sets a cap.
+        effective_max_tools = None if jsonl_source is not None else 42
+    else:
+        effective_max_tools = max_num_tools
+    if jsonl_source is not None:
+        return export_pool_to_verl_jsonl(
+            jsonl_source,
+            out_dir,
+            limit=limit if limit is not None else None,
+            inject_5xx=inject_5xx,
+            include_boundary=include_boundary,
+            max_num_tools=effective_max_tools,
+            output_name="gate5b_prompts.jsonl",
+        )
+    max_num_tools = effective_max_tools
     from .env_adapter import (
         FROZEN_DIR,
         assert_frozen_sha256,
@@ -469,6 +907,7 @@ def prepare_gate5b_prompt_jsonl(
             "scenario": scenario,
             "task_idx": task_idx_int,
             "boundary_mode": "normal",
+            "task_variant": task,
             "seed": 0,
             "server_url_env": "GATE5B_AWM_SERVER_URL",
             "reset_endpoint": "/reset",
@@ -486,9 +925,11 @@ def prepare_gate5b_prompt_jsonl(
             "db_hash_tables": True,
         }
         metadata = {
+            "prompt_id": f"{scenario}:{task_idx_int}",
             "scenario": scenario,
             "task_idx": task_idx_int,
             "boundary_mode": "normal",
+            "task_variant": task,
             "tools": [],
             "num_tools_declared": num_tools_declared,
             "awm_env_spec": awm_env_spec,
@@ -517,22 +958,118 @@ def prepare_gate5b_prompt_jsonl(
             buckets[sc] = []
             scenario_order.append(sc)
         buckets[sc].append(cand)
+    boundary_smoke_candidates: list[dict[str, Any]] = []
+    boundary_per_subclass = max(0, int(boundary_per_subclass))
+    if include_boundary and boundary_per_subclass > 0 and int(limit) > 0:
+        from .boundary_gen import BOUNDARY_SUBCLASSES, generate_boundary_candidates, load_frozen_csv_rows
+
+        max_boundary = min(int(limit), len(BOUNDARY_SUBCLASSES) * boundary_per_subclass)
+        # reserve slots for boundary smoke prompts; normal prompts fill the rest
+        normal_target = max(0, int(limit) - max_boundary)
+    else:
+        normal_target = max(0, int(limit))
+        max_boundary = 0
+
     selected: list[dict[str, Any]] = []
-    target = max(0, int(limit))
-    while len(selected) < target:
+    while len(selected) < normal_target:
         progressed = False
         for sc in scenario_order:
             bucket = buckets.get(sc)
             if bucket:
                 selected.append(bucket.pop(0))
                 progressed = True
-                if len(selected) >= target:
+                if len(selected) >= normal_target:
                     break
         if not progressed:
             break
 
+    if include_boundary and max_boundary > 0:
+        normal_pairs = {(str(c["scenario"]), int(c["task_idx"])) for c in selected}
+        boundary_pool = [
+            dict(r)
+            for r in clean_rows
+            if (str(r.get("scenario", "")), int(r.get("task_idx", 0))) not in normal_pairs
+        ]
+        counts: dict[str, int] = {}
+        remaining = max_boundary
+        for subclass in BOUNDARY_SUBCLASSES:
+            if remaining <= 0:
+                break
+            take = min(boundary_per_subclass, remaining)
+            if take > 0:
+                counts[subclass] = take
+                remaining -= take
+        unseen_path = FROZEN_DIR / "awm_unseen_250.csv"
+        unseen_rows = load_frozen_csv_rows(unseen_path) if unseen_path.exists() else []
+        boundary_raw = generate_boundary_candidates(
+            boundary_pool,
+            count=sum(counts.values()),
+            seed=2026,
+            subclass_counts=counts,
+            unseen_rows=unseen_rows,
+        )
+        for cand in boundary_raw:
+            mode = str(cand.get("boundary_mode", "normal"))
+            bspec = dict(cand.get("boundary_spec") or {})
+            scenario = str(cand.get("scenario", ""))
+            task_idx_int = int(cand.get("task_idx", 0))
+            task = str(cand.get("task", ""))
+            num_tools_declared = int(cand.get("num_tools") or 0)
+            awm_env_spec = {
+                "scenario": scenario,
+                "task_idx": task_idx_int,
+                "boundary_mode": mode,
+                "boundary_spec": bspec,
+                "task_variant": task,
+                "seed": 2026,
+                "server_url_env": "GATE5B_AWM_SERVER_URL",
+                "reset_endpoint": "/reset",
+                "call_tool_endpoint": "/call_tool",
+                "list_tools_action": "list_tools",
+                "verify_endpoint": "/verify_and_close",
+                "done_keep_session": False,
+                "sqlite_dir_policy": "/dev/shm",
+            }
+            verifier_spec = {
+                "verifier_mode": "code",
+                "verify_endpoint": "/verify_and_close",
+                "track": "B" if mode != "normal" else "A",
+                "deterministic": True,
+                "db_hash_tables": True,
+            }
+            metadata = {
+                "prompt_id": str(cand.get("prompt_id", "") or ""),
+                "scenario": scenario,
+                "task_idx": task_idx_int,
+                "boundary_mode": mode,
+                "boundary_subclass": mode if mode != "normal" else None,
+                "boundary_spec": bspec,
+                "track": "B" if mode != "normal" else "A",
+                "task_variant": task,
+                "original_task": str(cand.get("original_task", task)),
+                "tools": [],
+                "num_tools_declared": num_tools_declared,
+                "awm_env_spec": awm_env_spec,
+                "verifier_spec": verifier_spec,
+                "frozen_source": source.name,
+                "frozen_sha256": frozen_sha,
+                "schema_sig": str(cand.get("schema_sig", "")),
+                "agent_name": "awm_mcp_agent",
+                "boundary_smoke": True,
+            }
+            boundary_smoke_candidates.append(
+                {
+                    "scenario": scenario,
+                    "metadata": metadata,
+                    "task": task,
+                    "task_idx": task_idx_int,
+                    "extra_info": dict(metadata),
+                }
+            )
+
     rows: list[dict[str, Any]] = []
-    for out_idx, cand in enumerate(selected):
+    all_selected = selected + boundary_smoke_candidates
+    for out_idx, cand in enumerate(all_selected):
         metadata = dict(cand["metadata"])
         extra_info = dict(metadata)
         if inject_5xx and out_idx == 0:
@@ -573,8 +1110,10 @@ def prepare_gate5b_prompt_jsonl(
         "num_prompts": len(rows),
         "inject_5xx": bool(inject_5xx),
         "injected_5xx_prompt_index": 0 if inject_5xx else None,
+        "source_kind": "frozen_csv",
         "source_csv": str(source),
         "source_sha256": sha256_file(source),
+        "source_csv_sha256": frozen_sha,
         "source_expected": frozen_info[str(source)]["expected"],
         "source_total_rows": len(all_raw_rows),
         "quarantined_count": len(quarantined_rows),
@@ -583,6 +1122,142 @@ def prepare_gate5b_prompt_jsonl(
         "max_num_tools": max_num_tools,
         "round_robin": True,
         "distinct_scenarios": len({r["scenario"] for r in rows}),
+    }
+
+
+def extract_lr_values_from_log(text: str) -> list[float]:
+    """Extract trainer learning-rate metric values from captured verl output.
+
+    Supports common console/JSONL renderings of ``lr`` / ``actor/lr`` /
+    ``train/lr`` keys (e.g. ``actor/lr: 1e-05`` or ``"actor/lr": 1e-05``)
+    without matching compound keys such as ``lr_warmup_steps``.
+    """
+    import re
+
+    pat = re.compile(
+        r"""(?:^|[\s,{"'])["']?(?:(?:train|training|actor)/)?lr["']?\s*[:=]\s*["']?"""
+        r"""(?:(?:np|torch)\.[A-Za-z_]+\(\s*)?([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)""",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    vals: list[float] = []
+    for m in pat.finditer(text or ""):
+        try:
+            val = float(m.group(1))
+        except (TypeError, ValueError):
+            continue
+        if val == val and val not in (float("inf"), float("-inf")):
+            vals.append(val)
+    return vals
+
+
+def extract_filter_group_metrics_from_log(text: str) -> dict[str, Any]:
+    """Parse actual DAPO/filter-group discard counts from captured verl logs."""
+    import re
+
+    evicted: int | None = None
+    surplus: int | None = None
+    failed: int | None = None
+    for m in re.finditer(
+        r"""(?:training/)?filter_groups/evicted_samples["']?\s*[:=]\s*["']?(\d+)""",
+        text or "",
+    ):
+        evicted = (evicted or 0) + int(m.group(1))
+    for m in re.finditer(
+        r"""(?:training/)?filter_groups/discarded_surplus_samples["']?\s*[:=]\s*["']?(\d+)""",
+        text or "",
+    ):
+        surplus = (surplus or 0) + int(m.group(1))
+    for m in re.finditer(
+        r"""(?:training/)?rollout_failure/evicted_samples["']?\s*[:=]\s*["']?(\d+)""",
+        text or "",
+    ):
+        failed = (failed or 0) + int(m.group(1))
+    inferred_zero = False
+    if evicted is None and re.search(r"(?:^|\n)\s*step:\d+\b", text or ""):
+        # verl only emits the evicted_samples key when >0 groups are evicted;
+        # a completed trainer step line without the key means zero evictions.
+        evicted = 0
+        inferred_zero = True
+    return {
+        "evicted_samples": evicted,
+        "discarded_surplus_samples": surplus,
+        "rollout_failure_evicted_samples": failed,
+        "inferred_zero": inferred_zero,
+        "dropped_groups_recorded": evicted is not None,
+        "zero_dropped_groups": evicted == 0,
+    }
+
+
+def run_logged_command(
+    cmd: list[str],
+    *,
+    cwd: str | os.PathLike[str],
+    env: dict[str, str],
+    log_path: str | os.PathLike[str],
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Run a training command while persisting full stdout/stderr to ``log_path``.
+
+    When ``timeout_seconds > 0`` the child process tree is terminated on expiry
+    (N5 mitigation: never burn unbounded GPU time waiting for mixed groups).
+    Returns ``returncode``, ``timed_out``, ``log_path`` and captured ``log_text``.
+    """
+    import os
+    import signal
+    import subprocess
+    import time
+
+    log_p = Path(log_path)
+    log_p.parent.mkdir(parents=True, exist_ok=True)
+    popen_kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    started = time.time()
+    timed_out = False
+    with open(log_p, "wb") as log_f:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            **popen_kwargs,
+        )
+        timeout = float(timeout_seconds) if timeout_seconds and float(timeout_seconds) > 0 else None
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                try:
+                    if os.name != "nt":
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                except Exception:  # noqa: BLE001
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    proc.wait(timeout=10)
+                except Exception:  # noqa: BLE001
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+                rc = 124
+                break
+            time.sleep(0.25)
+    text = log_p.read_text(encoding="utf-8", errors="replace")
+    return {
+        "returncode": int(rc if rc is not None else (124 if timed_out else 1)),
+        "timed_out": bool(timed_out),
+        "log_path": str(log_p),
+        "log_text": text,
+        "elapsed_seconds": float(time.time() - started),
     }
 
 

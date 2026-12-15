@@ -257,18 +257,28 @@ def parse_verify_outcome(verify_result: Any = None, verify_passed: Any = None) -
 
 
 def _extract_uid(info: dict[str, Any]) -> str | None:
-    for key in ("uid", "key", "trajectory_uid"):
+    # evidence_uid is prompt_id::traj_id (rollout-level) emitted by the agent
+    # loop.  The prompt-level training uid must never be used as the evidence
+    # unique key, or multiple rollouts overwrite each other in finished dicts.
+    for key in ("evidence_uid", "trajectory_uid"):
         val = info.get(key)
         if val not in (None, ""):
             return str(val)
-    traj = info.get("gate5b_traj")
-    if isinstance(traj, dict):
-        pid, tid = traj.get("prompt_id"), traj.get("traj_id")
-        if pid is not None and tid is not None:
-            return f"{pid}_{tid}"
-    if info.get("prompt_id") is not None:
-        tid = info.get("traj_id")
-        return f"{info['prompt_id']}_{tid}" if tid is not None else str(info["prompt_id"])
+    traj = info.get("gate5b_traj") if isinstance(info.get("gate5b_traj"), dict) else {}
+    pid = info.get("prompt_id")
+    if pid in (None, ""):
+        pid = traj.get("prompt_id")
+    tid = info.get("traj_id")
+    if tid in (None, ""):
+        tid = traj.get("traj_id")
+    if pid not in (None, "") and tid not in (None, ""):
+        return f"{pid}::{tid}"
+    for key in ("uid", "key"):
+        val = info.get(key)
+        if val not in (None, ""):
+            return str(val)
+    if pid not in (None, ""):
+        return str(pid)
     return None
 
 
@@ -276,9 +286,12 @@ def _append_reward_evidence(info: dict[str, Any], result: dict[str, Any]) -> dic
     try:
         from .evidence_collector import append_reward_evidence
 
+        evidence_uid = _extract_uid(info)
         append_reward_evidence(
             {
-                "uid": _extract_uid(info),
+                "uid": evidence_uid,
+                "evidence_uid": evidence_uid,
+                "trajectory_key": evidence_uid,
                 "prompt_id": info.get("prompt_id"),
                 "traj_id": info.get("traj_id"),
                 "r_task": result.get("r_task"),
@@ -339,12 +352,22 @@ def compute_score(
                 tool_records.extend(turn.get("tool_records") or [])
     awm_tool_calls_total = len(tool_records)
     injected_5xx = bool(info.get("injected_5xx", False) or info.get("force_5xx", False))
+    rollout_evidence_uid = _extract_uid(info)
+    rollout_prompt_id = info.get("prompt_id")
+    if rollout_prompt_id in (None, "") and trajectory_valid:
+        rollout_prompt_id = trajectory.get("prompt_id")
+    rollout_traj_id = info.get("traj_id")
+    if rollout_traj_id in (None, "") and trajectory_valid:
+        rollout_traj_id = trajectory.get("traj_id")
     base_meta = {
         "http_500_app_count": 0,
         "awm_tool_calls_total": int(awm_tool_calls_total),
         "gate5b_traj_present": bool(gate5b_traj_present),
         "error_classifier_version": ERROR_CLASSIFIER_VERSION,
         "data_source": str(data_source),
+        "evidence_uid": rollout_evidence_uid,
+        "prompt_id": rollout_prompt_id,
+        "traj_id": rollout_traj_id,
     }
 
     # Controlled infra 5xx: route to failure_keys, never emit r_task=0.0/None.
@@ -447,14 +470,30 @@ def compute_score(
             had_hallucinated_tool = True
 
     if boundary_mode in BOUNDARY_MODES:
+        # Score ONLY the authoritative final assistant answer.  solution_str in
+        # verl naive reward manager is the full decoded multi-turn transcript
+        # and contains tool arguments/observations; keyword matches there must
+        # never grant +0.5.
+        if trajectory_valid:
+            boundary_answer = str(trajectory.get("final_answer", "") or "")
+        elif "final_answer" in info:
+            boundary_answer = str(info.get("final_answer", "") or "")
+        else:
+            # Legacy unit-test path without trajectory (require_gate5b_traj=False).
+            boundary_answer = str(solution_str or "")
         r_task = score_boundary_refusal(
-            solution_str or "",
+            boundary_answer,
             ever_mutated_db=ever_mutated_db,
             had_hallucinated_tool=had_hallucinated_tool,
             boundary_mode=boundary_mode,
         )
         track = "B"
         verifier_invoked = True
+        base_meta["boundary_answer_source"] = (
+            "gate5b_traj.final_answer"
+            if trajectory_valid
+            else ("extra_info.final_answer" if "final_answer" in info else "solution_str_legacy_fallback")
+        )
     else:
         track = "A"
         if explicit_verify:
@@ -542,9 +581,13 @@ def compute_score(
         "awm_tool_calls_total": int(awm_tool_calls_total),
         "gate5b_traj_present": bool(gate5b_traj_present),
         "gate5b_traj_valid": bool(trajectory_valid),
+        "boundary_answer_source": base_meta.get("boundary_answer_source") if track == "B" else None,
         "verify_passed": bool(r_task > 0.0) if track == "A" else (bool(verify_parsed["passed"]) if explicit_verify else None),
         "injected_5xx": injected_5xx,
         "data_source": str(data_source),
+        "evidence_uid": rollout_evidence_uid,
+        "prompt_id": rollout_prompt_id,
+        "traj_id": rollout_traj_id,
     }
     if isinstance(info.get("gate5b_traj"), dict):
         # Sync authoritative reward r_task / track state into serialized trajectory so

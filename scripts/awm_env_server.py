@@ -250,6 +250,38 @@ class AWMServerState:
                 or result_nested.get("task")
                 or ""
             )
+            task_variant = str(payload.get("task_variant") or payload.get("task") or "")
+            if boundary_mode != "normal" and task_variant:
+                task_text = task_variant
+                boundary_spec["task_variant_applied"] = True
+                boundary_spec["task_variant"] = task_variant
+            requested_tools = payload.get("tools")
+            if isinstance(requested_tools, list) and requested_tools:
+                # Optional offered tool-schema override/restriction propagated from
+                # pool metadata; keep only names that exist in the real runtime schema.
+                real_names = {
+                    str((t.get("function") or {}).get("name") or "") for t in tools
+                }
+                allowed_names = set()
+                for t in requested_tools:
+                    if isinstance(t, dict):
+                        allowed_names.add(
+                            str(
+                                (t.get("function") or {}).get("name")
+                                or t.get("name")
+                                or ""
+                            )
+                        )
+                    elif isinstance(t, str):
+                        allowed_names.add(t)
+                keep = allowed_names & real_names
+                if keep:
+                    tools = [
+                        t
+                        for t in tools
+                        if str((t.get("function") or {}).get("name") or "") in keep
+                    ]
+                    boundary_spec["runtime_applied_tool_filter"] = sorted(keep)
             session = {
                 "session_id": session_id,
                 "env": env,
@@ -271,7 +303,7 @@ class AWMServerState:
             return 200, {
                 "session_id": session_id,
                 "task": task_text,
-                "tools": [],
+                "tools": [json.loads(json.dumps(t)) for t in tools],
                 "init_db_hash": init_hash,
                 "boundary_mode": boundary_mode,
                 "boundary_spec": boundary_spec,

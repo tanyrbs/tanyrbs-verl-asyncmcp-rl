@@ -46,7 +46,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--emit-screening-candidates", action="store_true")
     mode.add_argument("--build-from-outcomes", type=Path, default=None)
+    mode.add_argument(
+        "--export-verl",
+        type=Path,
+        default=None,
+        metavar="SOURCE_JSONL",
+        help="Export pool_prod_2000.jsonl / candidates.jsonl to verl prompt JSONL",
+    )
     ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--max-num-tools", type=int, default=None)
+    ap.add_argument("--no-boundary", action="store_true")
+    ap.add_argument("--inject-5xx", action="store_true")
     ap.add_argument("--train-csv", type=Path, default=TRAIN_CSV_PATH)
     ap.add_argument("--unseen-csv", type=Path, default=UNSEEN_CSV_PATH)
     ap.add_argument("--seed", type=int, default=BOUNDARY_SEED)
@@ -62,7 +73,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     verify = not bool(args.no_verify_frozen_sha)
     try:
-        if args.emit_screening_candidates:
+        if args.export_verl is not None:
+            from gate5b.runner import export_pool_to_verl_jsonl
+
+            summary = export_pool_to_verl_jsonl(
+                args.export_verl,
+                args.out_dir,
+                limit=args.limit,
+                inject_5xx=args.inject_5xx,
+                include_boundary=not args.no_boundary,
+                max_num_tools=args.max_num_tools,
+                output_name="gate5b_prompts.jsonl",
+            )
+        elif args.emit_screening_candidates:
             summary = emit_screening_candidates(
                 args.out_dir,
                 train_csv=args.train_csv,
