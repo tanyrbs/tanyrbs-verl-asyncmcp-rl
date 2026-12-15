@@ -16,10 +16,11 @@ RSC (Support-aligned Reward/Score Centering):
   only ``rsc_tis`` and ``sfc_kl`` (no parallel DAPO loss implementation).
 
 Runtime configuration is read exclusively from the typed
-``policy_loss.rollout_correction`` block (modified in verl@9cd40aa by the
-minimal patch): ``gate5b_loss_mode``, ``rsc_beta``, ``rsc_lambda_leak``,
-``sfc_beta_0``; TIS cap is the native ``rollout_is_threshold``.  Missing,
-non-finite, or arm-mismatched fields fail closed.
+``policy_loss.rollout_correction`` block (pre-modified in the fixed verl repo
+``D:\00_project\verl-asyncmcp-rl-pinned``, pinned verl@9cd40aa): ``gate5b_loss_mode``,
+``rsc_beta``, ``rsc_lambda_leak``, ``sfc_beta_0``; TIS cap is the native
+``rollout_is_threshold``.  Missing, non-finite, or arm-mismatched fields fail
+closed.
 """
 
 from __future__ import annotations
@@ -34,7 +35,6 @@ DEFAULT_BETA = 0.01
 DEFAULT_LAMBDA_LEAK = 0.5
 DEFAULT_TIS_CAP = 2.0
 LOCKED_L_NORM: float = 512.0
-DEFAULT_SFC_BETA_0 = 0.08
 SUPPORTED_LOSS_MODES = ("rsc_tis", "sfc_kl", "ppo_clip")
 TIS_LOG_RATIO_CLAMP = 20.0
 Q_MASS_TOL = 1e-3
@@ -68,6 +68,68 @@ def _validate_positive(name: str, value: Any) -> float:
     if not math.isfinite(out) or out <= 0.0:
         raise ValueError(f"{name} must be a finite positive number, got {value!r}")
     return out
+
+
+def _validate_global_batch_info(global_batch_info: Any, l_norm_val: float) -> dict[str, Any]:
+    """Fail-closed validation of the four pinned verl agg_loss fields."""
+    if not isinstance(global_batch_info, dict):
+        raise ValueError(
+            "gate5b fail-closed: config.global_batch_info missing; ppo_loss must populate "
+            "global_batch_info before the KL hook"
+        )
+    for field in ("dp_size", "global_batch_size"):
+        val = global_batch_info.get(field, None)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ValueError(
+                f"gate5b fail-closed: global_batch_info.{field} must be a positive int, got {val!r}"
+            )
+    batch_num_tokens = global_batch_info.get("batch_num_tokens", None)
+    if isinstance(batch_num_tokens, bool):
+        raise ValueError(
+            "gate5b fail-closed: global_batch_info.batch_num_tokens must be a positive int "
+            f"or scalar tensor, got {batch_num_tokens!r}"
+        )
+    if isinstance(batch_num_tokens, int):
+        if batch_num_tokens < 1:
+            raise ValueError(
+                "gate5b fail-closed: global_batch_info.batch_num_tokens must be >= 1, "
+                f"got {batch_num_tokens!r}"
+            )
+    elif isinstance(batch_num_tokens, torch.Tensor):
+        if batch_num_tokens.numel() != 1 or batch_num_tokens.dtype == torch.bool:
+            raise ValueError(
+                "gate5b fail-closed: global_batch_info.batch_num_tokens must be a positive scalar tensor, "
+                f"got shape={tuple(batch_num_tokens.shape)} dtype={batch_num_tokens.dtype}"
+            )
+        value = float(batch_num_tokens.detach().float().item())
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(
+                "gate5b fail-closed: global_batch_info.batch_num_tokens must be positive, "
+                f"got {value!r}"
+            )
+    else:
+        raise ValueError(
+            "gate5b fail-closed: global_batch_info.batch_num_tokens must be a positive int "
+            f"or scalar tensor, got {batch_num_tokens!r}"
+        )
+    gbi_lsf = global_batch_info.get("loss_scale_factor", None)
+    if gbi_lsf is None:
+        raise ValueError(
+            "gate5b fail-closed: global_batch_info.loss_scale_factor missing; "
+            "KL/PG denominator mismatch"
+        )
+    if isinstance(gbi_lsf, bool):
+        raise ValueError(f"gate5b fail-closed: invalid global_batch_info.loss_scale_factor={gbi_lsf!r}")
+    try:
+        gbi_lsf_val = float(gbi_lsf)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"gate5b fail-closed: invalid global_batch_info.loss_scale_factor={gbi_lsf!r}") from exc
+    if not math.isfinite(gbi_lsf_val) or abs(gbi_lsf_val - l_norm_val) > 1e-9:
+        raise ValueError(
+            "gate5b fail-closed: global_batch_info.loss_scale_factor="
+            f"{gbi_lsf_val} != actor loss_scale_factor={l_norm_val}"
+        )
+    return global_batch_info
 
 
 def support_kl_in(
@@ -177,50 +239,6 @@ def _tis_weight_from_log_ratio(log_ratio: torch.Tensor, tis_cap: float) -> torch
     return clamped.exp().clamp(max=float(tis_cap)).detach()
 
 
-def closed_form_support_rev_kl(
-    train_head_log_probs: torch.Tensor,
-    sampler_head_log_probs: torch.Tensor,
-    *,
-    beta: float = DEFAULT_BETA,
-    lambda_leak: float = DEFAULT_LAMBDA_LEAK,
-    mask: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """Closed-form support-guarded reverse KL per token using exact support_kl_in."""
-    beta_val = _validate_nonneg("beta", beta)
-    lambda_val = _validate_nonneg("lambda_leak", lambda_leak)
-    kl_in = support_kl_in(train_head_log_probs, sampler_head_log_probs)
-    log_support_mass = kl_in["log_support_mass"]
-    kl_tok = beta_val * (kl_in["d_kl_rev_in"] + lambda_val * (-log_support_mass))
-    with torch.no_grad():
-        d_kl_ps_q = kl_in["d_kl_rev_in"].detach()
-        leak_barrier = -log_support_mass.detach()
-        train_mass = kl_in["train_mass"]
-        sampler_mass = kl_in["raw_q_mass"]
-        entropy_s = kl_in["entropy_s"]
-        if mask is not None:
-            m = mask.bool()
-            if m.numel() == kl_tok.numel() and m.shape != kl_tok.shape:
-                m = m.reshape(kl_tok.shape)
-            stats = {
-                "d_kl_ps_q": float(d_kl_ps_q[m].mean().item()) if m.any() else 0.0,
-                "d_kl_rev_in": float(d_kl_ps_q[m].mean().item()) if m.any() else 0.0,
-                "leak_barrier": float(leak_barrier[m].mean().item()) if m.any() else 0.0,
-                "sc_train_head_mass": float(train_mass[m].mean().item()) if m.any() else 1.0,
-                "sc_sampler_head_mass": float(sampler_mass[m].mean().item()) if m.any() else 1.0,
-                "entropy_s": float(entropy_s[m].mean().item()) if m.any() else 0.0,
-            }
-        else:
-            stats = {
-                "d_kl_ps_q": float(d_kl_ps_q.mean().item()),
-                "d_kl_rev_in": float(d_kl_ps_q.mean().item()),
-                "leak_barrier": float(leak_barrier.mean().item()),
-                "sc_train_head_mass": float(train_mass.mean().item()),
-                "sc_sampler_head_mass": float(sampler_mass.mean().item()),
-                "entropy_s": float(entropy_s.mean().item()),
-            }
-    return kl_tok, stats
-
-
 def compute_rsc_tis_loss(
     logits: torch.Tensor | None,
     sampled_ids: torch.Tensor,
@@ -237,16 +255,22 @@ def compute_rsc_tis_loss(
     lambda_leak: float = DEFAULT_LAMBDA_LEAK,
     chunk_size: int = 1024,
     l_norm: float = LOCKED_L_NORM,
+    global_batch_size: int | None = None,
     train_head_lp: torch.Tensor | None = None,
     train_y_lp: torch.Tensor | None = None,
     return_components: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Reference implementation for ``rsc_tis`` / ``sfc_kl`` with runtime semantics.
 
-    ``l_norm`` follows verl ``loss_scale_factor`` (locked 512.0) and
-    ``seq-mean-token-sum-norm`` aggregation (sum over valid tokens divided by
-    the number of valid sequences and ``l_norm``).  ``ppo_clip`` is rejected:
-    Arm 1 uses verl's native bypass ppo_clip loss.
+    ``l_norm`` follows verl ``loss_scale_factor`` (locked 512.0) and pinned
+    verl ``agg_loss`` ``seq-mean-token-sum-norm`` aggregation: summed per-token
+    losses are divided by ``global_batch_size * l_norm``.  Fully masked
+    sequences contribute zero to the numerator but remain counted by
+    ``global_batch_size``.  When ``global_batch_size`` is omitted it defaults
+    to the total input mask row count B (2D mask rows; 1D mask counts as 1),
+    including all-zero rows; pass it explicitly when modeling a larger global
+    batch.  ``ppo_clip`` is rejected: Arm 1 uses verl's native bypass ppo_clip
+    loss.
     """
     if mode not in ("rsc_tis", "sfc_kl"):
         raise ValueError(
@@ -262,29 +286,62 @@ def compute_rsc_tis_loss(
     mask_bool = response_mask.bool()
     if mask_bool.ndim == 1:
         seq_valid = mask_bool.any().reshape(1)
+        mask_rows = 1
     elif mask_bool.ndim == 2:
         seq_valid = mask_bool.any(dim=-1)
+        mask_rows = int(mask_bool.shape[0])
     else:
         raise ValueError(f"response_mask must be 1D or 2D, got shape {tuple(mask_bool.shape)}")
+    if global_batch_size is None:
+        gbs_val = mask_rows
+    else:
+        if isinstance(global_batch_size, bool) or not isinstance(global_batch_size, int):
+            raise ValueError(
+                f"global_batch_size must be a positive int, got {global_batch_size!r}"
+            )
+        gbs_val = int(global_batch_size)
+    if gbs_val <= 0:
+        raise ValueError(
+            f"gate5b fail-closed: seq-mean-token-sum-norm global_batch_size must be positive, got {gbs_val}"
+        )
     valid = mask_bool.flatten()
     n_valid = int(valid.sum().item())
     n_valid_sequences = int(seq_valid.sum().item())
+    denom = float(gbs_val) * float(l_norm_val)
+    if denom <= 0.0:
+        raise ValueError("gate5b fail-closed: seq-mean-token-sum-norm denominator must be positive")
     if n_valid == 0:
         zero = logits.sum() * 0.0 if logits is not None else torch.zeros((), dtype=torch.float32)
         return zero, {  # type: ignore[return-value]
+            "mode": mode,
             "n_valid": 0.0,
             "n_valid_sequences": 0.0,
-            "mode": mode,
+            "global_batch_size": float(gbs_val),
+            "loss": 0.0,
+            "pg_loss": 0.0,
+            "kl_loss": 0.0,
             "k3_kl": 0.0,
             "k3_kl_p95": 0.0,
             "k3_kl_max": 0.0,
             "ratio_max": 0.0,
             "ratio_p95": 0.0,
             "tis_ess": 1.0,
-            "d_kl_ps_q": 0.0,
+            "k3_kl_full": 0.0,
             "d_kl_rev_in": 0.0,
+            "d_kl_ps_q": 0.0,
             "d_kl_fwd_in": 0.0,
             "d_kl_fwd_total": 0.0,
+            "leak_barrier": 0.0,
+            "sc_support_aligned": 0.0,
+            "sc_support_unknown": 0.0,
+            "sc_train_head_mass": 1.0,
+            "tis_clip_rate": 0.0,
+            "tis_clip_frac": 0.0,
+            "entropy_s": 0.0,
+            "q_mass_mean": 1.0,
+            "beta": float(beta_val),
+            "lambda_leak": float(lambda_val),
+            "tis_cap": float(tis_cap_val),
             "l_norm": float(l_norm_val),
         }
 
@@ -329,7 +386,6 @@ def compute_rsc_tis_loss(
         raise ValueError("gate5b fail-closed: sampler_sampled_lp must be finite for valid tokens")
 
     log_support_mass = kl_in["log_support_mass"]  # fp32 logsumexp
-    log_p_s = kl_in["log_p_s"]
     log_p_s_y = v_train_y_lp - log_support_mass  # support-projected log p^S(y)
     d_kl_rev_in = kl_in["d_kl_rev_in"]
     d_kl_fwd_in = kl_in["d_kl_fwd_in"]
@@ -337,7 +393,6 @@ def compute_rsc_tis_loss(
 
     # Detached diagnostics (exact telemetry contract keys)
     with torch.no_grad():
-        p_s_det = kl_in["p_s"].detach()
         neg_lr_s = (v_q_y - log_p_s_y.detach()).clamp(-20.0, 20.0)
         k3_kl = torch.exp(neg_lr_s) - 1.0 - neg_lr_s
         neg_lr_full = (v_q_y - v_train_y_lp.detach()).clamp(-20.0, 20.0)
@@ -367,9 +422,6 @@ def compute_rsc_tis_loss(
         ess_weights = torch.ones_like(raw_ratio_s)
     tis_clipped = (raw_ratio_s > tis_cap_val).float()
 
-    denom = float(n_valid_sequences) * float(l_norm_val)
-    if denom <= 0.0:
-        raise ValueError("gate5b fail-closed: seq-mean-token-sum-norm denominator must be positive")
     loss = total_tok.sum() / denom
     k3_p95 = float(torch.quantile(k3_kl.float(), 0.95).item()) if n_valid > 0 else 0.0
     ratio_p95 = float(torch.quantile(raw_ratio_s.float(), 0.95).item()) if n_valid > 0 else 0.0
@@ -381,6 +433,7 @@ def compute_rsc_tis_loss(
         "mode": mode,  # type: ignore[dict-item]
         "n_valid": float(n_valid),
         "n_valid_sequences": float(n_valid_sequences),
+        "global_batch_size": float(gbs_val),
         "loss": float(loss.detach().item()),
         "pg_loss": float((pg_tok.sum() / denom).detach().item()),
         "kl_loss": float((kl_tok.sum() / denom).detach().item()),
@@ -700,40 +753,96 @@ def _emit_actor_metrics(
         pass
 
 
-def _make_loss_mode_metric(MetricCls: Any, AggregationTypeCls: Any, mode: str, aggregation: Any) -> Any:
-    """Metric object whose aggregate() preserves the explicit string arm tag."""
+def _validate_runtime_topk_rows(data: Any, response_mask: torch.Tensor, no_padding_2_padding) -> None:
+    """Fail-closed runtime check of raw top-k rows on valid assistant tokens."""
+    from .contract_core import LOCKED_TOPK_LOG_PROBS
+    from .topk_validation import validate_topk_rows
 
-    class _LossModeMetric(MetricCls):
-        def __init__(self, label: str, agg: Any) -> None:
-            super().__init__(aggregation=agg)
-            self._label = label
-            self.values = [1.0]
-
-        def init_list(self) -> "_LossModeMetric":
-            return _LossModeMetric(self._label, self.aggregation)
-
-        def append(self, value: Any) -> None:
-            if isinstance(value, _LossModeMetric):
-                self._label = value._label
-
-        def extend(self, values: Any) -> None:
-            return
-
-        def aggregate(self) -> Any:
-            return self._label
-
-        def __str__(self) -> str:
-            return self._label
-
-        def __repr__(self) -> str:
-            return self._label
-
-        def __eq__(self, other: Any) -> bool:
-            if isinstance(other, str):
-                return self._label == other
-            return super().__eq__(other)
-
-    return _LossModeMetric(mode, aggregation)
+    ids_raw = _cfg_get(data, "rollout_topk_ids", _MISSING)
+    lp_raw = _cfg_get(data, "rollout_topk_log_probs", _MISSING)
+    missing = [
+        name
+        for name, val in (("rollout_topk_ids", ids_raw), ("rollout_topk_log_probs", lp_raw))
+        if val is _MISSING
+    ]
+    if missing:
+        raise ValueError(
+            "gate5b fail-closed: mount requires " + ", ".join(missing) + " in data for top-k contract validation"
+        )
+    try:
+        ids_padded = no_padding_2_padding(ids_raw, data)
+        lp_padded = no_padding_2_padding(lp_raw, data)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(
+            "gate5b fail-closed: failed to pad rollout top-k tensors for contract validation "
+            f"({type(exc).__name__}: {exc})"
+        ) from exc
+    if not isinstance(ids_padded, torch.Tensor) or not isinstance(lp_padded, torch.Tensor):
+        raise ValueError("gate5b fail-closed: padded rollout top-k values must be tensors")
+    if ids_padded.ndim != 3 or lp_padded.ndim != 3:
+        raise ValueError(
+            "gate5b fail-closed: padded rollout top-k tensors must be 3D (B, T, K); "
+            f"got ids={tuple(ids_padded.shape)} log_probs={tuple(lp_padded.shape)}"
+        )
+    if ids_padded.shape != lp_padded.shape:
+        raise ValueError(
+            "gate5b fail-closed: rollout top-k ids/log-probs shape mismatch: "
+            f"{tuple(ids_padded.shape)} vs {tuple(lp_padded.shape)}"
+        )
+    if ids_padded.shape[:2] != response_mask.shape:
+        raise ValueError(
+            "gate5b fail-closed: padded rollout top-k shape "
+            f"{tuple(ids_padded.shape)} does not match response_mask {tuple(response_mask.shape)}"
+        )
+    if ids_padded.shape[-1] != LOCKED_TOPK_LOG_PROBS:
+        raise ValueError(
+            f"gate5b fail-closed: rollout top-k width {ids_padded.shape[-1]} != {LOCKED_TOPK_LOG_PROBS}"
+        )
+    complete_valid = None
+    complete_raw = _cfg_get(data, "rollout_support_complete", _MISSING)
+    if complete_raw is not _MISSING and complete_raw is not None:
+        try:
+            complete_padded = no_padding_2_padding(complete_raw, data)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(
+                "gate5b fail-closed: failed to pad rollout_support_complete for top-k validation "
+                f"({type(exc).__name__}: {exc})"
+            ) from exc
+        if not isinstance(complete_padded, torch.Tensor) or complete_padded.shape != response_mask.shape:
+            shape = tuple(complete_padded.shape) if isinstance(complete_padded, torch.Tensor) else type(complete_padded).__name__
+            raise ValueError(
+                f"gate5b fail-closed: rollout_support_complete shape {shape} != response_mask "
+                f"{tuple(response_mask.shape)}"
+            )
+        complete_valid = complete_padded.bool()[response_mask]
+    valid_ids = ids_padded[response_mask]
+    valid_lp = lp_padded[response_mask]
+    try:
+        stats = validate_topk_rows(valid_ids, valid_lp, support_complete=complete_valid)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"gate5b fail-closed: top-k contract validation failed: {exc}") from exc
+    if float(stats["dup_slot_rows"]) != 0.0:
+        raise ValueError(
+            "gate5b fail-closed: duplicate top-k token ids on valid response tokens "
+            f"(dup_slot_rows={stats['dup_slot_rows']}, num_rows={stats['num_rows']})"
+        )
+    if float(stats["num_rows"]) > 0.0 and float(stats["rank64_neginf_frac"]) != 1.0:
+        raise ValueError(
+            "gate5b fail-closed: rank-64 top-k slot must be -inf on valid response tokens "
+            f"(rank64_neginf_frac={stats['rank64_neginf_frac']}, num_rows={stats['num_rows']})"
+        )
+    q_min = float(stats["q_mass_min"])
+    q_max = float(stats["q_mass_max"])
+    if (
+        not math.isfinite(q_min)
+        or not math.isfinite(q_max)
+        or abs(q_min - 1.0) > Q_MASS_TOL
+        or abs(q_max - 1.0) > Q_MASS_TOL
+    ):
+        raise ValueError(
+            f"gate5b fail-closed: raw top-k sampler q mass must be within {Q_MASS_TOL} of 1.0 "
+            f"on valid response tokens (min={q_min}, max={q_max})"
+        )
 
 
 def mount_support_guarded_kl(
@@ -748,7 +857,8 @@ def mount_support_guarded_kl(
     loss_mode: str | None = None,
     sfc_beta_0: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Support/KL hook called by patched ``score_centering_ppo_loss``.
+    """Support/KL hook called by ``score_centering_ppo_loss`` from the fixed
+    verl repo ``D:\00_project\verl-asyncmcp-rl-pinned``.
 
     Parameters come exclusively from the typed
     ``policy_loss.rollout_correction`` block (mirrored by the runner):
@@ -772,6 +882,8 @@ def mount_support_guarded_kl(
             "gate5b fail-closed: actor loss_scale_factor missing; "
             "set actor_rollout_ref.actor.loss_scale_factor=512"
         )
+    if isinstance(actor_lsf, bool):
+        raise ValueError(f"gate5b fail-closed: invalid actor loss_scale_factor={actor_lsf!r}")
     try:
         actor_lsf_val = float(actor_lsf)
     except (TypeError, ValueError) as exc:
@@ -845,20 +957,29 @@ def mount_support_guarded_kl(
     if mode == "ppo_clip":
         zero_kl = float(0.0)
         try:
-            from verl.utils.logger.metric import Metric
-
-            if metric_aggregation is not None:
-                metrics["actor/gate5b_kl_loss"] = Metric(value=0.0, aggregation=metric_aggregation)
-                metrics["actor/gate5b_loss_mode"] = _make_loss_mode_metric(
-                    Metric, type(metric_aggregation), mode, metric_aggregation
-                )
+            from verl.utils.logger.metric import AggregationType, Metric
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                "gate5b fail-closed: mount_support_guarded_kl cannot import verl metric internals "
+                f"({type(exc).__name__}: {exc}); refusing to silently skip KL metric wiring"
+            ) from exc
+        if metric_aggregation is None:
+            if data is None:
+                metric_aggregation = AggregationType.MEAN
             else:
-                metrics["actor/gate5b_kl_loss"] = 0.0
-                metrics["actor/gate5b_loss_mode"] = mode
-        except Exception:  # noqa: BLE001
-            metrics["actor/gate5b_kl_loss"] = 0.0
-            metrics["actor/gate5b_loss_mode"] = mode
+                metric_aggregation = (
+                    AggregationType.SUM
+                    if (
+                        (data["dp_size"] if "dp_size" in data else 1) > 1
+                        or (data["batch_num_tokens"] if "batch_num_tokens" in data else None) is not None
+                        or (data["global_batch_size"] if "global_batch_size" in data else None) is not None
+                        or _cfg_get(actor_cfg, "loss_scale_factor", None) is not None
+                    )
+                    else AggregationType.MEAN
+                )
+        metrics["actor/gate5b_kl_loss"] = Metric(value=0.0, aggregation=metric_aggregation)
         metrics["actor/gate5b_kl_loss_zero"] = 1.0
+        metrics["actor/gate5b_loss_mode_ppo_clip"] = Metric(value=1.0, aggregation=AggregationType.MEAN)
         _emit_actor_metrics(
             mode=mode,
             model_output=m_out,
@@ -941,27 +1062,11 @@ def mount_support_guarded_kl(
         if not bool(torch.isfinite(log_support[response_mask]).all().item()):
             raise ValueError("gate5b fail-closed: sc_log_support_mass must be finite on valid response tokens")
 
-    global_batch_info = _cfg_get(config, "global_batch_info", None)
-    if not isinstance(global_batch_info, dict):
-        raise ValueError(
-            "gate5b fail-closed: config.global_batch_info missing; ppo_loss must populate "
-            "global_batch_info before the KL hook"
-        )
-    gbi_lsf = global_batch_info.get("loss_scale_factor", None)
-    if gbi_lsf is None:
-        raise ValueError(
-            "gate5b fail-closed: global_batch_info.loss_scale_factor missing; "
-            "KL/PG denominator mismatch"
-        )
-    try:
-        gbi_lsf_val = float(gbi_lsf)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"gate5b fail-closed: invalid global_batch_info.loss_scale_factor={gbi_lsf!r}") from exc
-    if abs(gbi_lsf_val - l_norm_val) > 1e-9:
-        raise ValueError(
-            "gate5b fail-closed: global_batch_info.loss_scale_factor="
-            f"{gbi_lsf_val} != actor loss_scale_factor={l_norm_val}"
-        )
+    _validate_runtime_topk_rows(data, response_mask, no_padding_2_padding)
+
+    global_batch_info = _validate_global_batch_info(
+        _cfg_get(config, "global_batch_info", None), l_norm_val
+    )
     loss_agg_mode = str(_cfg_get(actor_cfg, "loss_agg_mode", "") or "").strip()
     if loss_agg_mode != "seq-mean-token-sum-norm":
         raise ValueError(
@@ -1010,11 +1115,8 @@ def mount_support_guarded_kl(
         metrics["actor/gate5b_d_kl_rev_in"] = Metric(value=d_kl_mean, aggregation=metric_aggregation)
         metrics["actor/gate5b_d_kl_ps_q"] = Metric(value=d_kl_mean, aggregation=metric_aggregation)
         metrics["actor/gate5b_leak_barrier"] = Metric(value=leak_mean, aggregation=metric_aggregation)
-        metrics["actor/gate5b_l_norm"] = Metric(value=l_norm_val, aggregation=metric_aggregation)
-        metrics["actor/gate5b_loss_mode"] = _make_loss_mode_metric(
-            Metric, AggregationType, mode, metric_aggregation
-        )
-        metrics["actor/gate5b_loss_mode_rsc_tis"] = Metric(value=1.0, aggregation=metric_aggregation)
+        metrics["actor/gate5b_l_norm"] = Metric(value=l_norm_val, aggregation=AggregationType.MEAN)
+        metrics["actor/gate5b_loss_mode_rsc_tis"] = Metric(value=1.0, aggregation=AggregationType.MEAN)
         _emit_actor_metrics(
             mode=mode,
             model_output=m_out,
@@ -1071,13 +1173,10 @@ def mount_support_guarded_kl(
     metrics["actor/gate5b_d_kl_fwd_total"] = Metric(value=d_fwd_total_mean, aggregation=metric_aggregation)
     metrics["actor/gate5b_d_kl_q_ps"] = Metric(value=d_fwd_mean, aggregation=metric_aggregation)
     metrics["actor/gate5b_leak_barrier"] = Metric(value=leak_mean, aggregation=metric_aggregation)
-    metrics["actor/gate5b_sfc_beta_0"] = Metric(value=beta_0, aggregation=metric_aggregation)
-    metrics["actor/gate5b_sfc_beta_t"] = Metric(value=beta_t, aggregation=metric_aggregation)
-    metrics["actor/gate5b_l_norm"] = Metric(value=l_norm_val, aggregation=metric_aggregation)
-    metrics["actor/gate5b_loss_mode"] = _make_loss_mode_metric(
-        Metric, AggregationType, mode, metric_aggregation
-    )
-    metrics["actor/gate5b_loss_mode_sfc_kl"] = Metric(value=1.0, aggregation=metric_aggregation)
+    metrics["actor/gate5b_sfc_beta_0"] = Metric(value=beta_0, aggregation=AggregationType.MEAN)
+    metrics["actor/gate5b_sfc_beta_t"] = Metric(value=beta_t, aggregation=AggregationType.MEAN)
+    metrics["actor/gate5b_l_norm"] = Metric(value=l_norm_val, aggregation=AggregationType.MEAN)
+    metrics["actor/gate5b_loss_mode_sfc_kl"] = Metric(value=1.0, aggregation=AggregationType.MEAN)
     _emit_actor_metrics(
         mode=mode,
         model_output=m_out,
@@ -1094,41 +1193,4 @@ def mount_support_guarded_kl(
             "l_norm": l_norm_val,
         },
     )
-    return loss, metrics
-
-
-def score_centering_ppo_loss(
-    config: Any,
-    model_output: dict[str, Any] | None = None,
-    data: Any = None,
-    dp_group: Any = None,
-    student_logits: torch.Tensor | None = None,
-    student_topk_log_probs: torch.Tensor | None = None,
-    data_format: str = "thd",
-    **kwargs: Any,
-) -> Any:
-    """verl-compatible entry shim; real runtime delegates to verl internals."""
-    try:
-        from verl.trainer.ppo.score_centering import (
-            ppo_loss,
-            score_centering_logits_processor,
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(
-            "score_centering_ppo_loss requires the patched verl@9cd40aa runtime (verl not importable here)"
-        ) from exc
-    if student_logits is not None or student_topk_log_probs is not None:
-        return score_centering_logits_processor(
-            student_logits,
-            data,
-            config,
-            data_format,
-            student_topk_log_probs=student_topk_log_probs,
-            **kwargs,
-        )
-    loss, metrics = ppo_loss(config, model_output, data, dp_group)
-    if model_output is not None and not isinstance(model_output, dict):
-        model_output = dict(model_output)
-    if model_output:
-        loss, metrics = mount_support_guarded_kl(config, model_output, data, loss, metrics)
     return loss, metrics

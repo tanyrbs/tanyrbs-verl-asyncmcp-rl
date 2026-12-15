@@ -97,7 +97,7 @@
 - 优势：默认终局组中心化 `A_i = r_task_i - mean_group(r_task)` 广播到 `response_mask=1` token，observation token 为 0，零方差组丢弃，infra 轨迹剔除；`gvpo_taca` 可选（hard/exec/TACA 投影，`b_exec_enabled=false`，见 `DEC-006`）。
 - 奖励：Track A 官方 verifier `+1/-1`；Track B 合规拒答 `+0.5` 否则 `-1.0`；infra/verifier 错误走 `infra_5xx`/missing `r_task` → failure_keys；HTTP 500 应用层留训练；不按错误正文子串分类。
 - 边界：`boundary_gen.py` 仅消费 quarantine-clean 训练行，做 scenario/schema_sig/exact task/word 13-gram unseen 重叠 fail-closed；三类 `tool_missing/state_deficient/param_missing`；server/client 均按真实 schema 过滤/选择必需工具，track B 题面不改写为“拒答模板”。
-- RSC/Arm loss：`support_kl_in` 在 sampler support $S$（top-k=63 + rank-64 `-inf`，`processed_logprobs`）上以 fp32 计算 `D_KL(p^S||q)`、`D_KL(q||p^S)`、`log p_theta(S)`；TIS 权重只 clamp 权重、KL 不做 log-ratio clamp；Arm 2b `beta=0.01/lambda_leak=0.5`，Arm 2a `beta_0=0.08` 常数，Arm 1 走原生 `bypass_mode+ppo_clip` 零额外 KL。
+- RSC/Arm loss：`support_kl_in` 在 sampler support $S$（top-k=63 + rank-64 `-inf`，`processed_logprobs`）上以 fp32 计算 `D_KL(p^S||q)`、`D_KL(q||p^S)`、`log p_theta(S)`；TIS 权重只 clamp 权重、KL 不做 log-ratio clamp；Arm 2b `beta=0.01/lambda_leak=0.5`，Arm 2a `beta_0=0.08` 常数，Arm 1 走原生 `bypass_mode+ppo_clip` 零额外 KL；M6 后 standalone `compute_rsc_tis_loss` 与 pinned verl `agg_loss` 对齐为 `global_batch_size * l_norm` 分母（默认输入总行数 B，含全空行），runtime `mount_support_guarded_kl` 保持该分母不变并 fail-closed 校验 `global_batch_info` 四键与有效 token raw top-k 行契约；trainer 指标中 loss/诊断保持 SUM，常量 `l_norm`/`sfc_beta_*`/`loss_mode_*` flags 用 MEAN，字符串 `actor/gate5b_loss_mode` 仅保留在 `actor_metrics.jsonl` evidence。
 - 评测：AWM task-weighted `Avg@4 = sum(r_task)/sum(rows)`（当前 eval 为 0/1 二值口径，见 §1.5），80-env cluster ratio bootstrap（`B=10000`，另有 env-equal-weighted 诊断与 `paired_cluster_ratio_bootstrap` 实现）；BFCL 只报 20 类 raw accuracy。
 
 ---
@@ -110,6 +110,6 @@
   2. 已修（M2）：seed 单源（root seed 唯一根 + 未显式路径继承；`gate5b.seed_resolution` / manifest `key_params.seeds` 记录 `{value, source, inherited_from?}`；`--override seed` 与嵌套 override 生效）；
   3. 已修（M7a）：`AWMMCPAgentLoop` 每轮按剩余 response budget 注入/收敛 `max_tokens`，assistant merge 后预算耗尽不执行工具，generator 越界 fail-closed，`_truncate_response` 拒绝裁 mask1；真实 verl/GPU 未验证；
   4. 已修（M9a 代码）：Arm0 SFT assistant-only offset 契约整批 fail-closed、span 缺失/截断/无 label skip+计数+记录，不再回退全序列；真实 Qwen3 tokenizer、证据→Arm0 输入桥字段与模板对齐仍待 M9b/后续；
-  5. RSC standalone `compute_rsc_tis_loss` 的 `n_valid_sequences*512` 与修订版 verl `agg_loss` 的 `global_batch_size*512` 在 masked/filtered 序列下不同式；typed config/`global_batch_info`/TQ 布局基于真实 verl 运行未验证，待 M6（固定 verl 仓库已创建，真实 structured config 接受性仍待 GPU 验证）；
+  5. 已修（M6）：RSC standalone `compute_rsc_tis_loss` 统一为 `global_batch_size * l_norm` 语义并补齐全零 stats，runtime `mount_support_guarded_kl` 保持 pinned verl `agg_loss` 分母不变、补 `global_batch_info` 四键与有效 token raw top-k 行契约 fail-closed；typed config/`global_batch_info`/TQ 布局基于真实 verl 运行未验证（固定 verl 仓库 `D:\00_project\verl-asyncmcp-rl-pinned`，真实 structured config 接受性、vLLM rank-64 `-inf` 输出与 GPU 训练仍待 1-step 验证）；
   6. Arm 1 TIS 语义、评测 `r_task` 0/1 与训练 ±1/±0.5 的口径统一、BFCL staging/配置字段生效范围、prompt/token 预算最终值，待验收裁决及后续模块；`max_assistant_turns/max_parallel_calls` 的 base ↔ `configs/gate5b_agent_loop.yaml`/构造默认双源保留，待后续 config/loop 模块。
 - **版本规则**：后续主题性改动新建 `DESIGN_v3.md` 并保留 `DESIGN_v2.md`；历史文件不改写旧结论，只在头部保留指向当前版本的快照说明。
