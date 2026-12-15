@@ -10,7 +10,7 @@
 
 - 尚未启动任何训练 run（早期 Orca DS-1 worker 已搁置，未产生有效证据）。
 - 按 `DEC-004`，不再通过 custom orchestrator 启动 `Arm 2a`。
-- Gate 5b 0 GPU-h 工程收口 `M0b`–`M6` 已入库（含 M6 精确 `sc_d_kl_fwd_in = D_KL(q||p^S)`、`sfc_kl` fail-closed 去 `-log_support` 回退与 `LOCKED_L_NORM=512.0`；见 [FIX_AND_PLAN_DELTA_2026-12-15.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/FIX_AND_PLAN_DELTA_2026-12-15.md)），但尚无 GPU 训练/标定证据。
+- Gate 5b 0 GPU-h 工程收口 `M0b`–`M6` 已入库（含 M6 精确 `sc_d_kl_fwd_in = D_KL(q||p^S)`、`sfc_kl` fail-closed 去 `-log_support` 回退与 `LOCKED_L_NORM=512.0`；见 [FIX_AND_PLAN_DELTA_2026-12-15.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/gate5b_p0_2026-12-15.md)），但尚无 GPU 训练/标定证据。
 
 ---
 

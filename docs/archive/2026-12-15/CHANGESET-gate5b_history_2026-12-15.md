@@ -1,3 +1,5 @@
+> **[ARCHIVED 2026-12-15]** 历史变更集全量记录，已由现行 [docs/impl_notes/CHANGESET-gate5b.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/impl_notes/CHANGESET-gate5b.md) 取代；仅作历史追溯。
+
 # CHANGESET-gate5b
 
 > 由 DS 填写；Stage 2 Deliverables 2–7 + PLAN §7 裁决落盘。≤2 页、关键 hunk ≤200 行。

@@ -10,7 +10,7 @@
 
 - **`DEC-001` 已拍板**：全臂（`Arm 2b / 1 / 2a`）统一从轻度 `Arm 0 (SFT)` 起步，AutoDL 余量补 `Arm 0-RL (Zero-SFT)` 对照。
 - `arm0_sft_hermes` 尚未启动；`POOL-PROD-2000` 尚未冻结。
-- M4 已在 0 GPU-h 交付 Arm 0 Hermes SFT 数据构造器与 fail-closed 三硬门禁评估器（`src/gate5b/arm0_sft.py`、`configs/arm0_sft.yaml`、`scripts/build_arm0_sft_dataset.py`、`scripts/eval_arm0_gates.py`，本地单测通过；见 [FIX_AND_PLAN_DELTA_2026-12-15.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/FIX_AND_PLAN_DELTA_2026-12-15.md)），但尚无 GPU 训练/评测证据。
+- M4 已在 0 GPU-h 交付 Arm 0 Hermes SFT 数据构造器与 fail-closed 三硬门禁评估器（`src/gate5b/arm0_sft.py`、`configs/arm0_sft.yaml`、`scripts/build_arm0_sft_dataset.py`、`scripts/eval_arm0_gates.py`，本地单测通过；见 [FIX_AND_PLAN_DELTA_2026-12-15.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/gate5b_p0_2026-12-15.md)），但尚无 GPU 训练/评测证据。
 
 ---
 

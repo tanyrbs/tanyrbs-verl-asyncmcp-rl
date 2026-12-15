@@ -1,3 +1,5 @@
+> **[ARCHIVED 2026-12-15]** 历史工程收口记录，已由 [docs/audit/gate5b_p0_2026-12-15.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/audit/gate5b_p0_2026-12-15.md) 与现行总表取代；仅作历史追溯，不再作为现行状态入口。
+
 # FIX_AND_PLAN_DELTA_2026-12-15 — Gate 5b 工程收口完整修复与计划增量审计
 
 > Prepared by: **M7 Doc Curator（anti lane 审计整理）** | Date: 2026-12-15  
