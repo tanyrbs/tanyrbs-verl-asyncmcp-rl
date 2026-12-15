@@ -121,6 +121,7 @@ def load_repro_env_lock(lock_path: str | os.PathLike[str] | None = None) -> dict
 
     git_commits = data.get("git_commits", {})
     verl_commit = str(git_commits.get("verl_commit", "")).strip()
+    verl_repo_url = str(git_commits.get("verl_repo_url") or REPO_URLS["verl"]).strip()
     openenv_commit = str(git_commits.get("openenv_commit", "")).strip()
     if not verl_commit or not openenv_commit:
         raise ReproEnvError("environment.lock git_commits missing verl_commit/openenv_commit")
@@ -147,7 +148,7 @@ def load_repro_env_lock(lock_path: str | os.PathLike[str] | None = None) -> dict
                 exclude={"python", "cuda"},
                 vllm_from_lock=True,
             ),
-            "git_repo": {"name": "verl", "url": REPO_URLS["verl"], "commit": verl_commit},
+            "git_repo": {"name": "verl", "url": verl_repo_url, "commit": verl_commit},
         },
         "openenv": {
             "python": str(sections["openenv"]["python"]).strip(),
@@ -295,7 +296,7 @@ def render_install_commands(lock: Mapping[str, Any]) -> str:
         'VERL_DIR="${VERL_DIR:-$HOME/verl-pinned}"',
         'OPENENV_DIR="${OPENENV_DIR:-$HOME/OpenEnv-pinned}"',
         'WORK_ROOT="${WORK_ROOT:-$HOME/.venvs}"',
-        f'VERL_GIT_URL="${{VERL_GIT_URL:-{REPO_URLS["verl"]}}}"',
+        f'VERL_GIT_URL="${{VERL_GIT_URL:-{verl["git_repo"]["url"]}}}"',
         f'OPENENV_GIT_URL="${{OPENENV_GIT_URL:-{REPO_URLS["openenv"]}}}"',
         f"VERL_COMMIT={commits['verl']}",
         f"OPENENV_COMMIT={commits['openenv']}",
@@ -438,8 +439,9 @@ def ensure_verl_readonly(
 ) -> dict[str, Any]:
     lock_data = dict(lock) if lock is not None else load_repro_env_lock()
     commit = lock_data["git_commits"]["verl"]
+    verl_url = lock_data["profiles"]["verl"]["git_repo"]["url"]
     path = ensure_pinned_checkout(
-        dest, url=REPO_URLS["verl"], commit=commit, label="verl", repo_root=repo_root
+        dest, url=verl_url, commit=commit, label="verl", repo_root=repo_root
     )
     return {
         "ok": True,

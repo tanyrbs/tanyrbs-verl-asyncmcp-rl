@@ -1,5 +1,5 @@
-# AsyncMCP-RL Step 0 Frozen Baseline Lockfile
-# Generated: 2026-12-14 (Independent Verification Mode per docs/DS审查意见.md)
+# AsyncMCP-RL Frozen Baseline Lockfile
+# Updated: 2026-12-15 — pinned verl repo migration (baseline verl@9cd40aa + 5-file asyncmcp-rl hooks)
 
 [hardware_probe_colab]
 gpu = "NVIDIA L4"
@@ -12,16 +12,20 @@ ram_gib = 52.96
 dev_shm_gib = 25.54
 
 [git_commits]
-verl_commit = "9cd40aac10c2412ddb31fcc1728a14d0501e83a4"
-verl_summary = "9cd40aa [hardware, sglang, ci] feat: build and publish SGLang images for Ascend A5 on CANN 9.1.0 (#9175)"
+verl_repo_url = "https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git"
+verl_commit = "b253dad75584b59d22dac788a5a4295778d63259"
+verl_tag = "asyncmcp-rl-v1"
+verl_baseline_commit = "9cd40aac10c2412ddb31fcc1728a14d0501e83a4"
+verl_summary = "asyncmcp-rl verl snapshot: baseline 9cd40aa + 5-file plugin hooks (topk/support, RSC typed config, failure routing, advantage hook)"
 openenv_commit = "be4c71432b20570e2748c1c940ab942850a5ee60"
 openenv_summary = "be4c714 Record the sampler's top-k log-probabilities in the capture proxy (#1840)"
 
 [verl_file_hashes]
-"verl/trainer/ppo/score_centering.py" = { lines = 610, sha256 = "5dc264927a64e18fe6f17f7bc488bdedb692e89041ef834e9b42307dcccfb03b" }
-"verl/experimental/agent_loop/agent_loop.py" = { lines = 1415, sha256 = "8b41b26915012985da8396dfda18b0ea11eca5de041a833938f1c4fd3250145d" }
-"verl/experimental/agent_loop/tool_agent_loop.py" = { lines = 538, sha256 = "de2addcda98ee51c6aa4dcf9cde58030117ceb76bcdcbe8349b5cfb2bfd31679" }
-"verl/trainer/config/_generated_ppo_trainer.yaml" = { lines = 1059, sha256 = "25161fe46e3b76c66a7e06a40c0aaaf0838d55d9cc1088516405341504f9cc64" }
+"verl/trainer/ppo/score_centering.py" = { lines = 703, sha256 = "8aa9f2d2f405adb4de71513df76a7fe008d7d556a00c87cee88e3bc1322a65fc" }
+"verl/experimental/agent_loop/agent_loop.py" = { lines = 1411, sha256 = "6f46956cc9ed7752d98586539a6b70b33a454e97fa913b81ec759d30a201c1cf" }
+"verl/workers/config/rollout_correction.py" = { lines = 687, sha256 = "191a82bd0797756c99c146750d21fe938c36bd235cbb9562b7366f3ddf6c9708" }
+"verl/trainer/ppo/v1/trainer_base.py" = { lines = 2090, sha256 = "f560c11aa1f05f1da82f0aa82e4023d68cb5915476d861bca696d7a94d330af4" }
+"verl/trainer/ppo/v1/agent_loop_tq.py" = { lines = 330, sha256 = "61df1754985c39b3c12995ace6ba473c650d382d1c70818e62d581b4477c6f16" }
 
 [packages_verl_venv]
 python = "3.12.3"
