@@ -1,0 +1,140 @@
+"""Unified run manifest writing for gate5b runner."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from .runner_config import (
+    _RC_ALL_TYPED_FIELDS,
+    _RC_COMMON_MANIFEST_FIELDS,
+    _RC_TYPED_FIELDS_BY_LOSS_MODE,
+)
+from .runner_runtime import REPO_ROOT, load_yaml
+
+
+def _manifest_rollout_correction(cfg: dict[str, Any]) -> dict[str, Any]:
+    arr = cfg.get("actor_rollout_ref") or {}
+    actor = arr.get("actor") or {}
+    rc = (actor.get("policy_loss") or {}).get("rollout_correction") or {}
+    gate5b_cfg = cfg.get("gate5b") or {}
+    raw_mode = gate5b_cfg.get("loss_mode")
+    if raw_mode is None:
+        raw_mode = rc.get("gate5b_loss_mode")
+    mode = str(raw_mode).strip().lower() if raw_mode is not None else None
+    active_names = _RC_TYPED_FIELDS_BY_LOSS_MODE.get(mode, ()) if mode else ()
+    active_fields = {name: rc.get(name) for name in active_names}
+    inactive_fields = [name for name in _RC_ALL_TYPED_FIELDS if name not in active_names]
+    out: dict[str, Any] = {
+        "loss_mode": mode if mode is not None else raw_mode,
+        "active_fields": active_fields,
+        "inactive_fields": inactive_fields,
+    }
+    for name in _RC_COMMON_MANIFEST_FIELDS:
+        out[name] = rc.get(name)
+    return out
+
+
+def write_run_manifest(
+    run_dir: str | os.PathLike[str],
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+    config: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> Path:
+    """Write the single unified run manifest (config + SHAs + key params + logs)."""
+    import json
+
+    from .telemetry import collect_git_provenance, sha256_file
+
+    out = Path(run_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    resolved_cfg: dict[str, Any] = {}
+    cfg_sha = None
+    if config_path is not None:
+        p = Path(config_path)
+        if p.is_file():
+            cfg_sha = sha256_file(p)
+            try:
+                resolved_cfg = load_yaml(p)
+            except Exception:  # noqa: BLE001
+                resolved_cfg = {}
+    elif isinstance(config, dict):
+        resolved_cfg = dict(config)
+    data_sha: dict[str, Any] = {}
+    for key in ("train_files", "val_files"):
+        val = ((resolved_cfg.get("data") or {}).get(key)) if isinstance(resolved_cfg, dict) else None
+        values = val if isinstance(val, list) else [val]
+        for raw in values:
+            if not isinstance(raw, str) or not raw:
+                continue
+            p = Path(raw)
+            data_sha[raw] = sha256_file(p) if p.is_file() else None
+    prov = collect_git_provenance(REPO_ROOT)
+    key_params: dict[str, Any] = {}
+    if isinstance(resolved_cfg, dict):
+        arr = resolved_cfg.get("actor_rollout_ref") or {}
+        actor = arr.get("actor") or {}
+        model = arr.get("model") or {}
+        rollout = arr.get("rollout") or {}
+        trainer_cfg = resolved_cfg.get("trainer") or {}
+        gate5b_cfg = resolved_cfg.get("gate5b") or {}
+        reward_cfg = resolved_cfg.get("reward") or {}
+        reward_fn_cfg = (
+            reward_cfg.get("custom_reward_function")
+            if isinstance(reward_cfg.get("custom_reward_function"), dict)
+            else {}
+        )
+        seed_resolution = gate5b_cfg.get("seed_resolution")
+        init_model_resolution = gate5b_cfg.get("init_model_resolution")
+        key_params = {
+            "hardware": {
+                "nnodes": trainer_cfg.get("nnodes"),
+                "n_gpus_per_node": trainer_cfg.get("n_gpus_per_node"),
+                "trainer_mode": (trainer_cfg.get("v1") or {}).get("trainer_mode"),
+                "total_training_steps": trainer_cfg.get("total_training_steps"),
+            },
+            "model": model.get("path"),
+            "init_model": dict(init_model_resolution) if isinstance(init_model_resolution, dict) else {},
+            "seeds": dict(seed_resolution) if isinstance(seed_resolution, dict) else {},
+            "reward": {
+                "path": reward_fn_cfg.get("path"),
+                "name": reward_fn_cfg.get("name"),
+            },
+            "lora": {
+                "rank": model.get("lora_rank"),
+                "alpha": model.get("lora_alpha"),
+                "merge": (model.get("lora") or {}).get("merge"),
+            },
+            "loss_scale_factor": actor.get("loss_scale_factor"),
+            "loss_mode": gate5b_cfg.get("loss_mode"),
+            "advantage_mode": gate5b_cfg.get("advantage_mode"),
+            "rollout_correction": _manifest_rollout_correction(resolved_cfg),
+            "rollout_n": rollout.get("n"),
+            "batch": {
+                "train_batch_size": (resolved_cfg.get("data") or {}).get("train_batch_size"),
+                "ppo_mini_batch_size": actor.get("ppo_mini_batch_size"),
+            },
+        }
+    manifest = {
+        "schema_version": "run_manifest_v1",
+        "git_head": prov.get("git_head"),
+        "git_head_short": prov.get("git_head_short"),
+        "git_dirty": prov.get("git_dirty"),
+        "config_path": str(config_path) if config_path is not None else None,
+        "config_sha256": cfg_sha,
+        "config": resolved_cfg,
+        "data_sha256": data_sha,
+        "key_params": key_params,
+        "logs": {},
+    }
+    if extra:
+        manifest.update(extra)
+    manifest_path = out / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return manifest_path

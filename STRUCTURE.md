@@ -27,7 +27,9 @@
 │   ├── boundary_gen.py / pool_builder.py        # 数据池/边界构建
 │   ├── arm0_sft.py                              # RFT/STaR SFT 数据管线
 │   ├── stats.py / telemetry.py / evidence_collector.py
-│   ├── runner.py                                # 配置组合 + manifest + 数据导出/日志解析
+│   ├── runner.py                                # 兼容 re-export façade
+│   ├── runner_runtime.py / runner_config.py     # 运行时/路径 + recipe compose
+│   ├── runner_manifest.py / runner_pool_export.py # manifest + pool→verl JSONL 导出
 │   └── p0_contracts.py                          # 运行时校验/top-k/LoRA/shm 等
 └── scripts/
     ├── train_verl.py                            # 训练主入口
@@ -72,7 +74,6 @@
 ## 已知结构债（建议后续 v2 再做）
 
 - **`p0_contracts.py` 是 grab-bag**：包含 top-k、base64、LoRA、shm、pool 校验、error rate 等；可拆成 `runtime/` 或 `artifacts.py` + `pool_validation.py`。
-- **`runner.py` 过大**：配置组合、run manifest、pool→verl JSONL 导出、日志解析混在一起；可拆成 `config/`, `manifest.py`, `data_export.py`, `log_parse.py`。
 - **`awm_agent_loop.py` 较大**：CT merge/top-k accumulator 可拆独立模块，降低单文件复杂度。
 - **`evidence_collector` / `audit_tool_schema_lengths`** 名字仍偏审计；若后续不需要证据流水线，可进一步并入 `telemetry.py` 或删除。
 - **环境/脚本名**：`bootstrap_repro_env.py`、`validate_verl_patch.py` 保留是合理的工程工具；不再引入 gate 概念即可。

@@ -1,0 +1,484 @@
+"""Recipe loading, override resolution, rollout-correction projection, and verl config composition."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .runner_runtime import (
+    REPO_ROOT,
+    RunnerError,
+    build_runtime_env,
+    load_yaml,
+    resolve_model_path_info,
+)
+
+
+ALLOWED_DATA_FILE_SUFFIXES = (".jsonl", ".parquet")
+
+
+_SEED_PATHS: tuple[str, ...] = (
+    "seed",
+    "actor_rollout_ref.actor.fsdp_config.seed",
+    "actor_rollout_ref.actor.data_loader_seed",
+    "actor_rollout_ref.ref.fsdp_config.seed",
+    "critic.fsdp.seed",
+    "critic.data_loader_seed",
+    "reward.reward_model.rollout.seed",
+    "reward_model.rollout.seed",
+    "actor_rollout_ref.rollout.seed",
+    "data.seed",
+)
+
+
+_RC_FIELD_TO_GATE5B: dict[str, str] = {
+    "gate5b_loss_mode": "loss_mode",
+    "rsc_beta": "beta",
+    "rsc_lambda_leak": "lambda_leak",
+    "sfc_beta_0": "sfc_beta_0",
+}
+
+
+_RC_TYPED_FIELDS_BY_LOSS_MODE: dict[str, tuple[str, ...]] = {
+    "rsc_tis": ("gate5b_loss_mode", "rsc_beta", "rsc_lambda_leak"),
+    "sfc_kl": ("gate5b_loss_mode", "sfc_beta_0"),
+    "ppo_clip": ("gate5b_loss_mode",),
+}
+
+
+_RC_ALL_TYPED_FIELDS: tuple[str, ...] = (
+    "gate5b_loss_mode",
+    "rsc_beta",
+    "rsc_lambda_leak",
+    "sfc_beta_0",
+)
+
+
+_RC_COMMON_MANIFEST_FIELDS: tuple[str, ...] = (
+    "rollout_is",
+    "rollout_is_threshold",
+    "rollout_is_batch_normalize",
+    "loss_type",
+    "score_centering",
+)
+
+
+def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in (overlay or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_recipe_config(
+    *,
+    configs_dir: str | os.PathLike[str] | None = None,
+    hardware: str = "autodl_4x4090",
+    arm: str = "arm2b_rsc",
+) -> dict[str, Any]:
+    """Load layered recipe: base.yaml -> hardware/<hw>.yaml -> arms/<arm>.yaml."""
+    root = Path(configs_dir) if configs_dir is not None else REPO_ROOT / "configs"
+    base_path = root / "base.yaml"
+    if not base_path.is_file():
+        raise RunnerError(f"recipe base config missing: {base_path}")
+    merged = load_yaml(base_path)
+    hw_path = root / "hardware" / f"{hardware}.yaml"
+    if not hw_path.is_file():
+        raise RunnerError(f"unknown hardware overlay {hardware!r}: {hw_path}")
+    merged = deep_merge(merged, load_yaml(hw_path))
+    arm_path = root / "arms" / f"{arm}.yaml"
+    if not arm_path.is_file():
+        raise RunnerError(f"unknown arm overlay {arm!r}: {arm_path}")
+    merged = deep_merge(merged, load_yaml(arm_path))
+    return merged
+
+
+def _apply_overrides_plain(cfg: dict[str, Any], overrides: dict[str, Any]) -> None:
+    for dotted, value in overrides.items():
+        parts = dotted.split(".")
+        node = cfg
+        for part in parts[:-1]:
+            if not isinstance(node.get(part), dict):
+                node[part] = {}
+            node = node[part]
+        node[parts[-1]] = value
+
+
+def _explicit_lookup(mapping: Any, dotted: str) -> tuple[bool, Any]:
+    """Return (found, value) for an explicit dotted/nested key in a mapping."""
+    if not isinstance(mapping, dict):
+        return False, None
+    if dotted in mapping:
+        return True, mapping[dotted]
+    node: Any = mapping
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return False, None
+        node = node[part]
+    return True, node
+
+
+def _resolve_seed_resolution(
+    recipe: dict[str, Any], overrides: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Resolve seed values/sources from recipe layers, CLI overrides, and default.
+
+    Explicit config values only come from base/hardware/arm layers (``recipe``);
+    upstream ppo_trainer defaults are never treated as explicit config sources.
+    Unset dependent paths inherit the resolved root seed and record the root's
+    effective source plus ``inherited_from: "seed"``.
+    """
+    root_ov_found, root_ov = _explicit_lookup(overrides, "seed")
+    root_cfg_found, root_cfg = _explicit_lookup(recipe, "seed")
+    if root_ov_found and root_ov is not None:
+        root_value, root_source = root_ov, "cli override"
+    elif root_cfg_found and root_cfg is not None:
+        root_value, root_source = root_cfg, "config"
+    else:
+        root_value, root_source = 2026, "default"
+    resolution: dict[str, dict[str, Any]] = {}
+    for path in _SEED_PATHS:
+        if path == "seed":
+            resolution[path] = {"value": root_value, "source": root_source}
+            continue
+        ov_found, ov_value = _explicit_lookup(overrides, path)
+        cfg_found, cfg_value = _explicit_lookup(recipe, path)
+        if ov_found and ov_value is not None:
+            resolution[path] = {"value": ov_value, "source": "cli override"}
+        elif cfg_found and cfg_value is not None:
+            resolution[path] = {"value": cfg_value, "source": "config"}
+        else:
+            resolution[path] = {
+                "value": root_value,
+                "source": root_source,
+                "inherited_from": "seed",
+            }
+    return resolution
+
+
+def _is_local_model_path_shape(value: str) -> bool:
+    """Fixed local-shape rule from the M2 contract (absolute/drive/./../runs/)."""
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if text.startswith(("./", "../", "runs/")):
+        return True
+    if len(text) >= 3 and text[0].isalpha() and text[1] == ":" and text[2] in ("/", "\\"):
+        return True
+    return Path(text).expanduser().is_absolute()
+
+
+def _local_model_dir_exists(value: str) -> bool:
+    try:
+        return Path(value).expanduser().is_dir()
+    except OSError:
+        return False
+
+
+def _resolve_init_model_resolution(
+    merged: dict[str, Any],
+    overrides: dict[str, Any],
+    model_path_arg: str | None,
+) -> dict[str, Any]:
+    """Resolve initialization model path/priority: CLI > config > base default.
+
+    CLI explicit covers both ``--model-path`` (``model_path_arg``) and
+    ``--override actor_rollout_ref.model.path=...``; conflicting non-empty
+    values fail closed. ``gate5b.init_model_path`` local-shaped values must be
+    an existing directory at compose time, while CLI explicit paths retain the
+    existing lenient behavior.
+    """
+    cli_arg = str(model_path_arg).strip() if model_path_arg not in (None, "") else None
+    ov_found, ov_value = _explicit_lookup(overrides, "actor_rollout_ref.model.path")
+    cli_override = (
+        str(ov_value).strip()
+        if ov_found and ov_value is not None and str(ov_value).strip() != ""
+        else None
+    )
+    if cli_arg is not None and cli_override is not None and cli_arg != cli_override:
+        raise RunnerError(
+            "conflicting explicit model paths: --model-path="
+            f"{cli_arg!r} vs --override actor_rollout_ref.model.path={cli_override!r}"
+        )
+    cli_path = cli_arg or cli_override
+    if cli_path is not None:
+        if cli_arg is not None and cli_override is not None:
+            detail = "--model-path + --override actor_rollout_ref.model.path"
+        elif cli_arg is not None:
+            detail = "--model-path"
+        else:
+            detail = "--override actor_rollout_ref.model.path"
+        is_local = _is_local_model_path_shape(cli_path)
+        return {
+            "path": cli_path,
+            "source": "cli",
+            "detail": detail,
+            "is_local": bool(is_local),
+            "exists": bool(_local_model_dir_exists(cli_path)) if is_local else False,
+        }
+
+    gate5b_cfg = merged.get("gate5b") if isinstance(merged.get("gate5b"), dict) else {}
+    raw_cfg = gate5b_cfg.get("init_model_path")
+    if isinstance(raw_cfg, str) and raw_cfg.strip():
+        raw = raw_cfg.strip()
+        if _is_local_model_path_shape(raw):
+            raw_path = Path(raw).expanduser()
+            resolved = raw_path.resolve() if raw_path.is_absolute() else (REPO_ROOT / raw_path).resolve()
+            if not resolved.is_dir():
+                raise RunnerError(
+                    "gate5b.init_model_path local path does not exist or is not a directory: "
+                    f"{raw} -> {resolved}; 请先跑 Arm0 SFT 或显式 --model-path"
+                )
+            return {
+                "path": str(resolved),
+                "source": "config",
+                "detail": "gate5b.init_model_path",
+                "is_local": True,
+                "exists": True,
+            }
+        return {
+            "path": raw,
+            "source": "config",
+            "detail": "gate5b.init_model_path",
+            "is_local": False,
+            "exists": False,
+        }
+
+    model_info = resolve_model_path_info(None)
+    path = str(model_info["model_path"])
+    is_local = _is_local_model_path_shape(path) or bool(model_info.get("model_path_is_local", False))
+    return {
+        "path": path,
+        "source": "base",
+        "detail": f"base default ({model_info.get('model_path_source', 'unknown')})",
+        "is_local": bool(is_local),
+        "exists": bool(_local_model_dir_exists(path)) if is_local else False,
+    }
+
+
+def _mirror_rollout_correction(cfg: dict[str, Any]) -> None:
+    """Project only loss_mode-active RSC/SFC fields and mirror to algorithm scope.
+
+    Root ``gate5b`` remains the single source; inactive typed fields are removed
+    from the actor rollout_correction block and never mirrored. TIS cap has one
+    source: ``rollout_correction.rollout_is_threshold`` (``gate5b.tis_cap`` is
+    rejected if it conflicts).
+    """
+    actor = cfg.get("actor_rollout_ref", {}).get("actor", {})
+    policy_loss = actor.get("policy_loss", {}) if isinstance(actor, dict) else {}
+    rc = policy_loss.get("rollout_correction") if isinstance(policy_loss, dict) else None
+    if not isinstance(rc, dict):
+        raise RunnerError(
+            "composed config missing actor_rollout_ref.actor.policy_loss.rollout_correction; "
+            "cannot project RSC/Arm settings"
+        )
+    gate5b_cfg = cfg.get("gate5b")
+    if not isinstance(gate5b_cfg, dict):
+        raise RunnerError("composed config missing root gate5b mapping; cannot project RSC settings")
+    raw_mode = gate5b_cfg.get("loss_mode")
+    if raw_mode is None or str(raw_mode).strip() == "":
+        raise RunnerError("composed gate5b.loss_mode missing; cannot project RSC/Arm settings")
+    mode = str(raw_mode).strip().lower()
+    if mode not in _RC_TYPED_FIELDS_BY_LOSS_MODE:
+        raise RunnerError(
+            f"unsupported gate5b.loss_mode={raw_mode!r}; expected one of "
+            f"{sorted(_RC_TYPED_FIELDS_BY_LOSS_MODE)}"
+        )
+    active_fields = _RC_TYPED_FIELDS_BY_LOSS_MODE[mode]
+    for field in _RC_ALL_TYPED_FIELDS:
+        rc.pop(field, None)
+    for rc_field in active_fields:
+        gate5b_field = _RC_FIELD_TO_GATE5B[rc_field]
+        if gate5b_field not in gate5b_cfg or gate5b_cfg.get(gate5b_field) is None:
+            raise RunnerError(
+                f"composed gate5b.{gate5b_field} missing for loss_mode={mode}; cannot project "
+                f"to rollout_correction.{rc_field}"
+            )
+        rc[rc_field] = mode if rc_field == "gate5b_loss_mode" else gate5b_cfg[gate5b_field]
+    if "tis_cap" in gate5b_cfg and gate5b_cfg.get("tis_cap") is not None:
+        threshold = rc.get("rollout_is_threshold")
+        if threshold is None or isinstance(threshold, bool):
+            raise RunnerError(
+                "gate5b.tis_cap requires rollout_correction.rollout_is_threshold numeric value"
+            )
+        try:
+            same = abs(float(threshold) - float(gate5b_cfg["tis_cap"])) <= 1e-12
+        except (TypeError, ValueError):
+            same = False
+        if not same:
+            raise RunnerError(
+                "gate5b.tis_cap conflicts with rollout_correction.rollout_is_threshold "
+                f"({gate5b_cfg['tis_cap']!r} != {threshold!r}); keep only rollout_is_threshold"
+            )
+    cfg.setdefault("algorithm", {})["rollout_correction"] = dict(rc)
+
+
+def _resolve_existing_repo_path(value: Any, key: str) -> str:
+    raw = str(value)
+    p = Path(raw)
+    if not p.is_absolute():
+        p = REPO_ROOT / p
+    resolved = p.resolve()
+    if not resolved.exists():
+        raise RunnerError(f"{key} path does not exist: {raw} -> {resolved}")
+    return str(resolved)
+
+
+def validate_data_file_paths(
+    config: dict[str, Any],
+    *,
+    require_exists: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed check that ``data.{train_files,val_files}`` are real JSONL/parquet.
+
+    Raw frozen ``.csv`` files must never be fed directly to verl; runners must
+    convert them to prompt JSONL first (or use a pre-built pool JSONL) and keep
+    the source frozen CSV SHA256 in meta.  Missing local files are rejected at
+    compose time instead of failing later inside Ray workers.
+    """
+    data = config.get("data")
+    if not isinstance(data, dict):
+        raise RunnerError("gate5b fail-closed: composed config missing data mapping")
+    validated: dict[str, Any] = {}
+    for key in ("train_files", "val_files"):
+        if key not in data:
+            raise RunnerError(f"gate5b fail-closed: data.{key} missing from composed config")
+        raw = data[key]
+        values = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+        if not values:
+            raise RunnerError(f"gate5b fail-closed: data.{key} is empty")
+        resolved_values: list[str] = []
+        for val in values:
+            if not isinstance(val, (str, os.PathLike)):
+                raise RunnerError(
+                    f"gate5b fail-closed: data.{key} entries must be path strings, got {type(val).__name__}"
+                )
+            path_str = str(val).strip()
+            if not path_str:
+                raise RunnerError(f"gate5b fail-closed: data.{key} contains empty path")
+            suffix = Path(path_str).suffix.lower()
+            if suffix == ".csv":
+                raise RunnerError(
+                    f"gate5b fail-closed: raw .csv path forbidden in data.{key}: {path_str}; "
+                    "convert to prompt JSONL first or use a pre-built pool JSONL/parquet "
+                    "(never feed raw CSV directly to verl)"
+                )
+            if suffix not in ALLOWED_DATA_FILE_SUFFIXES:
+                raise RunnerError(
+                    f"gate5b fail-closed: data.{key} path must end with one of "
+                    f"{ALLOWED_DATA_FILE_SUFFIXES}, got {path_str}"
+                )
+            p = Path(path_str)
+            if not p.is_absolute():
+                p = REPO_ROOT / p
+            resolved = p.resolve()
+            if require_exists and not resolved.is_file():
+                raise RunnerError(
+                    f"gate5b fail-closed: data.{key} file does not exist: {path_str} -> {resolved}"
+                )
+            resolved_values.append(str(resolved))
+        validated[key] = resolved_values[0] if not isinstance(raw, (list, tuple)) else resolved_values
+    return validated
+
+
+def compose_verl_config(
+    verl_dir: Path,
+    out_dir: str | os.PathLike[str],
+    overrides: dict[str, Any] | None = None,
+    *,
+    hardware: str = "autodl_4x4090",
+    arm: str = "arm2b_rsc",
+    config_name: str = "composed_config",
+    model_path: str | None = None,
+    max_gpus: int | None = None,
+    configs_dir: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Compose verl ppo_trainer.yaml + layered recipe via OmegaConf.
+
+    Layers: verl base <- configs/base.yaml <- hardware/<hardware>.yaml
+    <- arms/<arm>.yaml <- explicit dotted overrides.  Resolves OmegaConf
+    interpolations exactly once after all layers are merged, mirrors the
+    single rollout_correction source into algorithm scope, validates topology
+    and JSONL/parquet data paths, and writes the resolved config.
+    """
+    config_root = verl_dir / "verl" / "trainer" / "config"
+    if not (config_root / "ppo_trainer.yaml").exists():
+        raise RunnerError(f"verl config dir not found: {config_root}")
+    try:
+        from hydra import compose, initialize_config_dir
+        from omegaconf import OmegaConf
+    except Exception as exc:  # noqa: BLE001
+        raise RunnerError(f"hydra/omegaconf unavailable: {exc}") from exc
+    with initialize_config_dir(version_base=None, config_dir=str(config_root)):
+        base_cfg = compose(config_name="ppo_trainer", overrides=[])
+    # Keep interpolations unresolved until every recipe layer/override is merged.
+    plain = OmegaConf.to_container(base_cfg, resolve=False)
+    if not isinstance(plain, dict):
+        raise RunnerError("composed verl config is not a mapping")
+    recipe = load_recipe_config(configs_dir=configs_dir, hardware=hardware, arm=arm)
+    merged = deep_merge(plain, recipe)
+    overrides_dict = dict(overrides or {})
+    _apply_overrides_plain(merged, overrides_dict)
+    seed_resolution = _resolve_seed_resolution(recipe, overrides_dict)
+    for seed_path, entry in seed_resolution.items():
+        _apply_overrides_plain(merged, {seed_path: entry["value"]})
+    init_model_resolution = _resolve_init_model_resolution(merged, overrides_dict, model_path)
+    _apply_overrides_plain(merged, {"actor_rollout_ref.model.path": init_model_resolution["path"]})
+    gate5b_meta = merged.get("gate5b")
+    if not isinstance(gate5b_meta, dict):
+        raise RunnerError("composed config missing root gate5b mapping; cannot record resolutions")
+    gate5b_meta["seed_resolution"] = seed_resolution
+    gate5b_meta["init_model_resolution"] = init_model_resolution
+    _mirror_rollout_correction(merged)
+    merged_oc = OmegaConf.create(merged)
+    resolved = OmegaConf.to_container(merged_oc, resolve=True)
+    if not isinstance(resolved, dict):
+        raise RunnerError("resolved verl config is not a mapping")
+    from .p0_contracts import Gate5bContractError, validate_gate5b_topology
+
+    try:
+        validate_gate5b_topology(resolved, context=f"{hardware}/{arm}", max_gpus=max_gpus)
+    except Gate5bContractError as exc:
+        raise RunnerError(str(exc)) from exc
+    validated_paths = validate_data_file_paths(resolved)
+    if isinstance(resolved.get("data"), dict):
+        resolved["data"].update(validated_paths)
+    # DEC-010: Ray workers may run with cwd != repo_root; force absolute paths
+    # for reward and agent loop config modules.
+    reward_cfg = resolved.get("reward") if isinstance(resolved.get("reward"), dict) else {}
+    reward_fn_cfg = (
+        reward_cfg.get("custom_reward_function")
+        if isinstance(reward_cfg.get("custom_reward_function"), dict)
+        else {}
+    )
+    if not isinstance(reward_fn_cfg.get("path"), str) or not reward_fn_cfg.get("path").strip():
+        raise RunnerError("composed config missing reward.custom_reward_function.path")
+    for dotted in (
+        "reward.custom_reward_function.path",
+        "actor_rollout_ref.rollout.agent.agent_loop_config_path",
+    ):
+        node: Any = resolved
+        parts = dotted.split(".")
+        for part in parts[:-1]:
+            node = node.get(part) if isinstance(node, dict) else None
+        if isinstance(node, dict) and node.get(parts[-1]) not in (None, ""):
+            node[parts[-1]] = _resolve_existing_repo_path(node[parts[-1]], dotted)
+    evidence_dir = (Path(out_dir).resolve() / "_runtime_evidence")
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    env_vars = build_runtime_env(verl_dir, evidence_dir=evidence_dir)
+    ray_cfg = resolved.setdefault("ray_kwargs", {}).setdefault("ray_init", {})
+    runtime_env = ray_cfg.setdefault("runtime_env", {})
+    existing_env = dict(runtime_env.get("env_vars", {}) or {})
+    existing_env.update(env_vars)
+    runtime_env["env_vars"] = existing_env
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{config_name}.yaml"
+    out_path.write_text(yaml.safe_dump(resolved, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return out_path
