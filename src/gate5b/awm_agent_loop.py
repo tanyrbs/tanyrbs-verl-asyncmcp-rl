@@ -425,6 +425,38 @@ class AWMMCPAgentLoop(_Base):
             res = await res
         return res
 
+    @staticmethod
+    def _sampling_params_with_budget(
+        sampling_params: dict[str, Any], remaining: int
+    ) -> dict[str, Any]:
+        """Return a per-call sampling-params copy capped to the remaining budget.
+
+        The worker may share one sampling_params dict across concurrent sessions;
+        never mutate it. Prefer an existing max_tokens key, then max_new_tokens,
+        otherwise add max_tokens, and cap a positive existing limit with remaining.
+        """
+        remaining_i = int(remaining)
+        if remaining_i <= 0:
+            raise ValueError(f"remaining response budget must be positive, got {remaining!r}")
+        call_params = dict(sampling_params or {})
+        if "max_tokens" in call_params:
+            limit_key = "max_tokens"
+        elif "max_new_tokens" in call_params:
+            limit_key = "max_new_tokens"
+        else:
+            limit_key = "max_tokens"
+        raw_existing = call_params.get(limit_key)
+        existing: int | None = None
+        if raw_existing is not None and not isinstance(raw_existing, bool):
+            try:
+                parsed = int(raw_existing)
+                if parsed > 0:
+                    existing = parsed
+            except (TypeError, ValueError):
+                existing = None
+        call_params[limit_key] = remaining_i if existing is None else min(existing, remaining_i)
+        return call_params
+
     def _normalize_generation(self, res: Any) -> dict[str, Any]:
         if isinstance(res, dict):
             token_ids = list(res.get("token_ids") or [])
@@ -637,8 +669,19 @@ class AWMMCPAgentLoop(_Base):
     # Trajectory assembly
     # ------------------------------------------------------------------
     def _truncate_response(self, limit: int) -> None:
-        if limit <= 0 or len(self._response_mask) <= limit:
+        if len(self._response_mask) <= limit:
             return
+        if limit <= 0:
+            raise RuntimeError(
+                "gate5b fail-closed: invalid response truncation limit="
+                f"{limit} with response length={len(self._response_mask)}"
+            )
+        dropped_mask = self._response_mask[limit:]
+        if any(int(bit) != 0 for bit in dropped_mask):
+            raise RuntimeError(
+                "gate5b fail-closed: refusing to truncate assistant response tokens "
+                f"(response_length limit={limit}, response length={len(self._response_mask)})"
+            )
         self._response_ids = self._response_ids[:limit]
         self._response_mask = self._response_mask[:limit]
         self._response_logprobs = (self._response_logprobs + [0.0] * limit)[:limit]
@@ -660,6 +703,7 @@ class AWMMCPAgentLoop(_Base):
                 )
             )
         self._turns = clipped_turns
+        self._assert_metadata_aligned("truncate_response")
 
     async def _run_loop(self, sampling_params: dict[str, Any], priority: int, kwargs: dict[str, Any]) -> Any:
         extra_info = dict(kwargs.get("extra_info") or {})
@@ -837,16 +881,19 @@ class AWMMCPAgentLoop(_Base):
                 )
             rendered_prompt_preview = rendered_prompt_text[:1000]
             runtime_token_ids = list(prompt_ids)
+            response_budget = int(self.response_length)
 
             if not infra_flag:
                 for turn_idx in range(self.max_assistant_turns):
-                    if len(self._response_mask) >= self.response_length:
+                    remaining = response_budget - len(self._response_mask)
+                    if remaining <= 0:
                         break
                     request_id = f"gate5b-{prompt_id}-{traj_id}-{turn_idx}-{uuid4().hex[:8]}"
+                    call_sampling_params = self._sampling_params_with_budget(sampling_params, remaining)
                     gen_res = await self._call_generator(
                         request_id=request_id,
                         prompt_ids=runtime_token_ids,
-                        sampling_params=sampling_params,
+                        sampling_params=call_sampling_params,
                         priority=priority,
                     )
                     norm = self._normalize_generation(gen_res)
@@ -872,6 +919,12 @@ class AWMMCPAgentLoop(_Base):
                         )
                     token_ids = norm["token_ids"]
                     text = norm["text"]
+                    if len(token_ids) > remaining:
+                        raise RuntimeError(
+                            "gate5b fail-closed: generator returned "
+                            f"{len(token_ids)} tokens exceeding remaining response budget {remaining} "
+                            f"(response_length={response_budget})"
+                        )
                     if not token_ids:
                         if text:
                             messages.append({"role": "assistant", "content": text})
@@ -915,6 +968,11 @@ class AWMMCPAgentLoop(_Base):
                         else:
                             self._response_logprobs.extend([0.0] * len(token_ids))
                     new_len = len(self._response_mask)
+                    if new_len > response_budget:
+                        raise RuntimeError(
+                            "gate5b fail-closed: assistant merge exceeded response budget "
+                            f"({new_len} > {response_budget})"
+                        )
                     if new_len < base_len:
                         raise RuntimeError(
                             "gate5b fail-closed: assistant merge shrank response below surviving prefix "
@@ -938,13 +996,11 @@ class AWMMCPAgentLoop(_Base):
                     self._append_topk_for_slice(self._response_mask[base_len:new_len], gen_rows)
                     self._assert_metadata_aligned("ct_merge_assistant_token")
 
+                    budget_exhausted = new_len >= response_budget
                     calls, parse_errors = parse_hermes_tool_calls(text)
                     selected = calls[: self.max_parallel_calls] if self.max_parallel_calls > 0 else calls
-                    turn_records: list[ToolCallRecord] = []
+                    assistant_msg: dict[str, Any] | None = None
                     if selected:
-                        for pos in range(assistant_start, assistant_end):
-                            if self._response_mask[pos] == 1:
-                                self._response_tool_token_mask[pos] = 1
                         tool_calls_json: list[dict[str, Any]] = []
                         for j, (name, args) in enumerate(selected):
                             cid = f"call_{turn_idx}_{j}"
@@ -958,13 +1014,50 @@ class AWMMCPAgentLoop(_Base):
                                     },
                                 }
                             )
-                        assistant_msg: dict[str, Any] = {
+                        assistant_msg = {
                             "role": "assistant",
                             # Keep content free of raw <tool_call> tags: structured
                             # tool_calls carry the call; Qwen3's template renders them.
                             "content": clean_assistant_content(text),
                             "tool_calls": tool_calls_json,
                         }
+                    if budget_exhausted:
+                        if selected:
+                            # Budget is exhausted after assistant merge: keep assistant tokens
+                            # and message evidence, but do not execute tools or merge observations.
+                            # No complete final answer exists within budget (task failure, not infra).
+                            messages.append(assistant_msg)
+                            self._turns.append(
+                                TurnSpan(
+                                    turn_idx=turn_idx,
+                                    start_tok=assistant_start,
+                                    end_tok=assistant_end,
+                                    is_tool_turn=False,
+                                    tool_records=[],
+                                )
+                            )
+                            final_text = ""
+                        else:
+                            self._turns.append(
+                                TurnSpan(
+                                    turn_idx=turn_idx,
+                                    start_tok=assistant_start,
+                                    end_tok=assistant_end,
+                                    is_tool_turn=False,
+                                    tool_records=[],
+                                )
+                            )
+                            if text:
+                                messages.append(
+                                    {"role": "assistant", "content": clean_assistant_content(text) or text}
+                                )
+                            final_text = text
+                        break
+                    turn_records: list[ToolCallRecord] = []
+                    if selected:
+                        for pos in range(assistant_start, assistant_end):
+                            if self._response_mask[pos] == 1:
+                                self._response_tool_token_mask[pos] = 1
                         messages.append(assistant_msg)
                         # Continuous Token must only append newly appended context
                         # (tool messages) after the generated assistant tokens that
@@ -1089,7 +1182,8 @@ class AWMMCPAgentLoop(_Base):
                     final_text = text
                     break
 
-            self._truncate_response(self.response_length)
+            self._truncate_response(response_budget)
+            self._assert_metadata_aligned("pre_verify")
             verifier_mode = "code"
             verifier_spec = extra_info.get("verifier_spec")
             if isinstance(verifier_spec, dict) and verifier_spec.get("verifier_mode"):
