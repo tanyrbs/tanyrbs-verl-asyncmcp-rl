@@ -2,12 +2,14 @@
 
 > 日期：2026-12-15  
 > 范围：当前清理后的 verl 主线 + RSC RL 工程实现；不包含已删除的 gate/Stage/测试/旧文档。
+> 当前设计 / 实验矩阵 / 配置与验证口径见 [DESIGN_v2.md](DESIGN_v2.md)；本文件只描述目录结构与结构评估。
 
 ## 当前结构
 
 ```text
 .
-├── PROTOCOL.md / DESIGN_v1.md / SFT_RL_DESIGN_v1.md / DECISIONS.md
+├── PROTOCOL.md / DESIGN_v2.md / DECISIONS.md
+├── DESIGN_v1.md / SFT_RL_DESIGN_v1.md（历史快照）
 ├── README.md / HANDOFF.md / AGENTS.md / OWNERS.md
 ├── environment.lock
 ├── configs/
@@ -19,7 +21,7 @@
 ├── patches/verl_9cd40aa_gate5b.patch
 ├── src/gate5b/
 │   ├── awm_agent_loop.py / awm_prompt.py        # 多轮 agent loop + 共享 prompt/schema
-│   ├── env_adapter.py / awm_env_server.py       # OpenEnv/AWM 客户端与服务端
+│   ├── env_adapter.py                           # OpenEnv/AWM 客户端与 official_env 适配
 │   ├── reward.py / gvpo_taca.py                 # 确定性奖励 + 优势
 │   ├── rsc_tis.py / register.py                 # RSC/Arm loss hook + verl 注册
 │   ├── boundary_gen.py / pool_builder.py        # 数据池/边界构建
@@ -40,10 +42,10 @@
 
 整体**合理**，适合“verl 插件式研究工程”，而不是把 verl fork 成另一个训练框架：
 
-- 训练/评测/数据/SFT 四条链路职责清晰，脚本是薄入口，核心逻辑在 `src/gate5b`。
+- 训练/评测/数据/SFT 四条链路入口清晰，核心逻辑主要在 `src/gate5b`（`awm_env_server` / eval 等脚本仍较厚，列入结构债）。
 - 配置分层与 verl 的 recipe 思路一致：`base + hardware + arm + eval`，运行时 OmegaConf 组合，超参不进入静态合同。
 - 算法与工程解耦：`rsc_tis.py` 只做 loss 数学和 fail-closed hook；`register.py` 只做 verl 注册/优势桥；agent loop/prompt/reward 各自独立。
-- 评测入口统一：AWM-Unseen 与 BFCL 都读取 `configs/eval/*`，训练与评测共享 `awm_prompt` 的 schema/message 约定。
+- 评测入口统一位于 `scripts/eval_*` 并加载 `configs/eval/*`；训练与 AWM 评测共享 `awm_prompt` 的 schema/message 约定（AWM/BFCL 当前实际生效字段范围见 `DESIGN_v2.md` §1.6）。
 - 证据链集中：`runs/<run_id>/manifest.json` 记录 resolved config、git SHA、数据 SHA256、关键参数与日志。
 
 ## 与优秀实现的对照
@@ -78,4 +80,4 @@
 
 ## 结论
 
-当前结构对“verl 主线 + RSC 研究算法”是合理的：配置、算法、环境、数据、评测边界清楚，关键数学与归一化有 fail-closed 保护，且没有旧 orchestrator/门禁/并行实现。最大的结构性问题是历史 `gate5b` 命名和两个超大模块；这属于可渐进整理的技术债，不影响当前主线的正确性。
+当前结构对“verl 主线 + RSC 研究算法”是合理的：配置、算法、环境、数据、评测边界清楚，关键数学与归一化有 fail-closed 保护，且没有旧 orchestrator/门禁/并行实现。最大的结构性问题是历史 `gate5b` 命名和两个超大模块；这属于可渐进整理的技术债。真实 `verl@9cd40aa` / GPU 正确性未在本文件验证，当前未验证边界与已知待修项见 `DESIGN_v2.md` §5。

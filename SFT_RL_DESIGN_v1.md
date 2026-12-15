@@ -1,5 +1,6 @@
 # SFT / RL 数据与工程实现记录 v1
 
+> **历史快照（冻结）**：本文件保留 v1 原始记录，不再作为当前设计 / 实验矩阵依据；当前口径见 [DESIGN_v2.md](DESIGN_v2.md)。
 > 版本：**v1**（2026-12-15）  
 > 范围：SFT/RL 数据切分核心思路、当前 `verl` 主线的工程实现、对外部调研结论的采纳与纠偏  
 > 依据：[PROTOCOL.md](PROTOCOL.md)、[DESIGN_v1.md](DESIGN_v1.md)、[DECISIONS.md](DECISIONS.md)；外部调研 `D:\01_kownledge\Obsidian\00_收件箱\sft与rl.md`  

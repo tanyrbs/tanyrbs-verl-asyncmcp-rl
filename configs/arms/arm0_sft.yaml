@@ -25,8 +25,3 @@ trainer:
   output_dir: runs/arm0_sft/model
   gradient_checkpointing: true
   assistant_only_loss: true
-
-gates:
-  min_entropy_nats: 0.12
-  max_bfcl_drop_pp: 1.5
-  max_solvable_false_refusal_rate: 0.02

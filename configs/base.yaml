@@ -18,8 +18,9 @@ actor_rollout_ref:
     ppo_max_token_len_per_gpu: 16384
     use_rollout_log_probs: true
     loss_agg_mode: seq-mean-token-sum-norm
-    # verl native loss normalizer: seq-mean-token-sum-norm divides PG and KL
-    # token sums by this constant (512), eliminating padded microbatch length bias.
+    # verl native loss normalizer: seq-mean-token-sum-norm divides per-sequence
+    # token sums by global_batch_size * loss_scale_factor (512) in verl agg_loss;
+    # PG and KL share the same global_batch_info denominator.
     loss_scale_factor: 512
     ppo_epochs: 1
     use_kl_loss: false
