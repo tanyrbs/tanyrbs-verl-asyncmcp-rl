@@ -71,12 +71,35 @@
 
 ## 已知结构债（建议后续 v2 再做）
 
-- **`gate5b` 命名仍是历史遗留**：包名、config 根键、patch 名和部分指标前缀还带 gate5b；建议后续统一改成 `amcp_rl` / `rl`，一次性更新 patch import 与 config/manifest key。
 - **`p0_contracts.py` 是 grab-bag**：包含 top-k、base64、LoRA、shm、pool 校验、error rate 等；可拆成 `runtime/` 或 `artifacts.py` + `pool_validation.py`。
 - **`runner.py` 过大**：配置组合、run manifest、pool→verl JSONL 导出、日志解析混在一起；可拆成 `config/`, `manifest.py`, `data_export.py`, `log_parse.py`。
 - **`awm_agent_loop.py` 较大**：CT merge/top-k accumulator 可拆独立模块，降低单文件复杂度。
 - **`evidence_collector` / `audit_tool_schema_lengths`** 名字仍偏审计；若后续不需要证据流水线，可进一步并入 `telemetry.py` 或删除。
 - **环境/脚本名**：`bootstrap_repro_env.py`、`validate_verl_patch.py` 保留是合理的工程工具；不再引入 gate 概念即可。
+
+## 命名映射与迁移边界（M3 方案）
+
+目标品牌：包 `asyncmcp_rl` / distribution `asyncmcp-rl`（与 `AsyncMCP-RL-v2` 一致）；本模块只记录映射，不执行重命名、不建 alias。
+
+| 类别 | 旧名 | 目标 / 处理 |
+| :--- | :--- | :--- |
+| 包与项目 | `src/gate5b/`、`pyproject.toml` `gate5b`/`gate5b*` | `src/asyncmcp_rl/`、`asyncmcp-rl`/`asyncmcp_rl*` |
+| 导入与入口 | `from gate5b...`、`_target_: gate5b.awm_agent_loop.AWMMCPAgentLoop`、`src/gate5b/reward.py` | `asyncmcp_rl.*`、`configs/base.yaml` reward 路径改 `src/asyncmcp_rl/reward.py` |
+| patch | `patches/verl_9cd40aa_gate5b.patch`；内部 `gate5b.register/rsc_tis` 与 `gate5b_*` 局部名 | `patches/verl_9cd40aa_asyncmcp_rl.patch`；`asyncmcp_rl.register/rsc_tis` 与 `asyncmcp_rl_*` |
+| config 根键 | `gate5b`、`gate5b.loss_mode`、`gate5b.seed_resolution`、`gate5b.init_model_resolution` | `asyncmcp_rl`、`asyncmcp_rl.loss_mode`、`asyncmcp_rl.seed_resolution`、`asyncmcp_rl.init_model_resolution` |
+| config 路径/输出 | `configs/gate5b_agent_loop.yaml`、`gate5b_autodl`、`runs/gate5b_autodl/checkpoints` | `configs/asyncmcp_rl_agent_loop.yaml`、`asyncmcp_rl_autodl`、`runs/asyncmcp_rl_autodl/checkpoints` |
+| 环境变量 | `GATE5B_{ENABLE_PLUGIN,SHM_DIR,AWM_SERVER_URL,EVIDENCE_DIR,MODEL_PATH,SRC_DIR}`、`GATE5B_VERL_DIR` | `ASYNC_MCP_RL_{...}`；`GATE5B_VERL_DIR` 合入已有 `VERL_DIR` |
+| 指标/标签 | `actor/gate5b_*`、`gate5b_awm_env_server`、`Gate5bAWMEnvServer/2.0`、SHM/request/bootstrap 前缀 | `actor/asyncmcp_rl_*`、`asyncmcp_rl_awm_env_server`、`AsyncMCPRLAWMEnvServer/2.0`、对应 `asyncmcp_rl` 前缀 |
+| typed 字段 | `gate5b_loss_mode`、`rsc_beta`、`rsc_lambda_leak`、`sfc_beta_0` | 不改（长期冻结；`gate5b_loss_mode` 是 verl structured config 字段） |
+| 轨迹 schema | `gate5b_traj*`（含 `gate5b_trajs`/`gate5b_traj_present`/`gate5b_traj_valid`/`missing_gate5b_traj`） | M3a–M3c 不改（deferred freeze） |
+| 产物/schema | `gate5b_prompts.jsonl`、`gate5b_merge_meta.json`、`gate5b_merge_meta_v1`、`gate5b_errcls_v1`、`gate5b_repro_env_*`、`run_manifest_v1` 及顶层字段 | M3a–M3c 不改（deferred freeze） |
+
+- **deferred freeze**：轨迹 schema 与产物/schema 常量在 M3a–M3c 不改；若未来要改名必须显式升 schema/版本并单独成模块。
+- **兼容边界**：`runs/*/manifest.json` 与旧 resolved config 仅作只读历史、不迁移；旧产物名/schema 保留因此仍可读；新 manifest 顶层 schema 不变，M3b 后嵌入 config 根键为新名。
+- **无 alias、分阶段原子更新**：按 M3a→M3b→M3c 每阶段独立提交；patch 改后需对干净 pinned verl checkout 重新应用。
+- **M3a**：包与 patch 路径/import/局部命名（`src/gate5b`→`src/asyncmcp_rl`、pyproject、`_target_`/reward 路径、patch 文件名与内容）；typed 字段与 config 根键不动。
+- **M3b**：config 根键 `gate5b`→`asyncmcp_rl`（含 resolution 字段）、`agent_loop` yaml 与 hardware 输出名；reader/writer 同步，不提供双根 fallback。
+- **M3c**：env/指标/诊断/服务/工具标签（`GATE5B_*`→`ASYNC_MCP_RL_*`，`GATE5B_VERL_DIR` 合入 `VERL_DIR`，不保留双 env 链）；产物/schema 仍 deferred freeze。
 
 ## 结论
 
