@@ -136,6 +136,7 @@ if [ -z "$AWM_SERVER_URL_ENV" ] && [ -d "$AWM_DATA_DIR" ] && [ -f "$REPO_DIR/scr
   AWM_SERVER_LOG="$REPO_DIR/runs/awm_server/server.log"
   AWM_SERVER_PID="$REPO_DIR/runs/awm_server/server.pid"
   echo "Starting DEC-008 AWM server on 127.0.0.1:18900 (openenv=$OPENENV_DIR awm_data=$AWM_DATA_DIR) ..."
+  TMPDIR=/dev/shm TEMP=/dev/shm TMP=/dev/shm \
   "$PYTHON_BIN" "$REPO_DIR/scripts/awm_env_server.py" \
     --openenv-dir "$OPENENV_DIR" \
     --awm-data-dir "$AWM_DATA_DIR" \

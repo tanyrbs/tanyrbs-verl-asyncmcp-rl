@@ -763,11 +763,23 @@ def get_shm_root(shm_root: str | os.PathLike[str] | None = None) -> Path:
     return Path(env) if env else Path("/dev/shm")
 
 
+SHM_SESSION_PREFIXES = ("gate5b_", "openenv_awm_")
+
+
 def list_shm_entries(shm_root: str | os.PathLike[str] | None = None) -> set[str]:
+    """List tracked runtime session directories under shm root.
+
+    Covers both gate5b client-owned dirs and official AWMEnvironment temp dirs
+    (``openenv_awm_*``) so crashes/watchdogs cannot leak silently.
+    """
     root = get_shm_root(shm_root)
     if not root.exists():
         return set()
-    return {p.name for p in root.iterdir() if p.is_dir() and p.name.startswith("gate5b_")}
+    return {
+        p.name
+        for p in root.iterdir()
+        if p.is_dir() and p.name.startswith(SHM_SESSION_PREFIXES)
+    }
 
 
 def make_shm_session_dir(prefix: str = "gate5b_env_", shm_root: str | os.PathLike[str] | None = None) -> Path:
@@ -789,11 +801,11 @@ def assert_shm_clean(
     after: Iterable[str],
     shm_root: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Assert no new/leaked gate5b session directories remain under shm root."""
+    """Assert no new/leaked gate5b/openenv_awm session dirs remain under shm root."""
     residual = sorted({str(x) for x in after} - {str(x) for x in before})
     if residual:
         root = get_shm_root(shm_root)
-        raise ShmLeakError(f"/dev/shm leak: residual gate5b dirs under {root}: {residual}")
+        raise ShmLeakError(f"/dev/shm leak: residual session dirs under {root}: {residual}")
     return {"clean": True, "residual": []}
 
 

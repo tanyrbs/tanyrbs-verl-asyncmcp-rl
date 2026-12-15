@@ -31,7 +31,11 @@ from gate5b.runner import (  # noqa: E402
     build_main_ppo_cmd,
     compose_verl_config,
     extract_filter_group_metrics_from_log,
+    extract_kv_cache_stats_from_log,
     extract_lr_values_from_log,
+    extract_peak_vram_from_log,
+    extract_staleness_age_from_log,
+    extract_staleness_metrics_from_log,
     find_verl_dir,
     prepare_gate5b_prompt_jsonl,
     resolve_model_path_info,
@@ -55,6 +59,9 @@ DEFAULT_TIMEOUT_SECONDS = 3600.0
 DEFAULT_PROBE_TIMEOUT_SECONDS = 180.0
 STAGEB_PROBE_SCHEMA = "gate5b_stageb_probe_v1"
 STAGEB_PROBE_FILENAME = "stage_b_probe.json"
+STAGEB_TELEMETRY_SCHEMA = "gate5b_stageb_telemetry_v1"
+STAGEB_TELEMETRY_FILENAME = "stage_b_telemetry.json"
+STAGEB_LOG_SUFFIXES = {".log", ".out", ".err", ".txt"}
 
 
 def build_stageb_probe_cmd(
@@ -388,6 +395,195 @@ def run_stageb_probe(
     return summary
 
 
+def _read_log_text(path: Path, *, max_bytes: int = 8 * 1024 * 1024) -> str:
+    try:
+        if not path.is_file():
+            return ""
+        size = path.stat().st_size
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            if size <= max_bytes:
+                return f.read()
+            return f.read(max_bytes)
+    except OSError:
+        return ""
+
+
+def _iter_stageb_log_files(root: Path, seen: set[str]) -> list[Path]:
+    out: list[Path] = []
+    if not root.is_dir():
+        return out
+    try:
+        candidates = sorted(p for p in root.rglob("*") if p.is_file())
+    except OSError:
+        return out
+    for path in candidates:
+        if path.suffix.lower() not in STAGEB_LOG_SUFFIXES:
+            continue
+        key = str(path.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(path)
+        if len(out) >= 250:
+            break
+    return out
+
+
+def _ray_log_dirs() -> list[Path]:
+    candidates: list[Path] = []
+    ray_tmp = os.environ.get("RAY_TMPDIR")
+    if ray_tmp:
+        candidates.extend(
+            [
+                Path(ray_tmp) / "session_latest" / "logs",
+                Path(ray_tmp) / "logs",
+            ]
+        )
+    candidates.extend(
+        [
+            Path("/tmp/ray/session_latest/logs"),
+            Path.home() / "ray" / "session_latest" / "logs",
+        ]
+    )
+    return candidates
+
+
+def collect_stage_b_telemetry(
+    *,
+    staleness_log_text: str = "",
+    staleness_log_path: str | os.PathLike[str] | None = None,
+    kv_sources: list[dict[str, Any]] | None = None,
+    scan_dirs: list[str | os.PathLike[str]] | None = None,
+    ray_log_dirs: list[str | os.PathLike[str]] | None = None,
+) -> dict[str, Any]:
+    """Collect real Stage-B telemetry from verl/vLLM logs and artifacts.
+
+    Producers (no hand-set env vars):
+    - ``staleness_age``: verl v1 trainer metric
+      ``training/off_policy/trajectory_staleness/mean`` parsed from the real
+      10-step run log;
+    - ``kv_blocks``: real vLLM engine log ``GPU KV cache size: ... tokens`` /
+      ``block_size`` (or direct ``num_gpu_blocks``) from stage dirs + Ray logs;
+    - ``peak_vram_gib``: verl worker ``perf/max_memory_allocated_gb`` and
+      ``_emit_actor_metrics`` CUDA peak.
+    """
+    sources: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    kv_entries: list[dict[str, Any]] = []
+    for src in kv_sources or []:
+        if not isinstance(src, dict):
+            continue
+        text = str(src.get("text", "") or "")
+        path_str = str(src.get("path", "") or "")
+        label = str(src.get("label", "") or path_str or "log_text")
+        if path_str:
+            try:
+                key = str(Path(path_str).resolve())
+            except OSError:
+                key = path_str
+            if key in seen and not text:
+                continue
+            seen.add(key)
+        if not text:
+            continue
+        sources.append({"kind": "kv_log", "path": path_str or None, "label": label})
+        kv_entries.append({"path": path_str or None, "label": label, "text": text})
+    scan_paths: list[Path] = []
+    for raw in scan_dirs or []:
+        if raw is not None:
+            scan_paths.append(Path(raw))
+    for raw in ray_log_dirs if ray_log_dirs is not None else _ray_log_dirs():
+        if raw is not None:
+            scan_paths.append(Path(raw))
+    for root in scan_paths:
+        for path in _iter_stageb_log_files(root, seen):
+            text = _read_log_text(path)
+            if not text:
+                continue
+            sources.append({"kind": "kv_log_file", "path": str(path), "label": path.name})
+            kv_entries.append({"path": str(path), "label": path.name, "text": text})
+
+    staleness_metrics = extract_staleness_metrics_from_log(staleness_log_text)
+    staleness_age = staleness_metrics.get("staleness_age")
+    staleness_source: dict[str, Any] | None = None
+    if staleness_age is not None:
+        staleness_source = {
+            "path": str(staleness_log_path) if staleness_log_path else None,
+            "sha256": sha256_file(staleness_log_path)
+            if staleness_log_path and Path(staleness_log_path).is_file()
+            else None,
+            "kind": "verl_training_log_metric",
+            "metric_key": "training/off_policy/trajectory_staleness/mean",
+        }
+    if staleness_age is None:
+        for entry in kv_entries:
+            m = extract_staleness_metrics_from_log(entry["text"])
+            if m.get("staleness_age") is not None:
+                staleness_metrics = m
+                staleness_age = m.get("staleness_age")
+                staleness_source = {
+                    "path": entry.get("path"),
+                    "sha256": sha256_file(entry["path"])
+                    if entry.get("path") and Path(entry["path"]).is_file()
+                    else None,
+                    "kind": "verl_training_log_metric",
+                    "metric_key": "training/off_policy/trajectory_staleness/mean",
+                }
+                break
+
+    best_kv: dict[str, Any] | None = None
+    best_kv_source: dict[str, Any] | None = None
+    for entry in kv_entries:
+        stats = extract_kv_cache_stats_from_log(entry["text"])
+        blocks = stats.get("kv_blocks")
+        if blocks is None:
+            continue
+        if best_kv is None or int(blocks) < int(best_kv["kv_blocks"]):
+            best_kv = stats
+            best_kv_source = {
+                "path": entry.get("path"),
+                "label": entry.get("label"),
+                "sha256": sha256_file(entry["path"])
+                if entry.get("path") and Path(entry["path"]).is_file()
+                else None,
+                "kind": "vllm_kv_cache_log",
+                "match_count": stats.get("match_count"),
+            }
+    if best_kv is None:
+        best_kv = extract_kv_cache_stats_from_log("")
+
+    peak_vram: float | None = None
+    peak_source: dict[str, Any] | None = None
+    all_texts: list[tuple[str | None, str]] = []
+    if staleness_log_text:
+        all_texts.append((str(staleness_log_path) if staleness_log_path else None, staleness_log_text))
+    all_texts.extend((entry.get("path"), entry["text"]) for entry in kv_entries)
+    for path_str, text in all_texts:
+        val = extract_peak_vram_from_log(text)
+        if val is not None and (peak_vram is None or val > peak_vram):
+            peak_vram = val
+            peak_source = {
+                "path": path_str,
+                "sha256": sha256_file(path_str)
+                if path_str and Path(path_str).is_file()
+                else None,
+                "kind": "verl_worker_perf_metric",
+                "metric_key": "perf/max_memory_allocated_gb",
+            }
+    return {
+        "schema_version": STAGEB_TELEMETRY_SCHEMA,
+        "staleness_age": staleness_age,
+        "staleness_metrics": staleness_metrics,
+        "staleness_source": staleness_source,
+        "kv_blocks": best_kv.get("kv_blocks"),
+        "kv_cache_stats": best_kv,
+        "kv_blocks_source": best_kv_source,
+        "peak_vram_gib": peak_vram,
+        "peak_vram_source": peak_source,
+        "sources": sources,
+    }
+
+
 def check_autodl_gates(
     report: dict[str, Any],
     *,
@@ -529,6 +725,7 @@ def assemble_autodl_report(
     stage_b_metrics: dict[str, Any] | None = None,
     step_metrics: dict[str, Any] | None = None,
     stage_b_probe_path: str | Path | None = None,
+    telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble ``out_dir/autodl_report.json`` from measured Stage B evidence.
 
@@ -536,7 +733,9 @@ def assemble_autodl_report(
     staleness/kl_0/kv_blocks to 0.0.  ``nccl_ok`` / ``weight_sync_ok`` are
     consumed from the real probe artifact produced by ``run_stageb_probe()``
     (or an explicitly injected independent artifact via
-    ``stage_b_probe_path``); missing telemetry stays missing and fails closed.
+    ``stage_b_probe_path``).  ``kv_blocks``/``staleness_age`` come from real
+    verl/vLLM log telemetry or explicit measured evidence; no manual env-var
+    fallback is used.  Missing telemetry stays missing and fails closed.
     """
     from gate5b.evidence_collector import collect_runtime_evidence
 
@@ -590,18 +789,28 @@ def assemble_autodl_report(
                     return value
         return None
 
-    env_staleness = os.environ.get("GATE5B_STALENESS_AGE")
-    env_kl0 = os.environ.get("GATE5B_KL_0")
-    staleness_age = (
-        _safe_float(env_staleness, float("nan"))
-        if env_staleness not in (None, "")
-        else _metric_float(final_metrics, "staleness_age")
-    )
-    kl_0 = (
-        _safe_float(env_kl0, float("nan"))
-        if env_kl0 not in (None, "")
-        else _metric_float(stage_metrics, "kl_0", "d_kl_ps_q")
-    )
+    telemetry = dict(telemetry or {})
+    if "staleness_age" in telemetry and telemetry.get("staleness_age") is not None:
+        try:
+            final_metrics.setdefault("staleness_age", float(telemetry["staleness_age"]))
+        except (TypeError, ValueError):
+            pass
+    if "kv_blocks" in telemetry and telemetry.get("kv_blocks") is not None:
+        try:
+            stage_metrics.setdefault("kv_blocks", int(telemetry["kv_blocks"]))
+        except (TypeError, ValueError):
+            pass
+    if "peak_vram_gib" in telemetry and telemetry.get("peak_vram_gib") is not None:
+        try:
+            tv = float(telemetry["peak_vram_gib"])
+            if tv > float(peak_vram_gib or 0.0):
+                peak_vram_gib = tv
+            final_metrics.setdefault("peak_vram_gib", tv)
+        except (TypeError, ValueError):
+            pass
+
+    staleness_age = _metric_float(final_metrics, "staleness_age")
+    kl_0 = _metric_float(stage_metrics, "kl_0", "d_kl_ps_q")
     if staleness_age is not None and not math.isfinite(float(staleness_age)):
         staleness_age = None
     if kl_0 is not None and not math.isfinite(float(kl_0)):
@@ -659,6 +868,7 @@ def assemble_autodl_report(
             "telemetry_present": bool(final_metrics),
         },
         "runtime_evidence_dir": runtime["evidence_dir"],
+        "stage_b_telemetry": telemetry if telemetry else None,
         "counts": {
             "trajectories": len(runtime["trajectories"]),
             "rewards": len(runtime["rewards"]),
@@ -695,6 +905,11 @@ def build_autodl_overrides(out_dir: Path, *, steps: int) -> dict[str, Any]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default=str(REPO_ROOT / "configs" / "gate5b_autodl.yaml"))
+    ap.add_argument(
+        "--step10-config",
+        default=str(REPO_ROOT / "configs" / "gate5b_async_prod.yaml"),
+        help="10-step step-time gate overlay (production high-lag async overlay, steps overridden to 10)",
+    )
     ap.add_argument("--verl-dir", default=None)
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "runs" / "gate5b_autodl"))
     ap.add_argument("--model-path", default=None, help="Override base model path")
@@ -812,7 +1027,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     cfg_10step_path = compose_verl_config(
         verl_dir,
-        args.config,
+        args.step10_config,
         step_dir,
         ov_10,
         config_name="composed_10step",
@@ -825,6 +1040,10 @@ def main(argv: list[str] | None = None) -> int:
         "script": "scripts/gate5b_autodl_run.py",
         "stage": "Gate 5b-AutoDL (4xRTX 4090, <=1.0 GPU-h)",
         "verl_commit": "9cd40aac10c2412ddb31fcc1728a14d0501e83a4",
+        "config_1step": str(cfg_1step_path),
+        "config_10step": str(cfg_10step_path),
+        "config_1step_overlay": str(args.config),
+        "config_10step_overlay": str(args.step10_config),
         "configs": [str(cfg_1step_path), str(cfg_10step_path)],
         "commands": [cmd_1step, cmd_10step],
         "model_path_resolved": model_path,
@@ -1002,9 +1221,43 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(m, dict)
     ]
     peak_vram = max(peak_from_metrics) if peak_from_metrics else 0.0
-    if os.environ.get("GATE5B_PEAK_VRAM_GIB") not in (None, ""):
-        peak_vram = _safe_float(os.environ["GATE5B_PEAK_VRAM_GIB"], peak_vram)
-    kv_blocks = int(_safe_float(os.environ.get("GATE5B_KV_BLOCKS", "0"), 0.0))
+    # Real Stage-B telemetry producer: parse real verl/vLLM logs/artifacts
+    # (staleness from 10-step trainer metric, KV blocks from vLLM logs, peak
+    # VRAM from worker perf metrics) instead of relying on manual env vars.
+    telemetry = collect_stage_b_telemetry(
+        staleness_log_text=run10["log_text"],
+        staleness_log_path=run10["log_path"],
+        kv_sources=[
+            {"path": run1["log_path"], "label": "1step_verl_run", "text": run1["log_text"]},
+            {"path": run10["log_path"], "label": "10step_verl_run", "text": run10["log_text"]},
+        ],
+        scan_dirs=[stage_b_dir, step_dir],
+    )
+    telemetry_path = out_dir / STAGEB_TELEMETRY_FILENAME
+    telemetry_path.write_text(
+        json.dumps(telemetry, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    telemetry_summary = {
+        "schema_version": telemetry.get("schema_version"),
+        "artifact_path": str(telemetry_path),
+        "artifact_sha256": sha256_file(telemetry_path),
+        "staleness_age": telemetry.get("staleness_age"),
+        "staleness_source": telemetry.get("staleness_source"),
+        "kv_blocks": telemetry.get("kv_blocks"),
+        "kv_blocks_source": telemetry.get("kv_blocks_source"),
+        "peak_vram_gib": telemetry.get("peak_vram_gib"),
+        "peak_vram_source": telemetry.get("peak_vram_source"),
+    }
+    meta["stage_b_telemetry"] = telemetry_summary
+    if telemetry.get("kv_blocks"):
+        stage_b_metrics["kv_blocks"] = int(telemetry["kv_blocks"])
+    if telemetry.get("staleness_age") is not None:
+        step_metrics["staleness_age"] = float(telemetry["staleness_age"])
+    if telemetry.get("peak_vram_gib") is not None:
+        peak_vram = max(float(peak_vram), float(telemetry["peak_vram_gib"]))
+        step_metrics.setdefault("peak_vram_gib", float(peak_vram))
+    kv_blocks = int(telemetry["kv_blocks"] or 0) if telemetry.get("kv_blocks") else 0
     # P0-1 producer: assemble report from separate 1-step/10-step evidence dirs.
     report = assemble_autodl_report(
         out_dir,
@@ -1015,6 +1268,7 @@ def main(argv: list[str] | None = None) -> int:
         stage_b_metrics=stage_b_metrics,
         step_metrics=step_metrics,
         stage_b_probe_path=probe_artifact_path,
+        telemetry=telemetry,
     )
     report_path = out_dir / "autodl_report.json"
     meta["report_path"] = str(report_path)

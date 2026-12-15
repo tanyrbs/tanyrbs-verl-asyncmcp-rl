@@ -238,6 +238,8 @@ class AWMEnvClient:
         self.base_url = (base_url or os.environ.get("GATE5B_AWM_SERVER_URL") or "http://127.0.0.1:8000").rstrip("/")
         self.transport = transport
         self.official_env = official_env
+        self._official_session_dir: Path | None = None
+        self._owned_official_session_dir = False
         self.timeout = float(timeout)
         self.max_obs_chars = int(max_obs_chars)
         self.boundary_mode = boundary_mode or "normal"
@@ -334,13 +336,20 @@ class AWMEnvClient:
                 return path
         return None
 
-    def configure_boundary(self, boundary_mode: str, boundary_spec: dict[str, Any] | None = None) -> None:
+    def configure_boundary(
+        self,
+        boundary_mode: str,
+        boundary_spec: dict[str, Any] | None = None,
+        *,
+        blocked_tools: list[str] | None = None,
+    ) -> None:
         """Apply Track-B boundary semantics to the offered tool schema.
 
-        ``tool_missing`` removes (and blocks) a real mutating tool from the
-        runtime schema.  Existing candidate metadata may carry legacy
-        heuristic/synthetic names; when none match, a real mutating tool is
-        selected deterministically so the boundary is genuinely enforced.
+        If the HTTP server already applied ``tool_missing`` (it returns the
+        filtered tool table plus ``blocked_tools`` / ``runtime_applied_missing_tools``),
+        adopt that authoritative blocked set and never select a second tool.
+        Only a legacy/mock transport that returns an unfiltered schema without
+        server-applied metadata falls back to deterministic local selection.
         """
         self.boundary_mode = str(boundary_mode or "normal")
         self.boundary_spec = dict(boundary_spec or {})
@@ -354,37 +363,56 @@ class AWMEnvClient:
             if isinstance(t, dict)
         ]
         names = [n for n in names if n]
-        requested = [str(x) for x in (self.boundary_spec.get("missing_tools") or [])]
-        actual = [n for n in requested if n in names]
-        if not actual:
-            mutating_hints = (
-                "update",
-                "delete",
-                "create",
-                "insert",
-                "remove",
-                "modify",
-                "set",
-                "write",
-                "add",
-                "complete",
-                "cancel",
-                "schedule",
-                "book",
-                "transfer",
-                "pay",
-            )
-            mutating = [n for n in names if any(h in n.lower() for h in mutating_hints)]
-            pool = mutating or names
-            if pool:
-                # Stable selection independent of dict ordering.
-                actual = [sorted(pool)[0]]
-        self.blocked_tools = set(actual)
-        self.applied_boundary_missing_tools = list(actual)
-        if actual:
+        server_blocked = [str(x) for x in (blocked_tools or []) if str(x)]
+        applied_raw = self.boundary_spec.get("runtime_applied_missing_tools")
+        server_applied = [str(x) for x in applied_raw if str(x)] if isinstance(applied_raw, list) else []
+        selector_applied = (
+            str(self.boundary_spec.get("tool_name_source") or "") == "runtime_real_schema_selector"
+        )
+        if server_blocked:
+            actual = server_blocked
             self.boundary_spec["missing_tools"] = list(actual)
             self.boundary_spec["runtime_applied_missing_tools"] = list(actual)
-            self.boundary_spec["tool_name_source"] = "runtime_real_schema_selector"
+            self.boundary_spec.setdefault("tool_name_source", "server_runtime_applied")
+        elif server_applied:
+            actual = server_applied
+            self.boundary_spec["missing_tools"] = list(actual)
+            self.boundary_spec.setdefault("tool_name_source", "runtime_real_schema_selector")
+        elif selector_applied and self.boundary_spec.get("missing_tools"):
+            actual = [str(x) for x in (self.boundary_spec.get("missing_tools") or []) if str(x)]
+        else:
+            requested = [str(x) for x in (self.boundary_spec.get("missing_tools") or []) if str(x)]
+            if requested:
+                # Server-updated/requested names are authoritative; a name
+                # absent from self.tools means the server already removed it.
+                actual = requested
+            else:
+                mutating_hints = (
+                    "update",
+                    "delete",
+                    "create",
+                    "insert",
+                    "remove",
+                    "modify",
+                    "set",
+                    "write",
+                    "add",
+                    "complete",
+                    "cancel",
+                    "schedule",
+                    "book",
+                    "transfer",
+                    "pay",
+                )
+                mutating = [n for n in names if any(h in n.lower() for h in mutating_hints)]
+                pool = mutating or names
+                actual = [sorted(pool)[0]] if pool else []
+            if actual:
+                self.boundary_spec["missing_tools"] = list(actual)
+                self.boundary_spec["runtime_applied_missing_tools"] = list(actual)
+                self.boundary_spec["tool_name_source"] = "runtime_real_schema_selector"
+        self.blocked_tools = set(actual)
+        self.applied_boundary_missing_tools = list(actual)
         self.tools = [
             dict(t)
             for t in (self.tools or [])
@@ -441,7 +469,42 @@ class AWMEnvClient:
             }
 
         if endpoint == "/reset":
-            obs = env.reset(scenario=payload.get("scenario"), task_idx=int(payload.get("task_idx", 0)))
+            import tempfile
+
+            before_dirs = (
+                {p.name for p in self.shm_root.iterdir() if p.is_dir()}
+                if self.shm_root.exists()
+                else set()
+            )
+            prev_tempdir = tempfile.tempdir
+            prev_env = {k: os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP")}
+            shm = str(self.shm_root.resolve())
+            tempfile.tempdir = shm
+            for key in prev_env:
+                os.environ[key] = shm
+            try:
+                obs = env.reset(
+                    scenario=payload.get("scenario"),
+                    task_idx=int(payload.get("task_idx", 0)),
+                )
+            finally:
+                tempfile.tempdir = prev_tempdir
+                for key, val in prev_env.items():
+                    if val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = val
+            after_dirs = (
+                {p.name for p in self.shm_root.iterdir() if p.is_dir()}
+                if self.shm_root.exists()
+                else set()
+            )
+            new_openenv = sorted(
+                name for name in (after_dirs - before_dirs) if name.startswith("openenv_awm_")
+            )
+            if new_openenv:
+                self._official_session_dir = self.shm_root.resolve() / new_openenv[0]
+                self._owned_official_session_dir = True
             out = _dump(obs)
             if out.get("error"):
                 raise RuntimeError(f"official AWM reset error: {out['error']}")
@@ -504,6 +567,8 @@ class AWMEnvClient:
                 "ever_mutated_db": bool(db_before != db_after),
             }
         if endpoint in ("/verify_and_close", "/verify"):
+            from .reward import classify_verify_dump, parse_verify_outcome
+
             obs = env.step(
                 CallToolAction(
                     tool_name="verify",
@@ -515,18 +580,28 @@ class AWMEnvClient:
             )
             dump = _dump(obs)
             vr = dump.get("verify_result") if isinstance(dump.get("verify_result"), dict) else {}
-            res_str = str(vr.get("result", dump.get("reward_type", ""))).lower()
-            exec_st = str(vr.get("execution_status", "success")).lower()
-            is_infra = exec_st not in ("success", "ok", "")
+            parsed = parse_verify_outcome(vr if vr else dump, dump.get("verify_passed"))
+            classified = classify_verify_dump(dump, dump.get("verify_passed"))
+            is_infra = bool(classified.get("is_infra_5xx")) or bool(parsed.get("verifier_error"))
             if is_infra:
                 r_task = 0.0
-            elif res_str == "complete" or float(dump.get("reward", 0.0) or 0.0) >= 0.99:
-                r_task = 1.0
+            elif parsed.get("recognized") and parsed.get("passed") is not None:
+                r_task = 1.0 if parsed["passed"] else -1.0
             else:
-                r_task = -1.0
+                res_str = str(vr.get("result", dump.get("reward_type", ""))).lower()
+                try:
+                    reward_v = float(dump.get("reward", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    reward_v = 0.0
+                if res_str == "complete" or reward_v >= 0.99:
+                    r_task = 1.0
+                else:
+                    r_task = -1.0
             return {
                 "r_task": r_task,
                 "is_infra_5xx": is_infra,
+                "failure_reason": "verifier_execution_error" if is_infra else None,
+                "verifier_reward_type": classified.get("reward_type"),
                 "ever_mutated_db": bool(dump.get("ever_mutated_db", self.ever_mutated_db)),
                 "had_hallucinated_tool": bool(
                     dump.get("had_hallucinated_tool", self.had_hallucinated_tool)
@@ -586,6 +661,7 @@ class AWMEnvClient:
         self.configure_boundary(
             self.boundary_mode,
             dict(resp.get("boundary_spec") or boundary_spec or {}),
+            blocked_tools=resp.get("blocked_tools") if isinstance(resp.get("blocked_tools"), list) else None,
         )
         self._seen_calls = set()
         self.tool_records = []
@@ -847,25 +923,42 @@ class AWMEnvClient:
         if not isinstance(verify_result, dict):
             verify_result = resp.get("verify_result") if isinstance(resp.get("verify_result"), dict) else verify_dump
         try:
-            from .reward import parse_verify_outcome
+            from .reward import INFRA_VERIFIER_REWARD_TYPES, parse_verify_outcome
 
-            parsed = parse_verify_outcome(verify_result, resp.get("verify_passed"))
+            parsed = parse_verify_outcome(
+                verify_dump if isinstance(verify_dump, dict) and verify_dump else verify_result,
+                resp.get("verify_passed"),
+            )
+            reward_type = str(
+                resp.get("verifier_reward_type")
+                or (verify_dump.get("reward_type") if isinstance(verify_dump, dict) else "")
+                or resp.get("reward_type")
+                or ""
+            ).strip().lower()
+            if parsed.get("verifier_error") or reward_type in INFRA_VERIFIER_REWARD_TYPES:
+                is_infra = True
         except Exception:  # noqa: BLE001
             parsed = {"passed": bool(r_task > 0.0), "verifier_error": False, "recognized": False}
         if parsed.get("verifier_error"):
             is_infra = True
-        verify_passed = bool(parsed.get("passed")) if parsed.get("recognized") else bool(r_task > 0.0)
+        verify_passed = (
+            False
+            if is_infra
+            else (bool(parsed.get("passed")) if parsed.get("recognized") else bool(r_task > 0.0))
+        )
         if is_infra:
             self.infra_5xx = True
         self.ever_mutated_db = ever_mutated
         self.had_hallucinated_tool = had_halluc
         result = {
             "r_task": r_task,
-            "terminal_state_ok": bool(r_task > 0.0),
+            "terminal_state_ok": bool(r_task > 0.0) and not is_infra,
             "verify_passed": verify_passed,
             "verify_result": verify_result if isinstance(verify_result, dict) else {},
             "verifier_invoked": True,
             "is_infra_5xx": is_infra,
+            "failure_reason": "verifier_execution_error" if is_infra else None,
+            "verifier_reward_type": resp.get("verifier_reward_type"),
             "ever_mutated_db": ever_mutated,
             "had_hallucinated_tool": had_halluc,
             "verify_dump": verify_dump,
@@ -914,6 +1007,16 @@ class AWMEnvClient:
         finally:
             if self._owned_dir:
                 remove_shm_session_dir(self.sqlite_dir)
+            if self._owned_official_session_dir and self._official_session_dir is not None:
+                try:
+                    root = self.shm_root.resolve()
+                    target = self._official_session_dir.resolve()
+                    target.relative_to(root)
+                    if target != root and target.is_dir():
+                        remove_shm_session_dir(target)
+                except (OSError, ValueError):
+                    pass
+                self._owned_official_session_dir = False
 
     def rollout_trajectory(self, rollout_fn: Any, *args: Any, **kwargs: Any) -> Any:
         """Run a rollout callback; guarantees ``env.close()`` in ``finally``."""

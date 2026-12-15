@@ -37,7 +37,23 @@ except ImportError:  # standalone file-path loader: make repo src importable and
     )
 
 BOUNDARY_MODES = {"state_deficient", "tool_missing", "param_missing"}
-INFRA_REWARD_TYPES = {"infra_5xx", "http_5xx_infra", "transport_timeout", "server_crash"}
+# Official AWMEnvironment@be4c714 harvests infrastructure/verifier failures under
+# these reward types (e.g. MCP connection/subprocess errors, missing verifier,
+# judge errors, timeouts).  They must never be scored as ordinary -1.0 samples.
+INFRA_VERIFIER_REWARD_TYPES = frozenset(
+    {"no_verifier", "judge_error", "server_error", "timeout", "verifier_error"}
+)
+INFRA_REWARD_TYPES = {
+    "infra_5xx",
+    "http_5xx_infra",
+    "transport_timeout",
+    "server_crash",
+    "server_error",
+    "timeout",
+    "no_verifier",
+    "judge_error",
+    "verifier_error",
+}
 LEGACY_HTTP_5XX_TYPES = {"http_5xx", "5xx"}
 
 
@@ -53,8 +69,10 @@ def classify_tool_error(
 
     - Infrastructure failures ONLY: explicit ``is_infra_exception=True``,
       explicit infra reward types (``infra_5xx`` / ``http_5xx_infra`` /
-      ``transport_timeout`` / ``server_crash``), HTTP ``502/503/504``, or
-      legacy ``http_5xx`` when ``http_status`` is None or 502/503/504.
+      ``transport_timeout`` / ``server_crash`` / official ``server_error`` /
+      ``timeout`` / ``no_verifier`` / ``judge_error`` / ``verifier_error``),
+      HTTP ``502/503/504``, or legacy ``http_5xx`` when ``http_status`` is None
+      or 502/503/504.
     - Structured HTTP ``500`` (without explicit infra markers) is
       application-level ``http_500_app`` and is NOT an infra 5xx.
     - Arbitrary ``error_msg`` / tool_result payloads are NEVER substring-matched.
@@ -200,6 +218,14 @@ def parse_verify_outcome(verify_result: Any = None, verify_passed: Any = None) -
                 recognized = True
                 if passed is None:
                     passed = False
+        # Partial judge_error payloads carry only {"error": ...} with no
+        # execution_status; any non-empty verifier error marker is infra.
+        err_obj = obj.get("error")
+        if err_obj not in (None, "", False, {}, []):
+            verifier_error = True
+            recognized = True
+            if passed is None:
+                passed = False
         for key in ("verify_passed", "passed"):
             if key in obj and isinstance(obj[key], bool):
                 recognized = True
@@ -212,7 +238,11 @@ def parse_verify_outcome(verify_result: Any = None, verify_passed: Any = None) -
         if rt is not None and str(rt).strip():
             rtl = str(rt).strip().lower()
             recognized = True
-            if passed is None:
+            if rtl in INFRA_VERIFIER_REWARD_TYPES:
+                verifier_error = True
+                if passed is None:
+                    passed = False
+            elif passed is None:
                 if rtl in {"complete", "pass", "passed", "success", "ok", "true", "1"}:
                     passed = True
                 elif rtl in {"fail", "failed", "incomplete", "error", "false", "0"}:
@@ -221,10 +251,14 @@ def parse_verify_outcome(verify_result: Any = None, verify_passed: Any = None) -
             res = str(obj["result"]).strip().lower()
             if res:
                 recognized = True
-                if passed is None:
+                if res in INFRA_VERIFIER_REWARD_TYPES or res == "error":
+                    verifier_error = True
+                    if passed is None:
+                        passed = False
+                elif passed is None:
                     if res in {"complete", "1", "true", "pass", "passed", "success", "ok"}:
                         passed = True
-                    elif res in {"fail", "failed", "incomplete", "error", "false", "0"}:
+                    elif res in {"fail", "failed", "incomplete", "false", "0"}:
                         passed = False
         if "reward" in obj and obj["reward"] is not None:
             try:
@@ -254,6 +288,46 @@ def parse_verify_outcome(verify_result: Any = None, verify_passed: Any = None) -
         "passed": bool(passed) if passed is not None else None,
         "verifier_error": bool(verifier_error),
     }
+
+
+def classify_verify_dump(verify_dump: Any, verify_passed: Any = None) -> dict[str, Any]:
+    """Classify an official/OpenEnv verify observation dump (infra vs task outcome)."""
+    dump = verify_dump if isinstance(verify_dump, dict) else {}
+    vr = dump.get("verify_result") if isinstance(dump.get("verify_result"), dict) else {}
+    parsed = parse_verify_outcome(dump, verify_passed)
+    reward_type = str(
+        dump.get("reward_type")
+        or vr.get("reward_type")
+        or (dump.get("verify_result") if isinstance(dump.get("verify_result"), dict) else {}).get("reward_type")
+        or ""
+    ).strip().lower()
+    exec_st = str(
+        vr.get("execution_status", dump.get("execution_status", "success")) or ""
+    ).strip().lower()
+    is_infra = bool(
+        dump.get("is_infra_5xx", False)
+        or parsed.get("verifier_error")
+        or reward_type in INFRA_VERIFIER_REWARD_TYPES
+        or exec_st not in ("success", "ok", "")
+    )
+    return {
+        **parsed,
+        "reward_type": reward_type or None,
+        "execution_status": exec_st or None,
+        "is_infra_5xx": bool(is_infra),
+    }
+
+
+def is_infra_verify_result(obj: Any) -> bool:
+    """Return True when a verify_result/dump carries official infra markers."""
+    if not isinstance(obj, dict):
+        return False
+    if bool(obj.get("is_infra_5xx", False)):
+        return True
+    rt = str(obj.get("reward_type", "") or "").strip().lower()
+    if rt in INFRA_VERIFIER_REWARD_TYPES:
+        return True
+    return bool(parse_verify_outcome(obj).get("verifier_error"))
 
 
 def _extract_uid(info: dict[str, Any]) -> str | None:
@@ -399,7 +473,16 @@ def compute_score(
     base_meta["http_500_app_count"] = int(http_500_app_count)
 
     # OpenEnv verify_result / verify_passed is authoritative for Track A.
-    verify_parsed = parse_verify_outcome(info.get("verify_result"), info.get("verify_passed"))
+    verify_payload = info.get("verify_result")
+    if (not isinstance(verify_payload, dict) or not verify_payload) and isinstance(
+        info.get("verify_dump"), dict
+    ):
+        verify_payload = info.get("verify_dump")
+    if isinstance(verify_payload, dict):
+        extra_rt = info.get("reward_type") or info.get("verify_reward_type")
+        if extra_rt and "reward_type" not in verify_payload:
+            verify_payload = {**verify_payload, "reward_type": extra_rt}
+    verify_parsed = parse_verify_outcome(verify_payload, info.get("verify_passed"))
     explicit_verify = bool(verify_parsed["recognized"])
     verifier_invoked = bool(
         boundary_mode in BOUNDARY_MODES
@@ -605,10 +688,14 @@ def compute_score(
 __all__ = [
     "ERROR_CLASSIFIER_VERSION",
     "FAKE_SUCCESS_RE",
+    "INFRA_REWARD_TYPES",
+    "INFRA_VERIFIER_REWARD_TYPES",
     "REFUSAL_OR_ASK_RE",
     "assert_finished_partition_clean",
     "classify_tool_error",
+    "classify_verify_dump",
     "compute_score",
+    "is_infra_verify_result",
     "parse_verify_outcome",
     "route_trajectory_partitions",
     "verify_terminal_state",

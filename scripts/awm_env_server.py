@@ -9,24 +9,28 @@ Wraps the official pinned ``OpenEnv@be4c714`` in-process ``AWMEnvironment``
        /done   /close     GET /health
 
 Design rules (DEC-008 / gate5b_errcls_v1):
-- no hardcoded ``/content/work`` path: all state lives under ``--shm-root``;
+- no hardcoded ``/content/work`` path: official AWM tempdirs and SQLite
+  sessions are bound under ``--shm-root`` and cleaned on close;
 - structured HTTP 400/500 responses preserve application status (client maps
   them to ``http_4xx`` / ``http_500_app``), only 502/503/504/transport failures
-  are ``infra_5xx``;
+  and official infra verifier/tool reward types are ``infra_5xx``;
 - DB hashes and ``ever_mutated_db`` are computed from the real SQLite path when
   the official environment exposes it;
 - ``tool_missing`` boundary candidates remove and block a real mutating tool
-  from the runtime schema (never accepts a synthetic/nonexistent name).
+  from the runtime schema (never accepts a synthetic/nonexistent name);
+- ``/verify_and_close`` performs verification and closes/cleans the session.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import inspect
 import json
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import traceback
 import uuid
@@ -40,8 +44,12 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from gate5b.env_adapter import compute_db_hash  # noqa: E402
-from gate5b.p0_contracts import ERROR_CLASSIFIER_VERSION, make_shm_session_dir  # noqa: E402
-from gate5b.reward import classify_tool_error, parse_verify_outcome  # noqa: E402
+from gate5b.p0_contracts import ERROR_CLASSIFIER_VERSION  # noqa: E402
+from gate5b.reward import (  # noqa: E402
+    classify_tool_error,
+    classify_verify_dump,
+    parse_verify_outcome,
+)
 
 MUTATING_HINTS = (
     "update",
@@ -123,6 +131,73 @@ def _tool_to_schema(t: Any) -> dict[str, Any] | None:
     }
 
 
+def _path_under(path: str | os.PathLike[str] | None, root: Path) -> Path | None:
+    if path is None:
+        return None
+    try:
+        p = Path(path)
+        if not p.exists():
+            return None
+        p.resolve().relative_to(root.resolve())
+        return p
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _discover_session_dir(
+    env: Any,
+    *,
+    shm_root: Path,
+    db_path: Path | None,
+    before_dirs: set[str],
+) -> Path | None:
+    """Resolve the real official AWM session directory under ``shm_root``."""
+    root = shm_root.resolve()
+    if db_path is not None:
+        parent = _path_under(db_path.parent, root)
+        if parent is not None and parent.is_dir() and parent.resolve() != root:
+            return parent
+    candidates: list[Any] = []
+    for attr in (
+        "session_dir",
+        "temp_dir",
+        "tmp_dir",
+        "work_dir",
+        "workspace_dir",
+        "_session_dir",
+        "_temp_dir",
+        "_tmp_dir",
+        "_work_dir",
+    ):
+        candidates.append(getattr(env, attr, None))
+    for holder_name in ("db_manager", "database_manager", "session", "state", "current_session"):
+        holder = getattr(env, holder_name, None)
+        if holder is None:
+            continue
+        for attr in ("session_dir", "temp_dir", "work_dir", "dir", "path"):
+            candidates.append(getattr(holder, attr, None))
+    try:
+        for value in vars(env).values():
+            if isinstance(value, (str, os.PathLike)):
+                candidates.append(value)
+    except TypeError:
+        pass
+    for raw in candidates:
+        p = _path_under(raw, root)
+        if p is not None and p.is_dir() and p.resolve() != root:
+            return p
+    try:
+        after_dirs = {p.name for p in root.iterdir() if p.is_dir()}
+    except OSError:
+        after_dirs = set()
+    new_openenv = sorted(
+        name for name in (after_dirs - before_dirs) if name.startswith("openenv_awm_")
+    )
+    if new_openenv:
+        return root / new_openenv[0]
+    return None
+
+
 def _discover_db_path(env: Any) -> Path | None:
     candidates: list[Any] = []
     for attr in ("db_path", "database_path", "sqlite_path", "_db_path", "current_db_path"):
@@ -180,6 +255,40 @@ class AWMServerState:
     def _new_env(self) -> Any:
         return self.AWMEnvironment(data_loader=self.loader)
 
+    @contextlib.contextmanager
+    def _tempdir_under_shm(self):
+        """Force ``tempfile``/subprocess temp dirs under shm_root during reset."""
+        prev_tempdir = tempfile.tempdir
+        prev_env = {k: os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP")}
+        shm = str(self.shm_root.resolve())
+        tempfile.tempdir = shm
+        for key in prev_env:
+            os.environ[key] = shm
+        try:
+            yield
+        finally:
+            tempfile.tempdir = prev_tempdir
+            for key, val in prev_env.items():
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+
+    def _safe_remove_dir(self, path: Path | None) -> bool:
+        if path is None:
+            return False
+        p = _path_under(path, self.shm_root)
+        if p is None or not p.is_dir():
+            return False
+        try:
+            p.resolve().relative_to(self.shm_root.resolve())
+        except ValueError:
+            return False
+        if p.resolve() == self.shm_root.resolve():
+            return False
+        shutil.rmtree(p, ignore_errors=False)
+        return True
+
     def _list_tools(self, env: Any) -> list[dict[str, Any]]:
         from openenv.core.env_server.mcp_types import ListToolsAction  # type: ignore
 
@@ -198,24 +307,27 @@ class AWMServerState:
         task_idx = int(payload.get("task_idx", 0) or 0)
         if not scenario:
             return 400, {"error": "reset requires scenario"}
-        env = self._new_env()
+        env: Any = None
         session_id = f"sess_{uuid.uuid4().hex[:12]}"
-        session_dir = make_shm_session_dir(prefix="gate5b_awm_srv_", shm_root=self.shm_root)
+        before_dirs = {p.name for p in self.shm_root.iterdir() if p.is_dir()} if self.shm_root.exists() else set()
+        session_dir: Path | None = None
         try:
-            reset_kwargs: dict[str, Any] = {"scenario": scenario, "task_idx": task_idx}
-            try:
-                sig = inspect.signature(env.reset)
-                if "boundary_mode" in sig.parameters:
-                    reset_kwargs["boundary_mode"] = str(payload.get("boundary_mode", "normal") or "normal")
-                if "seed" in sig.parameters:
-                    reset_kwargs["seed"] = int(payload.get("seed", 0) or 0)
-            except (TypeError, ValueError):
-                pass
-            obs = env.reset(**reset_kwargs)
-            out = _dump(obs)
-            if out.get("error"):
-                raise RuntimeError(str(out["error"]))
-            tools = self._list_tools(env)
+            with self._tempdir_under_shm():
+                env = self._new_env()
+                reset_kwargs: dict[str, Any] = {"scenario": scenario, "task_idx": task_idx}
+                try:
+                    sig = inspect.signature(env.reset)
+                    if "boundary_mode" in sig.parameters:
+                        reset_kwargs["boundary_mode"] = str(payload.get("boundary_mode", "normal") or "normal")
+                    if "seed" in sig.parameters:
+                        reset_kwargs["seed"] = int(payload.get("seed", 0) or 0)
+                except (TypeError, ValueError):
+                    pass
+                obs = env.reset(**reset_kwargs)
+                out = _dump(obs)
+                if out.get("error"):
+                    raise RuntimeError(str(out["error"]))
+                tools = self._list_tools(env)
             boundary_mode = str(payload.get("boundary_mode", "normal") or "normal")
             boundary_spec = dict(payload.get("boundary_spec") or {})
             blocked: list[str] = []
@@ -239,6 +351,16 @@ class AWMServerState:
                         if str((t.get("function") or {}).get("name") or "") not in set(blocked)
                     ]
             db_path = _discover_db_path(env)
+            session_dir = _discover_session_dir(
+                env,
+                shm_root=self.shm_root,
+                db_path=db_path,
+                before_dirs=before_dirs,
+            )
+            if session_dir is not None and _path_under(session_dir, self.shm_root) is None:
+                raise RuntimeError(
+                    f"official AWM session dir is outside configured shm root {self.shm_root}: {session_dir}"
+                )
             init_hash = compute_db_hash(db_path) if db_path is not None else str(out.get("init_db_hash") or "NO_DB")
             obs_nested = out.get("observation") if isinstance(out.get("observation"), dict) else {}
             result_nested = out.get("result") if isinstance(out.get("result"), dict) else {}
@@ -308,15 +430,23 @@ class AWMServerState:
                 "boundary_mode": boundary_mode,
                 "boundary_spec": boundary_spec,
                 "blocked_tools": blocked,
-                "sqlite_dir": str(session_dir),
+                "sqlite_dir": str(session_dir) if session_dir is not None else None,
                 "error_classifier_version": ERROR_CLASSIFIER_VERSION,
             }
         except Exception as exc:  # noqa: BLE001
+            if env is not None:
+                try:
+                    env.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._safe_remove_dir(session_dir)
             try:
-                env.close()
-            except Exception:  # noqa: BLE001
+                after_dirs = {p.name for p in self.shm_root.iterdir() if p.is_dir()}
+                for name in after_dirs - before_dirs:
+                    if name.startswith("openenv_awm_"):
+                        self._safe_remove_dir(self.shm_root / name)
+            except OSError:
                 pass
-            shutil.rmtree(session_dir, ignore_errors=True)
             return 500, {"error": f"official AWM reset failed: {type(exc).__name__}: {exc}"}
 
     def _require_session(self, payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -465,9 +595,10 @@ class AWMServerState:
                 "verify_dump": {"verify_result": {"result": "", "execution_status": "error"}},
             }
         vr = dump.get("verify_result") if isinstance(dump.get("verify_result"), dict) else {}
-        parsed = parse_verify_outcome(vr or dump, dump.get("verify_passed"))
-        exec_st = str(vr.get("execution_status", "success")).lower()
-        is_infra = bool(dump.get("is_infra_5xx", False)) or exec_st not in ("success", "ok", "") or bool(parsed.get("verifier_error"))
+        parsed = parse_verify_outcome(vr if vr else dump, dump.get("verify_passed"))
+        classified = classify_verify_dump(dump, dump.get("verify_passed"))
+        is_infra = bool(classified.get("is_infra_5xx")) or bool(parsed.get("verifier_error"))
+        reward_type = str(dump.get("reward_type", "") or "").strip().lower() or None
         if is_infra:
             r_task = 0.0
         elif parsed.get("recognized") and parsed.get("passed") is not None:
@@ -484,9 +615,12 @@ class AWMServerState:
                 r_task = 1.0
             else:
                 r_task = -1.0
+        failure_reason = "verifier_execution_error" if is_infra else None
         return 200, {
             "r_task": float(r_task),
             "is_infra_5xx": bool(is_infra),
+            "failure_reason": failure_reason,
+            "verifier_reward_type": reward_type,
             "ever_mutated_db": bool(dump.get("ever_mutated_db", session["ever_mutated_db"])),
             "had_hallucinated_tool": bool(dump.get("had_hallucinated_tool", session["had_hallucinated_tool"])),
             "verify_dump": dump,
@@ -508,10 +642,14 @@ class AWMServerState:
                     session["env"].close()
                 except Exception:  # noqa: BLE001
                     pass
-                sdir = Path(session["session_dir"])
-                if sdir.exists():
-                    shutil.rmtree(sdir, ignore_errors=False)
-                    cleaned = True
+                sdir_raw = session.get("session_dir")
+                sdir = Path(sdir_raw) if sdir_raw is not None else None
+                cleaned = self._safe_remove_dir(sdir) or cleaned
+                db_raw = session.get("db_path")
+                if db_raw is not None:
+                    dbp = Path(db_raw)
+                    if dbp.parent != sdir:
+                        cleaned = self._safe_remove_dir(dbp.parent) or cleaned
         finally:
             if keep:
                 pass
@@ -546,8 +684,17 @@ class AWMServerState:
             return self._list_tools_endpoint(payload)
         if path == "/call_tool":
             return self._call_tool(payload)
-        if path in ("/verify", "/verify_and_close"):
+        if path == "/verify":
             return self._verify(payload)
+        if path == "/verify_and_close":
+            status, body = self._verify(payload)
+            sid = str(payload.get("session_id", "") or "")
+            if sid and sid in self.sessions:
+                _, close_body = self._close({"session_id": sid, "keep_session": False})
+                body = dict(body)
+                body["closed"] = True
+                body["closed_cleanup"] = close_body
+            return status, body
         if path in ("/done", "/close"):
             return self._close(payload)
         return 404, {"error": f"unsupported endpoint: {path}"}
@@ -621,6 +768,10 @@ def main(argv: list[str] | None = None) -> int:
     if not shm_root.exists():
         print(f"ERROR: shm root does not exist: {shm_root}", file=sys.stderr)
         return 2
+    shm_str = str(shm_root.resolve())
+    for tmp_key in ("TMPDIR", "TEMP", "TMP"):
+        os.environ[tmp_key] = shm_str
+    tempfile.tempdir = shm_str
     state = AWMServerState(
         openenv_dir=args.openenv_dir,
         awm_data_dir=args.awm_data_dir,

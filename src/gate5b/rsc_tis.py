@@ -476,12 +476,6 @@ def _tensor_scalar_mean(value: Any, default: float | None) -> float:
 
 
 def _peak_vram_gib() -> float:
-    env_v = os.environ.get("GATE5B_PEAK_VRAM_GIB")
-    if env_v not in (None, ""):
-        try:
-            return float(env_v)
-        except ValueError:
-            pass
     try:
         if torch.cuda.is_available():
             return float(torch.cuda.max_memory_allocated() / (1024.0**3))

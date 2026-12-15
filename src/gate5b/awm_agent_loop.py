@@ -1109,11 +1109,22 @@ class AWMMCPAgentLoop(_Base):
                 verify_passed = bool(
                     verify_result.get("verify_passed", verify_result.get("terminal_state_ok", r_task_val > 0.0))
                 )
-            verify_result_payload = (
-                verify_result.get("verify_result")
-                if isinstance(verify_result.get("verify_result"), dict)
-                else (verify_result.get("verify_dump") if isinstance(verify_result.get("verify_dump"), dict) else {})
-            )
+            inner_verify_result = verify_result.get("verify_result")
+            verify_dump_payload = verify_result.get("verify_dump")
+            if isinstance(inner_verify_result, dict) and inner_verify_result:
+                verify_result_payload = dict(inner_verify_result)
+            elif isinstance(verify_dump_payload, dict) and verify_dump_payload:
+                verify_result_payload = dict(verify_dump_payload)
+            elif isinstance(inner_verify_result, dict):
+                verify_result_payload = dict(inner_verify_result)
+            else:
+                verify_result_payload = {}
+            if (
+                isinstance(verify_result_payload, dict)
+                and verify_result.get("verifier_reward_type")
+                and "reward_type" not in verify_result_payload
+            ):
+                verify_result_payload["reward_type"] = verify_result.get("verifier_reward_type")
             arm0_messages: list[dict[str, Any]] = []
             for msg in messages:
                 if not isinstance(msg, dict):

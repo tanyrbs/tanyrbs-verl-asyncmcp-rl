@@ -1204,6 +1204,166 @@ def extract_filter_group_metrics_from_log(text: str) -> dict[str, Any]:
     }
 
 
+def extract_staleness_metrics_from_log(text: str) -> dict[str, Any]:
+    """Parse real verl v1 off-policy staleness metric from captured trainer output.
+
+    verl prints ``step:<N> - training/off_policy/trajectory_staleness/mean:<v>``
+    from the real Trainer._compute_metrics path.  ``staleness_age`` is the mean
+    of the last up to 3 observed steps (steady-state window).
+    """
+    import re
+
+    pat = re.compile(
+        r"""(?:^|[\s,{"'])["']?(?:training/)?off_policy/trajectory_staleness/mean["']?\s*[:=]\s*["']?"""
+        r"""(?:(?:np|torch)\.[A-Za-z_]+\(\s*)?([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)""",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    vals: list[float] = []
+    for m in pat.finditer(text or ""):
+        try:
+            val = float(m.group(1))
+        except (TypeError, ValueError):
+            continue
+        if val == val and val not in (float("inf"), float("-inf")):
+            vals.append(val)
+    if not vals:
+        return {
+            "values": [],
+            "count": 0,
+            "mean": None,
+            "max": None,
+            "min": None,
+            "last": None,
+            "steady_values": [],
+            "steady_mean": None,
+            "staleness_age": None,
+        }
+    steady = vals[-3:]
+    steady_mean = sum(steady) / len(steady)
+    return {
+        "values": vals,
+        "count": len(vals),
+        "mean": sum(vals) / len(vals),
+        "max": max(vals),
+        "min": min(vals),
+        "last": vals[-1],
+        "steady_values": steady,
+        "steady_mean": steady_mean,
+        "staleness_age": steady_mean,
+    }
+
+
+def extract_staleness_age_from_log(text: str) -> float | None:
+    """Return the steady-state staleness age from real verl trainer logs."""
+    return extract_staleness_metrics_from_log(text).get("staleness_age")
+
+
+def extract_kv_cache_stats_from_log(text: str) -> dict[str, Any]:
+    """Parse real vLLM/verl log evidence for available KV-cache blocks.
+
+    Supports direct ``num_gpu_blocks``/``kv_blocks`` fields, or vLLM's
+    ``GPU KV cache size: <N> tokens`` log with ``block_size`` (default 16).
+    Multiple replicas/ranks are summarized conservatively with ``min``.
+    """
+    import re
+
+    body = text or ""
+    direct_blocks: list[int] = []
+    for m in re.finditer(
+        r"""(?:num_gpu_blocks|kv_cache_blocks|kv_blocks)["']?\s*[:=]\s*["']?(\d+)""",
+        body,
+        re.IGNORECASE,
+    ):
+        try:
+            direct_blocks.append(int(m.group(1)))
+        except ValueError:
+            pass
+    token_sizes: list[int] = []
+    for m in re.finditer(
+        r"""(?:GPU\s+KV\s+cache\s+size|KV\s+cache\s+size)["']?\s*[:=]\s*([\d,]+)\s*tokens""",
+        body,
+        re.IGNORECASE,
+    ):
+        try:
+            token_sizes.append(int(m.group(1).replace(",", "")))
+        except ValueError:
+            pass
+    for m in re.finditer(
+        r"""(?:gpu_kv_cache_size|kv_cache_tokens|kv_cache_size)["']?\s*[:=]\s*["']?([\d,]+)""",
+        body,
+        re.IGNORECASE,
+    ):
+        try:
+            token_sizes.append(int(m.group(1).replace(",", "")))
+        except ValueError:
+            pass
+    block_size: int | None = None
+    for m in re.finditer(
+        r"""block[_-]size["']?\s*[:= ]\s*["']?(\d+)""",
+        body,
+        re.IGNORECASE,
+    ):
+        try:
+            candidate = int(m.group(1))
+        except ValueError:
+            continue
+        if candidate > 0:
+            block_size = candidate
+            break
+    block_size_source = "parsed" if block_size is not None else None
+    if direct_blocks:
+        blocks = min(direct_blocks)
+        return {
+            "kv_blocks": int(blocks),
+            "direct_blocks": direct_blocks,
+            "kv_cache_tokens": (min(token_sizes) if token_sizes else None),
+            "block_size": block_size,
+            "block_size_source": block_size_source,
+            "match_count": len(direct_blocks) + len(token_sizes),
+        }
+    if token_sizes:
+        effective_block_size = block_size if block_size is not None else 16
+        if block_size is None:
+            block_size_source = "vllm_default_16"
+        blocks = min(token_sizes) // effective_block_size
+        return {
+            "kv_blocks": int(blocks) if blocks > 0 else None,
+            "direct_blocks": [],
+            "kv_cache_tokens": min(token_sizes),
+            "block_size": effective_block_size,
+            "block_size_source": block_size_source,
+            "match_count": len(token_sizes),
+        }
+    return {
+        "kv_blocks": None,
+        "direct_blocks": [],
+        "kv_cache_tokens": None,
+        "block_size": block_size,
+        "block_size_source": block_size_source,
+        "match_count": 0,
+    }
+
+
+def extract_peak_vram_from_log(text: str) -> float | None:
+    """Parse real verl worker ``perf/max_memory_allocated_gb`` metric values."""
+    import re
+
+    pat = re.compile(
+        r"""(?:^|[\s,{"'])["']?(?:perf/)?max_memory_allocated_gb["']?\s*[:=]\s*["']?"""
+        r"""(?:(?:np|torch)\.[A-Za-z_]+\(\s*)?([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)""",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    vals: list[float] = []
+    for m in pat.finditer(text or ""):
+        try:
+            val = float(m.group(1))
+        except (TypeError, ValueError):
+            continue
+        if val == val and val not in (float("inf"), float("-inf")) and val > 0:
+            vals.append(val)
+    return max(vals) if vals else None
+
+
 def run_logged_command(
     cmd: list[str],
     *,
