@@ -66,9 +66,9 @@
 
 ---
 
-## 2. 固定 verl 仓库改动（原 5 文件 patch）
+## 2. 内置固定 verl 源码改动（`verl/`，原 5 文件 patch）
 
-固定 verl 仓库：`https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git`（pin commit `b253dad75584b59d22dac788a5a4295778d63259`，tag `asyncmcp-rl-v1`），是 baseline `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4` 的源码快照 + 以下 **5 个**文件改动；`environment.lock` 记录 URL / commit / 5 文件 SHA256，不再使用 patch 文件：
+verl 源码（baseline `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4` + 以下 **5 个**文件改动）直接内置于项目仓库 `verl/` 子目录，随项目一起 commit/push；`environment.lock` 记录 `verl_source = "in-repo"`、`verl_path = "verl"`、快照标识与 5 文件 SHA256，不再使用 patch 文件：
 
 | 上游文件 | 补丁内容 |
 | :--- | :--- |
@@ -78,7 +78,7 @@
 | `verl/trainer/ppo/v1/agent_loop_tq.py` | `GATE5B_ENABLE_PLUGIN=1` 时，`_compute_score` 后检查 `reward_extra_info`：`infra_5xx` 或缺失 `r_task` 即 raise，使 session/prompt 进入失败路径（`failure_keys`），不进入 finished；并同步前序 outputs 的 `reward_score/reward_extra_info`。 |
 | `verl/trainer/ppo/v1/trainer_base.py` | `GATE5B_ENABLE_PLUGIN=1` 时导入 `gate5b.register`；`_compute_advantage` 调用 `v1_advantage_hook` 并把返回写回 `advantages/returns`；无 hook 时走 verl 原生路径。 |
 
-**验证边界**：在真实干净 `verl@9cd40aa` checkout 上已执行 patch 结构 + 5 文件 preimage SHA256 + `git apply --check`（PASS）并应用 patch，改动已固化为上述 pinned 仓库 commit；`environment.lock` 的 `verl_file_hashes` 记录 patched 5 文件 hash。当前**仍未跑真实 GPU 1-step/80-step，未跑真实 OpenEnv/vLLM 评测**；`GATE5B_ENABLE_PLUGIN` 仍由 runner runtime_env 注入。拉取命令见 [README.md](README.md)「拉取与环境准备」。
+**验证边界**：内置 `verl/` 源自真实干净 `verl@9cd40aa` checkout（已通过 5 文件 preimage SHA256 + `git apply --check` 并应用 patch 的源码快照）；`environment.lock` 的 `verl_file_hashes` 记录 patched 5 文件 hash。当前**仍未跑真实 GPU 1-step/80-step，未跑真实 OpenEnv/vLLM 评测**；`GATE5B_ENABLE_PLUGIN` 仍由 runner runtime_env 注入。拉取命令见 [README.md](README.md)「拉取与环境准备」。
 
 ---
 
@@ -104,12 +104,12 @@
 
 ## 5. 诚实边界、当前未验证项与后续模块
 
-- **验证事实**：历史 v1 记录声称临时 CPU smoke（配置组合、import、prompt/schema、support KL、guard、bootstrap 等）通过；M1 做文档/静态与 YAML 解析校验；M2 做静态与临时 CPU compose/字段校验；M4/M5 做拆分前后 CPU baseline 等价/import 校验；M7a/M9a 做临时 CPU mock 校验；固定 verl 仓库已基于真实 `verl@9cd40aa` checkout 校验 patch（preimage + `git apply --check`）并生成 pinned commit。**仍未跑真实 GPU 1-step/80-step，未跑真实 OpenEnv/vLLM 评测**；任何静态检查、CPU mock 或配置解析都不能当作 GPU/真实训练结论。
+- **验证事实**：历史 v1 记录声称临时 CPU smoke（配置组合、import、prompt/schema、support KL、guard、bootstrap 等）通过；M1 做文档/静态与 YAML 解析校验；M2 做静态与临时 CPU compose/字段校验；M4/M5 做拆分前后 CPU baseline 等价/import 校验；M6 做 `rsc_tis` CPU 数值/guard 校验；M7a/M9a 做临时 CPU mock 校验；内置 `verl/` 源自真实 `verl@9cd40aa` checkout 上校验通过（preimage + `git apply --check`）并应用的 5 文件源码快照。**仍未跑真实 GPU 1-step/80-step，未跑真实 OpenEnv/vLLM 评测**；任何静态检查、CPU mock 或配置解析都不能当作 GPU/真实训练结论。
 - **已知待修/待裁决（M2 已修项与现存待办）**：
   1. 已修（M2）：`gate5b.init_model_path` 已加入 base/arms（arm0_rl=null/Base W0；arm1/2a/2b=`runs/arm0_sft/model/merged`）；优先级 CLI 显式（`--model-path` / `--override actor_rollout_ref.model.path`，冲突报错）> config `gate5b.init_model_path` > base default；本地形态缺失 compose fail-closed（提示先跑 Arm0 SFT 或显式 `--model-path`），CLI 显式保持宽松；manifest `key_params.init_model` 记录 `{path, source, detail, is_local, exists}`；
   2. 已修（M2）：seed 单源（root seed 唯一根 + 未显式路径继承；`gate5b.seed_resolution` / manifest `key_params.seeds` 记录 `{value, source, inherited_from?}`；`--override seed` 与嵌套 override 生效）；
   3. 已修（M7a）：`AWMMCPAgentLoop` 每轮按剩余 response budget 注入/收敛 `max_tokens`，assistant merge 后预算耗尽不执行工具，generator 越界 fail-closed，`_truncate_response` 拒绝裁 mask1；真实 verl/GPU 未验证；
   4. 已修（M9a 代码）：Arm0 SFT assistant-only offset 契约整批 fail-closed、span 缺失/截断/无 label skip+计数+记录，不再回退全序列；真实 Qwen3 tokenizer、证据→Arm0 输入桥字段与模板对齐仍待 M9b/后续；
-  5. 已修（M6）：RSC standalone `compute_rsc_tis_loss` 统一为 `global_batch_size * l_norm` 语义并补齐全零 stats，runtime `mount_support_guarded_kl` 保持 pinned verl `agg_loss` 分母不变、补 `global_batch_info` 四键与有效 token raw top-k 行契约 fail-closed；typed config/`global_batch_info`/TQ 布局基于真实 verl 运行未验证（固定 verl 仓库 `D:\00_project\verl-asyncmcp-rl-pinned`，真实 structured config 接受性、vLLM rank-64 `-inf` 输出与 GPU 训练仍待 1-step 验证）；
+  5. 已修（M6）：RSC standalone `compute_rsc_tis_loss` 统一为 `global_batch_size * l_norm` 语义并补齐全零 stats，runtime `mount_support_guarded_kl` 保持 pinned verl `agg_loss` 分母不变、补 `global_batch_info` 四键与有效 token raw top-k 行契约 fail-closed；typed config/`global_batch_info`/TQ 布局基于真实 verl 运行未验证（内置 `verl/` 源码，真实 structured config 接受性、vLLM rank-64 `-inf` 输出与 GPU 训练仍待 1-step 验证）；
   6. Arm 1 TIS 语义、评测 `r_task` 0/1 与训练 ±1/±0.5 的口径统一、BFCL staging/配置字段生效范围、prompt/token 预算最终值，待验收裁决及后续模块；`max_assistant_turns/max_parallel_calls` 的 base ↔ `configs/gate5b_agent_loop.yaml`/构造默认双源保留，待后续 config/loop 模块。
 - **版本规则**：后续主题性改动新建 `DESIGN_v3.md` 并保留 `DESIGN_v2.md`；历史文件不改写旧结论，只在头部保留指向当前版本的快照说明。

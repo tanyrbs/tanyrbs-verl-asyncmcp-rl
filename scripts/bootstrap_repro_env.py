@@ -122,8 +122,10 @@ def load_repro_env_lock(lock_path: str | os.PathLike[str] | None = None) -> dict
     git_commits = data.get("git_commits", {})
     verl_commit = str(git_commits.get("verl_commit", "")).strip()
     verl_repo_url = str(git_commits.get("verl_repo_url") or REPO_URLS["verl"]).strip()
+    verl_in_repo = str(git_commits.get("verl_source", "")).strip().lower() == "in-repo"
+    verl_path = str(git_commits.get("verl_path") or "verl").strip()
     openenv_commit = str(git_commits.get("openenv_commit", "")).strip()
-    if not verl_commit or not openenv_commit:
+    if (not verl_commit and not verl_in_repo) or not openenv_commit:
         raise ReproEnvError("environment.lock git_commits missing verl_commit/openenv_commit")
 
     sections = {
@@ -148,7 +150,13 @@ def load_repro_env_lock(lock_path: str | os.PathLike[str] | None = None) -> dict
                 exclude={"python", "cuda"},
                 vllm_from_lock=True,
             ),
-            "git_repo": {"name": "verl", "url": verl_repo_url, "commit": verl_commit},
+            "git_repo": {
+                "name": "verl",
+                "url": verl_repo_url,
+                "commit": verl_commit,
+                "in_repo": verl_in_repo,
+                "path": verl_path,
+            },
         },
         "openenv": {
             "python": str(sections["openenv"]["python"]).strip(),
@@ -166,6 +174,8 @@ def load_repro_env_lock(lock_path: str | os.PathLike[str] | None = None) -> dict
         "lock_path": str(path),
         "lock_sha256": hashlib.sha256(raw).hexdigest(),
         "git_commits": {"verl": verl_commit, "openenv": openenv_commit},
+        "verl_in_repo": verl_in_repo,
+        "verl_path": verl_path,
         "verl_preimage_sha256": verl_hashes,
         "profiles": profiles,
     }
@@ -287,27 +297,39 @@ def render_install_commands(lock: Mapping[str, Any]) -> str:
     torch_ver = verl["packages"].get("torch", "")
     verl_editable_ver = verl["packages"].get("verl", "")
     other_verl = {k: v for k, v in verl["packages"].items() if k not in ("torch", "verl")}
+    in_repo = bool(verl.get("git_repo", {}).get("in_repo"))
+    rel_verl_path = str(verl.get("git_repo", {}).get("path") or "verl")
     lines: list[str] = [
         "#!/usr/bin/env bash",
         "# Portable reproducible environment bootstrap (Linux / Colab / AutoDL).",
         f"# Single source of truth: {Path(lock['lock_path']).name} sha256={lock['lock_sha256']}",
         "set -euo pipefail",
         "",
-        'VERL_DIR="${VERL_DIR:-$HOME/verl-pinned}"',
+        (f'VERL_DIR="${{VERL_DIR:-$PWD/{rel_verl_path}}}"' if in_repo else 'VERL_DIR="${VERL_DIR:-$HOME/verl-pinned}"'),
         'OPENENV_DIR="${OPENENV_DIR:-$HOME/OpenEnv-pinned}"',
         'WORK_ROOT="${WORK_ROOT:-$HOME/.venvs}"',
-        f'VERL_GIT_URL="${{VERL_GIT_URL:-{verl["git_repo"]["url"]}}}"',
         f'OPENENV_GIT_URL="${{OPENENV_GIT_URL:-{REPO_URLS["openenv"]}}}"',
-        f"VERL_COMMIT={commits['verl']}",
         f"OPENENV_COMMIT={commits['openenv']}",
         "",
-        "# --- pinned git checkouts (outside the repo) ---",
-        'if [ ! -d "$VERL_DIR/.git" ]; then',
-        '  git clone --filter=blob:none --no-checkout "$VERL_GIT_URL" "$VERL_DIR"',
-        "fi",
-        'git -C "$VERL_DIR" fetch --depth 1 origin "$VERL_COMMIT"',
-        'git -C "$VERL_DIR" checkout --detach --force "$VERL_COMMIT"',
-        'test "$(git -C "$VERL_DIR" rev-parse HEAD)" = "$VERL_COMMIT"',
+    ]
+    if in_repo:
+        lines += [
+            f"# --- in-repo pinned verl ({rel_verl_path}/, tracked in this project repo; no patch/extra clone) ---",
+            'test -d "$VERL_DIR/verl" || { echo "missing in-repo verl at $VERL_DIR/verl; run from project root" >&2; exit 1; }',
+        ]
+    else:
+        lines += [
+            f'VERL_GIT_URL="${{VERL_GIT_URL:-{verl["git_repo"]["url"]}}}"',
+            f"VERL_COMMIT={commits['verl']}",
+            "# --- pinned git checkouts (outside the repo) ---",
+            'if [ ! -d "$VERL_DIR/.git" ]; then',
+            '  git clone --filter=blob:none --no-checkout "$VERL_GIT_URL" "$VERL_DIR"',
+            "fi",
+            'git -C "$VERL_DIR" fetch --depth 1 origin "$VERL_COMMIT"',
+            'git -C "$VERL_DIR" checkout --detach --force "$VERL_COMMIT"',
+            'test "$(git -C "$VERL_DIR" rev-parse HEAD)" = "$VERL_COMMIT"',
+        ]
+    lines += [
         'if [ ! -d "$OPENENV_DIR/.git" ]; then',
         '  git clone --filter=blob:none --no-checkout "$OPENENV_GIT_URL" "$OPENENV_DIR"',
         "fi",
@@ -432,13 +454,42 @@ def ensure_pinned_checkout(
 
 
 def ensure_verl_readonly(
-    dest: str | os.PathLike[str],
+    dest: str | os.PathLike[str] | None = None,
     *,
     lock: Mapping[str, Any] | None = None,
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     lock_data = dict(lock) if lock is not None else load_repro_env_lock()
     commit = lock_data["git_commits"]["verl"]
+    if lock_data.get("verl_in_repo"):
+        root = Path(repo_root).resolve()
+        rel_path = str(lock_data.get("verl_path") or "verl")
+        target = (root / rel_path).resolve()
+        if target != root and root not in target.parents:
+            raise ContractViolationError(f"in-repo verl path escapes repo root: {target}")
+        if not (target / "verl").is_dir():
+            raise ReproEnvError(f"in-repo verl package missing at {target / 'verl'}")
+        mismatches: list[str] = []
+        for rel, expected in (lock_data.get("verl_preimage_sha256") or {}).items():
+            path = target / rel
+            if not path.is_file():
+                mismatches.append(rel)
+                continue
+            actual = hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+            if actual != expected:
+                mismatches.append(rel)
+        if mismatches:
+            raise ReproEnvError(f"in-repo verl file hash mismatch: {mismatches[:5]}")
+        return {
+            "ok": True,
+            "repo": "verl",
+            "dest": str(target),
+            "commit": commit,
+            "head": commit,
+            "in_repo": True,
+        }
+    if dest is None or not str(dest).strip():
+        raise ReproEnvError("--ensure-verl-readonly DEST is required when verl_source is not in-repo")
     verl_url = lock_data["profiles"]["verl"]["git_repo"]["url"]
     path = ensure_pinned_checkout(
         dest, url=verl_url, commit=commit, label="verl", repo_root=repo_root
@@ -449,6 +500,7 @@ def ensure_verl_readonly(
         "dest": str(path),
         "commit": commit,
         "head": commit,
+        "in_repo": False,
     }
 
 
@@ -490,8 +542,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--ensure-verl-readonly",
         metavar="DEST",
+        nargs="?",
+        const="",
         default=None,
-        help="Ensure pinned verl checkout at DEST outside repo root",
+        help="Verify in-repo verl/ (or ensure external pinned checkout at DEST when lock is not in-repo)",
     )
     ap.add_argument(
         "--ensure-openenv-readonly",
@@ -513,8 +567,8 @@ def main(argv: list[str] | None = None) -> int:
             report = check_current_env(args.profile, lock=lock)
             print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
             return 0 if report["ok"] else 1
-        if args.ensure_verl_readonly:
-            report = ensure_verl_readonly(args.ensure_verl_readonly, lock=lock)
+        if args.ensure_verl_readonly is not None:
+            report = ensure_verl_readonly(args.ensure_verl_readonly or None, lock=lock)
             print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
         if args.ensure_openenv_readonly:

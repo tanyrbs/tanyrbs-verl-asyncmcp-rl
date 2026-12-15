@@ -12,33 +12,29 @@
 - `configs/`：`base.yaml` + `hardware/autodl_4x4090.yaml` + `arms/{arm0_sft,arm0_rl,arm1_dapo,arm2a_sfc,arm2b_rsc}.yaml` + `eval/{awm_unseen,bfcl_v4}.yaml`；运行时按 `base <- hardware <- arm <- overrides` 用 OmegaConf 组合。
 - `src/gate5b/`：agent loop、共享 prompt/schema、reward、advantage、RSC loss 钩子、boundary/pool 构建、Arm0 SFT 构建、统计、telemetry、runner（`runner.py` 为兼容 façade + `runner_*.py` 子模块）。
 - `scripts/`：`train_verl.py`（训练主入口）、`eval_base_awm_unseen.py`、`eval_base_bfcl.py`、`build_arm0_sft_dataset.py`、`train_arm0_sft.py`、`export_arm0_messages.py`、`build_prod_pool_2000.py`、`merge_pool_outcomes.py`、`awm_env_server.py`、`bootstrap_repro_env.py`、`audit_tool_schema_lengths.py`。
-- verl 固定仓库：`https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git`（baseline `verl@9cd40aa` + 5 文件插件 hooks；pin commit `b253dad75584b59d22dac788a5a4295778d63259` / tag `asyncmcp-rl-v1`；`environment.lock` 记录 URL/commit/文件 hash，不再使用 patch 文件）。
+- `verl/`：项目内置的固定 verl 源码（baseline `verl@9cd40aa` + 5 文件插件 hooks；不再单独 clone、不再打 patch；随项目一起 commit/push）。
 - `runs/<run_id>/manifest.json`：统一记录 resolved config、git SHA、数据 SHA256、关键参数与日志路径。
 
 ## 拉取与环境准备
 
-### 1) 本仓库
-从 GitHub 拉取本仓库并 checkout 到精确 commit/tag（每次训练的 `manifest.json` 记录 `git_head`；仓库不提交 `runs/`、`hf_cache/`、`models/`、`verl/`、`OpenEnv/`）：
+### 1) 本仓库（项目 + verl 一体化）
+项目代码和带改动的 verl 源码在**同一个仓库**：仓库根是项目（`configs/`、`src/gate5b/`、`scripts/`、文档），`verl/` 子目录是固定 verl 源码。clone 一次即可（每次训练的 `manifest.json` 记录 `git_head`；`runs/`、`hf_cache/`、`models/`、`OpenEnv/` 不入库）：
 
 ```bash
-git clone <AsyncMCP-RL-v2 GitHub URL> AsyncMCP-RL-v2
+git clone https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git AsyncMCP-RL-v2
 cd AsyncMCP-RL-v2
 git checkout <commit-or-tag>
 ```
 
-### 2) verl（固定 GitHub 仓库）
-唯一基线来源是 `environment.lock`：`verl_repo_url = https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git`，`verl_commit = b253dad75584b59d22dac788a5a4295778d63259`（tag `asyncmcp-rl-v1`），它是 `verl@9cd40aac...` 源码快照 + 5 文件插件改动；不再需要 patch 文件。
+### 2) verl（项目内置 `verl/`，无需第二次 clone / 无 patch）
+`verl/` 是 baseline `verl@9cd40aa` 的源码 + 5 文件插件改动，随项目 git 管理；`environment.lock` 记录 baseline/快照标识与 5 文件 SHA256。
 
 ```bash
-# checkout 必须在 repo root 之外，并保持干净（不要手改 clone，改 verl 请走 pinned 仓库提交）
-python scripts/bootstrap_repro_env.py --ensure-verl-readonly "$HOME/verl-pinned"
-# 等价于：
-# git clone https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git "$HOME/verl-pinned"
-# git -C "$HOME/verl-pinned" checkout b253dad75584b59d22dac788a5a4295778d63259
-# 训练时传 --verl-dir "$HOME/verl-pinned"，或 export VERL_DIR / GATE5B_VERL_DIR 指向该目录
+python scripts/bootstrap_repro_env.py --ensure-verl-readonly   # 校验内置 verl/ 文件 hash
+# 训练时传 --verl-dir ./verl（或 export VERL_DIR="$PWD/verl" / GATE5B_VERL_DIR）
 ```
-- `bootstrap_repro_env.py` 从 `environment.lock` 读取 `verl_repo_url` 与 `verl_commit` 自动 clone/fetch/checkout；`--print-install-commands` 生成的脚本同样使用 lock 中的 URL/commit。
-- 以后每次本地 verl 改动：在 pinned verl 仓库 commit → push → 打新 tag → 更新 `environment.lock` 的 `verl_commit` / `verl_tag` / `verl_file_hashes`（项目代码无需改）。
+- 以后每次改 verl：直接修改 `verl/...` → 与项目一起 `git commit` / `git push`（不再有独立 verl repo / patch 文件）。
+- `bootstrap_repro_env.py` 从 `environment.lock` 读取 `verl_source = "in-repo"` / `verl_path = "verl"`；`--print-install-commands` 生成的脚本会直接 `pip install -e "$PWD/verl"`，不再 clone verl。
 
 ### 3) OpenEnv（固定 `be4c714`）
 ```bash
@@ -66,7 +62,7 @@ Windows 本地只做 CPU/静态检查；训练与真实评测在 Linux（Colab /
 # 模型起点：Arm1/2a/2b 的 config 默认 gate5b.init_model_path=runs/arm0_sft/model/merged
 # （目录不存在会在 compose 阶段 fail-closed；可显式 --model-path 覆盖）；Arm0-RL 为 null，默认 Base。
 python scripts/train_verl.py --hardware autodl_4x4090 --arm arm2b_rsc \
-  --verl-dir "$HOME/verl-pinned" --train-files runs/pool_prod_2000.jsonl \
+  --verl-dir "$PWD/verl" --train-files runs/pool_prod_2000.jsonl \
   --val-files runs/awm_unseen_250.jsonl --out-dir runs/arm2b_80step --dry-run
 
 # Arm 0 SFT 数据与训练（默认输出 runs/arm0_sft/model/merged + gate5b_merge_meta.json）
@@ -134,10 +130,10 @@ scp -r ./hf_cache/Qwen3-4B-Instruct-2507 root@<autodl-host>:/root/autodl-tmp/hf_
 scp -r ./awm_data root@<autodl-host>:/root/autodl-tmp/awm_data/
 # 2) AutoDL 上把路径显式传给脚本
 export GATE5B_MODEL_PATH=/root/autodl-tmp/hf_cache/Qwen3-4B-Instruct-2507
-python scripts/train_verl.py --hardware autodl_4x4090 --arm arm2b_rsc --verl-dir /root/verl-pinned \
+python scripts/train_verl.py --hardware autodl_4x4090 --arm arm2b_rsc --verl-dir ./verl \
   --train-files <pool_prod_2000.jsonl> --val-files <awm_unseen_250.jsonl>
 # 3) 结果回传本地再归档到 Drive（或直接从 AutoDL 上传到 Drive 可访问的机器）
 ```
-把大权重/数据放在持久数据盘（如 `/root/autodl-tmp/`）和 `/root/verl-pinned`（仓库外），不要放进 git 仓库。
+把大权重/数据放在持久数据盘（如 `/root/autodl-tmp/`）；`verl/` 随项目一起 clone，不需要单独上传。
 
-> 当前口径说明：Arm 起点矩阵、实际 config 字段与预算、RL seed 覆盖规则（root seed 单源，`--override seed` 生效）、训练/评测 `r_task` 口径差异（训练 ±1/±0.5 vs AWM eval 0/1）、固定 verl 仓库的 5 文件改动与“仅静态/CPU 未验证 GPU”边界统一见 [DESIGN_v2.md](DESIGN_v2.md)。
+> 当前口径说明：Arm 起点矩阵、实际 config 字段与预算、RL seed 覆盖规则（root seed 单源，`--override seed` 生效）、训练/评测 `r_task` 口径差异（训练 ±1/±0.5 vs AWM eval 0/1）、内置 `verl/` 的 5 文件改动与“仅静态/CPU 未验证 GPU”边界统一见 [DESIGN_v2.md](DESIGN_v2.md)。

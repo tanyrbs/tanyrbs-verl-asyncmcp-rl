@@ -16,8 +16,8 @@ RSC (Support-aligned Reward/Score Centering):
   only ``rsc_tis`` and ``sfc_kl`` (no parallel DAPO loss implementation).
 
 Runtime configuration is read exclusively from the typed
-``policy_loss.rollout_correction`` block (pre-modified in the fixed verl repo
-``D:\00_project\verl-asyncmcp-rl-pinned``, pinned verl@9cd40aa): ``gate5b_loss_mode``,
+``policy_loss.rollout_correction`` block (pre-modified in the in-repo ``verl/``
+source, baseline verl@9cd40aa): ``gate5b_loss_mode``,
 ``rsc_beta``, ``rsc_lambda_leak``, ``sfc_beta_0``; TIS cap is the native
 ``rollout_is_threshold``.  Missing, non-finite, or arm-mismatched fields fail
 closed.
@@ -857,8 +857,8 @@ def mount_support_guarded_kl(
     loss_mode: str | None = None,
     sfc_beta_0: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Support/KL hook called by ``score_centering_ppo_loss`` from the fixed
-    verl repo ``D:\00_project\verl-asyncmcp-rl-pinned``.
+    """Support/KL hook called by ``score_centering_ppo_loss`` from the in-repo
+    ``verl/`` source (baseline verl@9cd40aa).
 
     Parameters come exclusively from the typed
     ``policy_loss.rollout_correction`` block (mirrored by the runner):

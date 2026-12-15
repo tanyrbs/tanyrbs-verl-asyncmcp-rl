@@ -12,6 +12,7 @@
 ├── DESIGN_v1.md / SFT_RL_DESIGN_v1.md（历史快照）
 ├── README.md / HANDOFF.md / AGENTS.md / OWNERS.md
 ├── environment.lock
+├── verl/                                        # 内置 pinned verl 源码（baseline 9cd40aa + 5 文件 hooks）
 ├── configs/
 │   ├── base.yaml
 │   ├── hardware/autodl_4x4090.yaml
@@ -85,7 +86,7 @@
 | :--- | :--- | :--- |
 | 包与项目 | `src/gate5b/`、`pyproject.toml` `gate5b`/`gate5b*` | `src/asyncmcp_rl/`、`asyncmcp-rl`/`asyncmcp_rl*` |
 | 导入与入口 | `from gate5b...`、`_target_: gate5b.awm_agent_loop.AWMMCPAgentLoop`、`src/gate5b/reward.py` | `asyncmcp_rl.*`、`configs/base.yaml` reward 路径改 `src/asyncmcp_rl/reward.py` |
-| verl 固定仓库 | 原 patch（已并入 `tanyrbs-verl-asyncmcp-rl`）内的 `gate5b.register/rsc_tis` 与 `gate5b_*` 局部名 | 新 pinned verl commit 中改为 `asyncmcp_rl.register/rsc_tis` 与 `asyncmcp_rl_*`（typed 字段冻结不改） |
+| 内置 `verl/` | 原 patch 内的 `gate5b.register/rsc_tis` 与 `gate5b_*` 局部名 | 改名为 `asyncmcp_rl.register/rsc_tis` 与 `asyncmcp_rl_*`（typed 字段冻结不改） |
 | config 根键 | `gate5b`、`gate5b.loss_mode`、`gate5b.seed_resolution`、`gate5b.init_model_resolution` | `asyncmcp_rl`、`asyncmcp_rl.loss_mode`、`asyncmcp_rl.seed_resolution`、`asyncmcp_rl.init_model_resolution` |
 | config 路径/输出 | `configs/gate5b_agent_loop.yaml`、`gate5b_autodl`、`runs/gate5b_autodl/checkpoints` | `configs/asyncmcp_rl_agent_loop.yaml`、`asyncmcp_rl_autodl`、`runs/asyncmcp_rl_autodl/checkpoints` |
 | 环境变量 | `GATE5B_{ENABLE_PLUGIN,SHM_DIR,AWM_SERVER_URL,EVIDENCE_DIR,MODEL_PATH,SRC_DIR}`、`GATE5B_VERL_DIR` | `ASYNC_MCP_RL_{...}`；`GATE5B_VERL_DIR` 合入已有 `VERL_DIR` |
@@ -96,8 +97,8 @@
 
 - **deferred freeze**：轨迹 schema 与产物/schema 常量在 M3a–M3c 不改；若未来要改名必须显式升 schema/版本并单独成模块。
 - **兼容边界**：`runs/*/manifest.json` 与旧 resolved config 仅作只读历史、不迁移；旧产物名/schema 保留因此仍可读；新 manifest 顶层 schema 不变，M3b 后嵌入 config 根键为新名。
-- **无 alias、分阶段原子更新**：按 M3a→M3b→M3c 每阶段独立提交；verl 固定仓库的每次改动 commit/push 新 tag 并更新 `environment.lock`。
-- **M3a**：包与 import/局部命名（`src/gate5b`→`src/asyncmcp_rl`、pyproject、`_target_`/reward 路径、固定 verl 仓库内容）；typed 字段与 config 根键不动。
+- **无 alias、分阶段原子更新**：按 M3a→M3b→M3c 每阶段独立提交；内置 `verl/` 改动随项目一起 commit/push，并同步 `environment.lock` 的 5 文件 hash。
+- **M3a**：包与 import/局部命名（`src/gate5b`→`src/asyncmcp_rl`、pyproject、`_target_`/reward 路径、内置 `verl/` 源码）；typed 字段与 config 根键不动。
 - **M3b**：config 根键 `gate5b`→`asyncmcp_rl`（含 resolution 字段）、`agent_loop` yaml 与 hardware 输出名；reader/writer 同步，不提供双根 fallback。
 - **M3c**：env/指标/诊断/服务/工具标签（`GATE5B_*`→`ASYNC_MCP_RL_*`，`GATE5B_VERL_DIR` 合入 `VERL_DIR`，不保留双 env 链）；产物/schema 仍 deferred freeze。
 

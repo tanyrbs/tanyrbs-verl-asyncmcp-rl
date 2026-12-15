@@ -10,7 +10,7 @@ compose config + manifest.
 
 Examples:
   python scripts/train_verl.py --arm arm2b_rsc --steps 80 \
-    --verl-dir /path/to/verl@9cd40aa \
+    --verl-dir ./verl \
     --train-files runs/pool_prod_2000.jsonl \
     --val-files runs/awm_unseen_250.jsonl \
     --out-dir runs/arm2b_rsc_80step
@@ -60,7 +60,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--hardware", default="autodl_4x4090", help="configs/hardware/<name>.yaml")
     ap.add_argument("--arm", default="arm2b_rsc", help="configs/arms/<name>.yaml")
-    ap.add_argument("--verl-dir", default=None, help="verl@9cd40aa checkout (or VERL_DIR / GATE5B_VERL_DIR)")
+    ap.add_argument("--verl-dir", default=None, help="verl source dir, normally ./verl (or VERL_DIR / GATE5B_VERL_DIR)")
     ap.add_argument("--out-dir", default=None, help="run directory (config, manifest, logs, checkpoints)")
     ap.add_argument("--model-path", default=None, help="override base model path")
     ap.add_argument("--train-files", default=None, help="training prompt JSONL/parquet")

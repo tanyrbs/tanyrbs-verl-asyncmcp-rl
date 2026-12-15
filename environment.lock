@@ -1,5 +1,5 @@
 # AsyncMCP-RL Frozen Baseline Lockfile
-# Updated: 2026-12-15 — pinned verl repo migration (baseline verl@9cd40aa + 5-file asyncmcp-rl hooks)
+# Updated: 2026-12-15 — in-repo verl/ pinned source (baseline verl@9cd40aa + 5-file asyncmcp-rl hooks)
 
 [hardware_probe_colab]
 gpu = "NVIDIA L4"
@@ -12,6 +12,8 @@ ram_gib = 52.96
 dev_shm_gib = 25.54
 
 [git_commits]
+verl_source = "in-repo"
+verl_path = "verl"
 verl_repo_url = "https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git"
 verl_commit = "b253dad75584b59d22dac788a5a4295778d63259"
 verl_tag = "asyncmcp-rl-v1"

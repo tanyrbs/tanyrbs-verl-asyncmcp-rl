@@ -4,7 +4,6 @@ hf_cache/
 models/
 .venv/
 envs/
-verl/
 OpenEnv/
 
 # Logs, caches, and outputs
