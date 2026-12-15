@@ -1,7 +1,8 @@
 # Arm 0 (lightweight SFT): simple RFT/STaR-style data pipeline.
 # Base rollouts on the training subset -> official verifier filter
-# (r_task > 0 and complete verified metadata) -> dedup + hallucinated-tool
-# rejection -> Hermes/Qwen3 SFT JSONL with the real AWM tool schemas.
+# (verified=true, complete verifier metadata, finite r_task > 0, normal
+# boundary, non-infra) -> dedup + undeclared/hallucinated-tool rejection ->
+# Hermes/Qwen3 SFT JSONL with the exact AWM tool schema + fingerprint.
 model: Qwen/Qwen3-4B-Instruct-2507
 lora_r: 32
 lora_alpha: 32
@@ -9,19 +10,8 @@ merge_on_export: true
 seed: 2026
 num_train_epochs: 1.2
 max_seq_len: 8192
-max_prompt_length: 8192
-
-dataset:
-  min_r_task: 0.0
-  require_verified_metadata: true
-  dedup: true
-  reject_hallucinated_tools: true
-  input_schema: trajectory_jsonl
-  output_dir: runs/arm0_sft
 
 trainer:
-  script: scripts/train_arm0_sft.py
-  backend: transformers_peft_lora_sft
   output_dir: runs/arm0_sft/model
   gradient_checkpointing: true
   assistant_only_loss: true

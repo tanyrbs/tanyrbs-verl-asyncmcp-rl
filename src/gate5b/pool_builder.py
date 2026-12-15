@@ -45,7 +45,7 @@ from .boundary_gen import (
     word_tokens_whitespace,
     ngram_shingles,
 )
-from .env_adapter import sha256_file
+from .env_adapter import FROZEN_DIR, QUARANTINED_TRAIN_TASKS, sha256_file
 from .p0_contracts import validate_prod_pool_composition
 from .telemetry import collect_git_provenance, verify_sha256_manifest, write_sha256_manifest
 
@@ -69,6 +69,28 @@ BUCKET_HEAVY = "bucket_heavy"
 
 class PoolBuildError(RuntimeError):
     pass
+
+
+def _strict_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text and (text.isdigit() or (text[0] in "+-" and text[1:].isdigit())):
+            return int(text)
+    return None
+
+
+def _assert_not_frozen_output(out_dir: str | Path) -> Path:
+    out_path = Path(out_dir)
+    resolved = out_path.resolve()
+    try:
+        resolved.relative_to(FROZEN_DIR.resolve())
+    except ValueError:
+        return out_path
+    raise PoolBuildError(f"refusing to write output inside frozen data directory: {resolved}")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -107,10 +129,6 @@ def tool_bucket_policy(
         "dynamic_prompt_token_cap": DYNAMIC_PROMPT_TOKEN_CAP,
         "max_num_tools_std": STD_MAX_NUM_TOOLS,
         "max_num_tools_heavy": HEAVY_MAX_NUM_TOOLS,
-        "stage_a_smoke": {
-            "max_num_tools": STD_MAX_NUM_TOOLS,
-            "note": "Stage A 1-step smoke only (runner.py default max_num_tools=42).",
-        },
         "buckets": {
             BUCKET_STD: {
                 "rule": f"num_tools <= {STD_MAX_NUM_TOOLS}",
@@ -134,7 +152,7 @@ def tool_bucket_policy(
         "unseen_heavy_tasks": unseen_buckets[BUCKET_HEAVY] if unseen_buckets else None,
         "unseen_coverage_note": (
             "unseen 250 contains high-tool tasks (num_tools>42); training must retain bucket_heavy "
-            "and must not apply the max_num_tools=42 smoke cap globally."
+            "and must not apply the max_num_tools=42 hard cap globally."
             if unseen_buckets and unseen_buckets[BUCKET_HEAVY] > 0
             else "no unseen heavy tasks observed"
         ),
@@ -267,8 +285,6 @@ def emit_screening_candidates(
     train_path = Path(train_csv) if train_csv is not None else None
     source_sha = sha256_file(train_path) if train_path and train_path.exists() else ""
     if not source_sha:
-        from .env_adapter import FROZEN_DIR
-
         source_sha = sha256_file(FROZEN_DIR / "awm_train_candidates.csv")
     normal_candidates = [
         _make_normal_candidate(row, idx=i, seed=seed, source_sha=source_sha)
@@ -352,14 +368,12 @@ def emit_screening_candidates(
         name: sum(1 for c in boundary_candidates if c["boundary_mode"] == name)
         for name in BOUNDARY_SUBCLASSES
     }
-    out_path = Path(out_dir)
+    out_path = _assert_not_frozen_output(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     candidates_path = out_path / "candidates.jsonl"
     with candidates_path.open("w", encoding="utf-8", newline="\n") as f:
         for cand in candidates:
             f.write(json.dumps(cand, ensure_ascii=False, sort_keys=True) + "\n")
-
-    from .env_adapter import FROZEN_DIR
 
     unseen_path = Path(unseen_csv) if unseen_csv is not None else FROZEN_DIR / "awm_unseen_250.csv"
     train_path_eff = Path(train_csv) if train_csv is not None else FROZEN_DIR / "awm_train_candidates.csv"
@@ -468,45 +482,43 @@ def _parse_outcome_row(row: Mapping[str, Any], idx: int) -> dict[str, Any]:
         raise PoolBuildError(f"outcome[{idx}] missing prompt_id")
     if not scenario:
         raise PoolBuildError(f"outcome[{idx}] missing scenario")
-    try:
-        task_idx = int(row.get("task_idx"))
-    except (TypeError, ValueError) as exc:
-        raise PoolBuildError(f"outcome[{idx}] invalid/missing task_idx: {row.get('task_idx')!r}") from exc
+    task_idx = _strict_int(row.get("task_idx"))
+    if task_idx is None:
+        raise PoolBuildError(f"outcome[{idx}] invalid/missing task_idx: {row.get('task_idx')!r}")
 
-    k_raw = None
+    k_values: list[int] = []
     for key in ("k_rollouts", "k4_total", "screen_valid", "total_rollouts"):
-        if row.get(key) is not None:
-            k_raw = row.get(key)
-            break
-    try:
-        k = int(k_raw) if k_raw is not None else None
-    except (TypeError, ValueError) as exc:
-        raise PoolBuildError(f"outcome[{idx}] invalid k_rollouts={k_raw!r}") from exc
+        if key in row and row.get(key) is not None:
+            val = _strict_int(row.get(key))
+            if val is None:
+                raise PoolBuildError(f"outcome[{idx}] invalid {key}={row.get(key)!r}")
+            k_values.append(val)
+    if not k_values:
+        raise PoolBuildError(f"outcome[{idx}] missing k_rollouts")
+    if len(set(k_values)) > 1:
+        raise PoolBuildError(f"outcome[{idx}] conflicting k_rollouts aliases: {k_values!r}")
+    k = k_values[0]
     if k != DEFAULT_K_ROLLOUTS:
         raise PoolBuildError(
-            f"outcome[{idx}] prompt={prompt_id} k_rollouts={k_raw!r} != locked K={DEFAULT_K_ROLLOUTS}"
+            f"outcome[{idx}] prompt={prompt_id} k_rollouts={k!r} != locked K={DEFAULT_K_ROLLOUTS}"
         )
 
-    pass_raw = None
+    pass_values: list[int] = []
     for key in ("pass_count", "k4_pass", "screen_pass"):
-        if row.get(key) is not None:
-            pass_raw = row.get(key)
-            break
-    if pass_raw is not None:
-        if isinstance(pass_raw, bool):
-            raise PoolBuildError(f"outcome[{idx}] invalid bool pass_count")
-        try:
-            pass_count = int(pass_raw)
-        except (TypeError, ValueError) as exc:
-            raise PoolBuildError(f"outcome[{idx}] invalid pass_count={pass_raw!r}") from exc
-        if not (0 <= pass_count <= DEFAULT_K_ROLLOUTS):
-            raise PoolBuildError(
-                f"outcome[{idx}] pass_count={pass_count} outside [0,{DEFAULT_K_ROLLOUTS}]"
-            )
-    else:
-        pass_count = None
+        if key in row and row.get(key) is not None:
+            val = _strict_int(row.get(key))
+            if val is None:
+                raise PoolBuildError(f"outcome[{idx}] invalid {key}={row.get(key)!r}")
+            if not (0 <= val <= DEFAULT_K_ROLLOUTS):
+                raise PoolBuildError(
+                    f"outcome[{idx}] {key}={val} outside [0,{DEFAULT_K_ROLLOUTS}]"
+                )
+            pass_values.append(val)
+    if len(set(pass_values)) > 1:
+        raise PoolBuildError(f"outcome[{idx}] conflicting pass_count aliases: {pass_values!r}")
+    pass_count = pass_values[0] if pass_values else None
 
-    declared_raw = None
+    declared_values: list[str] = []
     for key in (
         "candidate_class",
         "candidate_status",
@@ -518,18 +530,32 @@ def _parse_outcome_row(row: Mapping[str, Any], idx: int) -> dict[str, Any]:
         "status",
         "classification",
     ):
-        if row.get(key) is not None:
-            declared_raw = row.get(key)
-            break
-    declared = _normalize_class_name(declared_raw) if declared_raw is not None else ""
-    is_infra = bool(row.get("is_infra_5xx", False))
+        if key in row and row.get(key) is not None:
+            raw = row.get(key)
+            if not isinstance(raw, str):
+                raise PoolBuildError(f"outcome[{idx}] invalid {key} type: {raw!r}")
+            norm = _normalize_class_name(raw)
+            if not norm:
+                continue
+            if norm not in _CLASS_ALIASES:
+                raise PoolBuildError(f"outcome[{idx}] unknown candidate_class={raw!r}")
+            declared_values.append(_CLASS_ALIASES[norm])
+    if len(set(declared_values)) > 1:
+        raise PoolBuildError(f"outcome[{idx}] conflicting candidate_class aliases: {declared_values!r}")
+    declared = declared_values[0] if declared_values else ""
+
+    is_infra = False
+    for key in ("is_infra_5xx", "infra_5xx"):
+        if key in row:
+            raw = row.get(key)
+            if not isinstance(raw, bool):
+                raise PoolBuildError(f"outcome[{idx}] {key} must be bool, got {raw!r}")
+            is_infra = is_infra or raw
     if is_infra:
         declared = "dropped_5xx"
 
     if declared:
-        if declared not in _CLASS_ALIASES:
-            raise PoolBuildError(f"outcome[{idx}] unknown candidate_class={declared_raw!r}")
-        cls = _CLASS_ALIASES[declared]
+        cls = declared
     elif pass_count is not None:
         if pass_count == 4:
             cls = "all_pass"
@@ -562,30 +588,54 @@ def _parse_outcome_row(row: Mapping[str, Any], idx: int) -> dict[str, Any]:
                 f"outcome[{idx}] prompt={prompt_id} class=all_fail inconsistent pass_count={pass_count}"
             )
         pass_count = 0 if pass_count is None else pass_count
-    # dropped_5xx allows pass_count None or 0..4
 
-    mode_raw = None
+    mode_values: list[str] = []
+    mode_raw: Any = None
     for key in ("boundary_mode", "track_b_subclass", "boundary_subclass", "subclass"):
-        if row.get(key) is not None:
-            mode_raw = row.get(key)
-            break
-    mode = str(mode_raw or "normal")
+        if key in row and row.get(key) is not None:
+            raw = row.get(key)
+            if not isinstance(raw, str):
+                raise PoolBuildError(f"outcome[{idx}] invalid {key} type: {raw!r}")
+            val = raw.strip()
+            if not val:
+                continue
+            mode_values.append(val)
+            if mode_raw is None:
+                mode_raw = raw
+    if len(set(mode_values)) > 1:
+        raise PoolBuildError(f"outcome[{idx}] conflicting boundary_mode aliases: {mode_values!r}")
+    mode = mode_values[0] if mode_values else "normal"
     if mode not in ("normal", *BOUNDARY_SUBCLASSES):
         raise PoolBuildError(f"outcome[{idx}] invalid boundary_mode={mode_raw!r}")
-    if pass_count is not None and pass_count not in (0, 1, 2, 3, 4):
-        raise PoolBuildError(f"outcome[{idx}] invalid pass_count={pass_count}")
+    expected_track = "A" if mode == "normal" else "B"
+    if "track" in row and row.get("track") is not None:
+        raw_track = row.get("track")
+        if not isinstance(raw_track, str) or raw_track != expected_track:
+            raise PoolBuildError(
+                f"outcome[{idx}] conflicting track={raw_track!r} for boundary_mode={mode!r}"
+            )
+    expected_subclass = mode if mode != "normal" else None
+    if "boundary_subclass" in row and row.get("boundary_subclass") is not None:
+        raw_sub = row.get("boundary_subclass")
+        if not isinstance(raw_sub, str) or raw_sub != expected_subclass:
+            raise PoolBuildError(
+                f"outcome[{idx}] conflicting boundary_subclass={raw_sub!r} for boundary_mode={mode!r}"
+            )
+    if "boundary_spec" in row and row.get("boundary_spec") is not None and not isinstance(row.get("boundary_spec"), dict):
+        raise PoolBuildError(f"outcome[{idx}] boundary_spec must be a mapping")
 
     normalized = dict(row)
     normalized["prompt_id"] = prompt_id
     normalized["scenario"] = scenario
     normalized["task_idx"] = task_idx
     normalized["boundary_mode"] = mode
-    normalized["boundary_subclass"] = mode if mode != "normal" else None
-    normalized["track"] = "A" if mode == "normal" else "B"
+    normalized["boundary_subclass"] = expected_subclass
+    normalized["track"] = expected_track
     normalized["k_rollouts"] = k
     normalized["pass_count"] = pass_count
     normalized["normalized_class"] = cls
     normalized["candidate_class"] = cls
+    normalized["is_infra_5xx"] = bool(is_infra)
     return normalized
 
 
@@ -675,14 +725,16 @@ def build_from_outcomes(
     if unseen_csv is not None:
         kwargs["unseen_csv"] = unseen_csv
     clean_rows, quarantined, unseen_rows = load_clean_training_rows(**kwargs)
-    from .env_adapter import FROZEN_DIR
-
     train_path_eff = Path(train_csv) if train_csv is not None else FROZEN_DIR / "awm_train_candidates.csv"
     unseen_path_eff = Path(unseen_csv) if unseen_csv is not None else FROZEN_DIR / "awm_unseen_250.csv"
     source_sha = sha256_file(train_path_eff)
     unseen_sha = sha256_file(unseen_path_eff)
     unseen_envs = {str(r.get("scenario")) for r in unseen_rows}
     train_envs = {str(r.get("scenario")) for r in clean_rows}
+    clean_source_rows = {
+        (str(r.get("scenario")), int(r.get("task_idx"))): r for r in clean_rows
+    }
+    clean_pairs = set(clean_source_rows)
 
     raw_outcomes: list[dict[str, Any]] = []
     with outcomes_p.open(encoding="utf-8") as f:
@@ -702,15 +754,43 @@ def build_from_outcomes(
     normalized_outcomes = [_parse_outcome_row(row, i) for i, row in enumerate(raw_outcomes)]
     if len({r["prompt_id"] for r in normalized_outcomes}) != len(normalized_outcomes):
         raise PoolBuildError("duplicate prompt_id in outcomes")
-    # Validate every input candidate belongs to the 735 training environments and does not leak unseen.
+    # Validate every input candidate belongs to the 735 clean training pairs and
+    # matches the frozen task/schema provenance; never trust outcome metadata alone.
     for idx, row in enumerate(normalized_outcomes):
-        if row["scenario"] not in train_envs:
+        pair = (row["scenario"], row["task_idx"])
+        if pair in QUARANTINED_TRAIN_TASKS:
+            raise PoolBuildError(f"outcome[{idx}] quarantined task rejected: {pair}")
+        if row["scenario"] not in train_envs or pair not in clean_pairs:
             raise PoolBuildError(
-                f"outcome[{idx}] scenario {row['scenario']!r} not in 735 clean training "
-                "environments (unseen leak rejected)"
+                f"outcome[{idx}] ({row['scenario']!r}, {row['task_idx']!r}) is not in the clean "
+                "735-env training pairs (unseen/quarantined/unknown rejected)"
             )
         if row["boundary_mode"] != "normal" and row["boundary_mode"] not in BOUNDARY_SUBCLASSES:
             raise PoolBuildError(f"outcome[{idx}] invalid boundary_mode={row['boundary_mode']!r}")
+        source_row = clean_source_rows[pair]
+        frozen_schema = str(source_row.get("schema_sig", "") or "")
+        outcome_schema = str(row.get("schema_sig", "") or "")
+        if outcome_schema != frozen_schema:
+            raise PoolBuildError(
+                f"outcome[{idx}] schema_sig={outcome_schema!r} != frozen schema_sig={frozen_schema!r}"
+            )
+        frozen_task = str(source_row.get("task", "") or "")
+        task = str(row.get("task", "") or "")
+        if row["boundary_mode"] == "normal":
+            if normalize_task_text(task) != normalize_task_text(frozen_task):
+                raise PoolBuildError(f"outcome[{idx}] normal task text does not match frozen clean row")
+        else:
+            original_task = row.get("original_task")
+            if original_task is not None and str(original_task).strip():
+                if normalize_task_text(str(original_task)) != normalize_task_text(frozen_task):
+                    raise PoolBuildError(
+                        f"outcome[{idx}] boundary original_task does not match frozen clean row"
+                    )
+        outcome_csv_sha = row.get("source_csv_sha256")
+        if outcome_csv_sha not in (None, "") and str(outcome_csv_sha) != source_sha:
+            raise PoolBuildError(
+                f"outcome[{idx}] source_csv_sha256={outcome_csv_sha!r} != frozen source {source_sha!r}"
+            )
     _check_outcome_overlap(normalized_outcomes, unseen_rows)
 
     counts = {"all_pass": 0, "all_fail": 0, "mixed": 0, "dropped_5xx": 0, "unclassified": 0}
@@ -810,7 +890,29 @@ def build_from_outcomes(
     }
     pool_rows: list[dict[str, Any]] = []
     for row in selected:
-        num_tools = int(row.get("num_tools") or 0)
+        num_tools_raw = row.get("num_tools")
+        if num_tools_raw is None:
+            num_tools = 0
+        else:
+            num_tools = _strict_int(num_tools_raw)
+            if num_tools is None or num_tools < 0:
+                raise PoolBuildError(
+                    f"selected outcome {row['prompt_id']} invalid num_tools={num_tools_raw!r}"
+                )
+        num_tables_raw = row.get("num_tables")
+        if num_tables_raw is None:
+            num_tables = 0
+        else:
+            num_tables = _strict_int(num_tables_raw)
+            if num_tables is None or num_tables < 0:
+                raise PoolBuildError(
+                    f"selected outcome {row['prompt_id']} invalid num_tables={num_tables_raw!r}"
+                )
+        boundary_spec = row.get("boundary_spec")
+        if boundary_spec is None:
+            boundary_spec = {}
+        elif not isinstance(boundary_spec, dict):
+            raise PoolBuildError(f"selected outcome {row['prompt_id']} boundary_spec must be a mapping")
         bucket = row.get("bucket") or assign_bucket(num_tools, max_std=max_num_tools_std)
         mode = str(row["boundary_mode"])
         boundary_subclass = mode if mode != "normal" else None
@@ -822,7 +924,7 @@ def build_from_outcomes(
             "scenario": row["scenario"],
             "task_idx": int(row["task_idx"]),
             "boundary_mode": mode,
-            "boundary_spec": row.get("boundary_spec") or {},
+            "boundary_spec": boundary_spec,
             "task_variant": task,
             "seed": int(seed),
             "server_url_env": "GATE5B_AWM_SERVER_URL",
@@ -847,7 +949,7 @@ def build_from_outcomes(
                 "task_idx": row["task_idx"],
                 "boundary_mode": mode,
                 "boundary_subclass": boundary_subclass,
-                "boundary_spec": row.get("boundary_spec") or {},
+                "boundary_spec": boundary_spec,
                 "task_variant": task,
                 "original_task": str(row.get("original_task", task) or task),
                 "track": "A" if mode == "normal" else "B",
@@ -869,12 +971,12 @@ def build_from_outcomes(
             "task_idx": int(row["task_idx"]),
             "task": task,
             "schema_sig": str(row.get("schema_sig", "")),
-            "num_tables": int(row.get("num_tables") or 0),
+            "num_tables": num_tables,
             "num_tools": num_tools,
             "boundary_mode": mode,
             "boundary_subclass": boundary_subclass,
             "track": "A" if mode == "normal" else "B",
-            "boundary_spec": row.get("boundary_spec") or {},
+            "boundary_spec": boundary_spec,
             "bucket": bucket,
             "candidate_class": "mixed",
             "pass_count": int(row["pass_count"]),
@@ -910,7 +1012,7 @@ def build_from_outcomes(
     if len(pool_rows) != target_pool_size:
         raise PoolBuildError(f"pool size mismatch: {len(pool_rows)} != {target_pool_size}")
 
-    out_path = Path(out_dir)
+    out_path = _assert_not_frozen_output(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     pool_jsonl_path = out_path / "pool_prod_2000.jsonl"
     with pool_jsonl_path.open("w", encoding="utf-8", newline="\n") as f:
@@ -970,14 +1072,7 @@ def build_from_outcomes(
             "boundary_share_range": list(BOUNDARY_SHARE_RANGE),
             "subclass_fraction_range": list(SUBCLASS_FRACTION_RANGE),
         },
-        "zero_unseen_overlap_audit": {
-            **final_overlap,
-            "scenario_overlap": 0,
-            "schema_sig_overlap": 0,
-            "exact_normalized_task_overlap": 0,
-            "word_level_13gram_overlap_regex_alnum": 0,
-            "word_level_13gram_overlap_whitespace": 0,
-        },
+        "zero_unseen_overlap_audit": dict(final_overlap),
         "source_csv_effective_sha256": source_sha,
         "quarantined_tasks_excluded": len(quarantined),
     }

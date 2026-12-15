@@ -21,7 +21,6 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from gate5b.arm0_sft import (  # noqa: E402
-    Arm0SftError,
     DEFAULT_CONFIG_PATH,
     build_arm0_sft_dataset,
 )
@@ -52,7 +51,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=args.seed,
             verify_frozen_sha=not bool(args.no_verify_frozen_sha),
         )
-    except (Arm0SftError, Exception) as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         print(
             json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2),
             file=sys.stderr,

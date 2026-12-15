@@ -2,9 +2,13 @@
 
 Pipeline:
   1. consume base-rollout trajectories from the frozen training subset;
-  2. keep only trajectories with official-verifier success metadata
-     (``r_task > 0``, ``verified is True``, ``had_hallucinated_tool`` false,
-     non-infra, all called tools declared in the real AWM tool schema);
+  2. keep only trajectories with complete official-verifier success metadata
+     (``verified is True``, finite ``r_task > 0``, ``verifier_invoked is True``,
+     ``verify_passed is True``, ``terminal_state_ok is True``,
+     ``had_hallucinated_tool is False``, ``infra_5xx is False``,
+     ``boundary_mode == "normal"``, matching frozen ``schema_sig``/task and
+     matching tool-schema fingerprint, all called tools declared in the exact
+     AWM tool schema, native ``role="tool"`` observations);
   3. reject any trajectory touching AWM-Unseen (scenario / schema_sig / task /
      13-gram overlap), quarantined rows, or malformed messages;
   4. deduplicate by canonical prompt+messages and write Hermes/Qwen3 SFT JSONL
@@ -17,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -27,7 +32,6 @@ from .awm_prompt import (
     SYSTEM_PROMPT,
     canonicalize_qwen3_messages,
     message_has_tool_call,
-    message_has_tool_response,
     normalize_tool_schemas,
     tool_schema_fingerprint,
 )
@@ -36,9 +40,10 @@ from .boundary_gen import (
     TRAIN_CSV_PATH,
     UNSEEN_CSV_PATH,
     load_clean_training_rows,
+    normalize_task_text,
     overlap_summary,
 )
-from .env_adapter import sha256_file
+from .env_adapter import FROZEN_DIR, sha256_file
 from .telemetry import collect_git_provenance, verify_sha256_manifest, write_sha256_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -46,6 +51,27 @@ DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "arms" / "arm0_sft.yaml"
 
 class Arm0SftError(RuntimeError):
     pass
+
+
+def _strict_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text and (text.isdigit() or (text[0] in "+-" and text[1:].isdigit())):
+            return int(text)
+    return None
+
+
+def _assert_not_frozen_output(out_dir: str | Path) -> None:
+    resolved = Path(out_dir).resolve()
+    try:
+        resolved.relative_to(FROZEN_DIR.resolve())
+    except ValueError:
+        return
+    raise Arm0SftError(f"refusing to write output inside frozen data directory: {resolved}")
 
 
 def load_arm0_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
@@ -69,8 +95,8 @@ def validate_arm0_config(cfg: Mapping[str, Any]) -> None:
     epochs = cfg.get("num_train_epochs")
     if not isinstance(epochs, (int, float)) or isinstance(epochs, bool) or not (0.5 <= float(epochs) <= 2.0):
         errors.append(f"num_train_epochs={epochs!r} outside [0.5, 2.0]")
-    if not isinstance(cfg.get("dataset"), Mapping) or not isinstance(cfg.get("trainer"), Mapping):
-        errors.append("dataset/trainer mappings required")
+    if not isinstance(cfg.get("trainer"), Mapping):
+        errors.append("trainer mapping required")
     if errors:
         raise Arm0SftError("Arm 0 config violation: " + "; ".join(errors))
 
@@ -86,17 +112,18 @@ def validate_trajectory_sample(
     train_envs: set[str],
     clean_pairs: set[tuple[str, int]],
     unseen_rows: Sequence[Mapping[str, Any]],
+    clean_source_rows: Mapping[tuple[str, int], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate one candidate trajectory; raise Arm0SftError if not SFT-eligible."""
     if not isinstance(sample, Mapping):
         raise Arm0SftError(f"trajectory[{idx}] is not a JSON object")
-    scenario = str(sample.get("scenario", "") or "")
-    if not scenario:
+    scenario_raw = sample.get("scenario")
+    scenario = str(scenario_raw or "")
+    if not isinstance(scenario_raw, str) or not scenario.strip():
         raise Arm0SftError(f"trajectory[{idx}] missing scenario")
-    try:
-        task_idx = int(sample.get("task_idx"))
-    except (TypeError, ValueError) as exc:
-        raise Arm0SftError(f"trajectory[{idx}] invalid/missing task_idx") from exc
+    task_idx = _strict_int(sample.get("task_idx"))
+    if task_idx is None:
+        raise Arm0SftError(f"trajectory[{idx}] invalid/missing task_idx")
     if scenario not in train_envs or (scenario, task_idx) not in clean_pairs:
         raise Arm0SftError(
             f"trajectory[{idx}] ({scenario}, {task_idx}) is not in the clean 735-env training tasks"
@@ -104,42 +131,69 @@ def validate_trajectory_sample(
     if (scenario, task_idx) in QUARANTINED_TRAIN_TASKS:
         raise Arm0SftError(f"trajectory[{idx}] quarantined task rejected: ({scenario}, {task_idx})")
 
-    boundary_mode = str(sample.get("boundary_mode", "normal") or "normal")
-    if boundary_mode != "normal":
+    if sample.get("boundary_mode") != "normal":
         raise Arm0SftError(
-            f"trajectory[{idx}] boundary_mode={boundary_mode!r}; only verified Track-A successes are SFT data"
+            f"trajectory[{idx}] boundary_mode={sample.get('boundary_mode')!r}; "
+            "only verified Track-A successes are SFT data"
         )
     r_task = sample.get("r_task")
     try:
         r_task_val = float(r_task) if r_task is not None and not isinstance(r_task, bool) else None
     except (TypeError, ValueError):
         r_task_val = None
-    if sample.get("verified") is not True or r_task_val is None or r_task_val <= 0.0:
+    if r_task_val is None or not math.isfinite(r_task_val) or r_task_val <= 0.0:
         raise Arm0SftError(
-            f"trajectory[{idx}] requires verified=true metadata AND r_task>0 (got verified="
-            f"{sample.get('verified')!r}, r_task={r_task!r})"
+            f"trajectory[{idx}] requires finite r_task>0 (got r_task={r_task!r})"
         )
-    for key in ("verify_passed", "terminal_state_ok"):
-        if key in sample and sample.get(key) is not True:
+    if sample.get("verified") is not True:
+        raise Arm0SftError(
+            f"trajectory[{idx}] requires verified=true metadata (got verified={sample.get('verified')!r})"
+        )
+    for key in ("verify_passed", "terminal_state_ok", "verifier_invoked"):
+        if sample.get(key) is not True:
             raise Arm0SftError(f"trajectory[{idx}] {key} is not true")
-    if sample.get("verifier_invoked") is False:
-        raise Arm0SftError(f"trajectory[{idx}] verifier_invoked=false")
-    if bool(sample.get("is_infra_5xx", False)) or bool(sample.get("infra_5xx", False)):
-        raise Arm0SftError(f"trajectory[{idx}] is an infra failure trajectory")
-    if sample.get("had_hallucinated_tool", False) not in (False, None):
+    if sample.get("had_hallucinated_tool") is not False:
         raise Arm0SftError(f"trajectory[{idx}] had hallucinated tool call")
+    if sample.get("infra_5xx") is not False:
+        raise Arm0SftError(f"trajectory[{idx}] is an infra failure trajectory")
+    for key in ("is_infra_5xx", "injected_5xx"):
+        if key in sample and sample.get(key) is not None and sample.get(key) is not False:
+            raise Arm0SftError(f"trajectory[{idx}] is an infra failure trajectory ({key})")
+
+    schema_sig_raw = sample.get("schema_sig")
+    if not isinstance(schema_sig_raw, str) or not schema_sig_raw.strip():
+        raise Arm0SftError(f"trajectory[{idx}] missing schema_sig")
+    schema_sig = schema_sig_raw.strip()
+    source_row = None
+    if clean_source_rows is not None:
+        source_row = clean_source_rows.get((scenario, task_idx))
+        if source_row is None:
+            raise Arm0SftError(f"trajectory[{idx}] ({scenario}, {task_idx}) missing from clean training rows")
+        frozen_schema = str(source_row.get("schema_sig", "") or "")
+        if schema_sig != frozen_schema:
+            raise Arm0SftError(
+                f"trajectory[{idx}] schema_sig={schema_sig!r} != frozen schema_sig={frozen_schema!r}"
+            )
 
     tools_raw = sample.get("tools")
     if not isinstance(tools_raw, list) or not tools_raw:
         raise Arm0SftError(f"trajectory[{idx}] missing real AWM tool schema")
     tools = normalize_tool_schemas(tools_raw)
-    if not tools:
-        raise Arm0SftError(f"trajectory[{idx}] tools schema normalized to empty")
+    if not tools or len(tools) != len(tools_raw):
+        raise Arm0SftError(f"trajectory[{idx}] tools schema normalized to empty/incomplete")
+    tools_count, tools_sig = tool_schema_fingerprint(tools)
+    expected_count = _strict_int(sample.get("tools_schema_count"))
+    expected_sig = sample.get("tools_schema_sha256")
+    if expected_count != tools_count or not isinstance(expected_sig, str) or expected_sig != tools_sig:
+        raise Arm0SftError(
+            f"trajectory[{idx}] tools schema fingerprint mismatch "
+            f"(count={expected_count!r} vs {tools_count}, sha={expected_sig!r} vs {tools_sig})"
+        )
     tool_names = {str((t.get("function") or {}).get("name") or "") for t in tools}
 
-    messages = sample.get("messages")
+    messages = sample.get("arm0_messages")
     if not isinstance(messages, list) or not messages:
-        messages = sample.get("arm0_messages")
+        messages = sample.get("messages")
     if not isinstance(messages, list) or not messages:
         raise Arm0SftError(f"trajectory[{idx}] missing native Hermes messages list")
     for mi, m in enumerate(messages):
@@ -151,8 +205,16 @@ def validate_trajectory_sample(
     norm_messages = canonicalize_qwen3_messages(messages)
     if not any(m["role"] == "user" and m["content"].strip() for m in norm_messages):
         raise Arm0SftError(f"trajectory[{idx}] missing non-empty user message")
-    if not message_has_tool_call(norm_messages) or not message_has_tool_response(norm_messages):
-        raise Arm0SftError(f"trajectory[{idx}] must contain real assistant tool_calls and role=tool observations")
+    if any(
+        m["role"] == "user"
+        and ("<tool_response>" in m["content"] or "</tool_response>" in m["content"])
+        for m in norm_messages
+    ):
+        raise Arm0SftError(f"trajectory[{idx}] legacy user <tool_response> wrapper rejected")
+    if not any(m["role"] == "tool" and m["content"].strip() for m in norm_messages):
+        raise Arm0SftError(f"trajectory[{idx}] must contain non-empty role=tool observations")
+    if not message_has_tool_call(norm_messages):
+        raise Arm0SftError(f"trajectory[{idx}] must contain real assistant tool_calls")
     for mi, m in enumerate(norm_messages):
         if m["role"] == "assistant":
             for call in m.get("tool_calls") or []:
@@ -171,7 +233,17 @@ def validate_trajectory_sample(
             f"trajectory[{idx}] must end with a non-empty final assistant answer (no pending tool call)"
         )
 
-    task_text = str(sample.get("task", "") or "")
+    task_raw = sample.get("task")
+    if task_raw is None or (isinstance(task_raw, str) and not task_raw.strip()):
+        task_raw = sample.get("task_text")
+    if not isinstance(task_raw, str) or not task_raw.strip():
+        raise Arm0SftError(f"trajectory[{idx}] missing task text")
+    task_text = task_raw
+    if source_row is not None:
+        frozen_task = str(source_row.get("task", "") or "")
+        if normalize_task_text(task_text) != normalize_task_text(frozen_task):
+            raise Arm0SftError(f"trajectory[{idx}] task text does not match frozen clean row")
+
     user_texts = [m["content"] for m in norm_messages if m["role"] == "user"]
     check_text = "\n".join([task_text, *user_texts]).strip()
     if not check_text:
@@ -179,30 +251,27 @@ def validate_trajectory_sample(
 
     unseen_scenarios = {str(r.get("scenario", "")) for r in unseen_rows}
     unseen_sigs = {str(r.get("schema_sig", "")) for r in unseen_rows if r.get("schema_sig")}
-    schema_sig = str(sample.get("schema_sig", "") or "")
     if scenario in unseen_scenarios:
         raise Arm0SftError(f"trajectory[{idx}] unseen scenario leak: {scenario}")
-    if schema_sig and schema_sig in unseen_sigs:
+    if schema_sig in unseen_sigs:
         raise Arm0SftError(f"trajectory[{idx}] unseen schema_sig leak: {schema_sig}")
     check_row = {"scenario": scenario, "schema_sig": schema_sig, "task": check_text}
     ov = overlap_summary([check_row], unseen_rows)
     if any(int(v) > 0 for v in ov.values()):
         raise Arm0SftError(f"trajectory[{idx}] unseen overlap rejected: {ov}")
-    if task_text:
-        task_ov = overlap_summary(
-            [{"scenario": scenario, "schema_sig": schema_sig, "task": task_text}], unseen_rows
-        )
-        if any(int(v) > 0 for v in task_ov.values()):
-            raise Arm0SftError(f"trajectory[{idx}] unseen task overlap rejected: {task_ov}")
+    task_ov = overlap_summary(
+        [{"scenario": scenario, "schema_sig": schema_sig, "task": task_text}], unseen_rows
+    )
+    if any(int(v) > 0 for v in task_ov.values()):
+        raise Arm0SftError(f"trajectory[{idx}] unseen task overlap rejected: {task_ov}")
 
-    tools_count, tools_sig = tool_schema_fingerprint(tools)
     return {
         "messages": norm_messages,
         "tools": tools,
         "scenario": scenario,
         "task_idx": task_idx,
         "schema_sig": schema_sig,
-        "task_text": task_text or (user_texts[0] if user_texts else ""),
+        "task_text": task_text,
         "r_task": r_task_val,
         "tools_schema_count": tools_count,
         "tools_schema_sha256": tools_sig,
@@ -240,7 +309,10 @@ def build_arm0_sft_dataset(
         require_exact_counts=require_exact_counts,
     )
     train_envs = {str(r.get("scenario")) for r in clean_rows}
-    clean_pairs = {(str(r.get("scenario")), int(r.get("task_idx"))) for r in clean_rows}
+    clean_source_rows = {
+        (str(r.get("scenario")), int(r.get("task_idx"))): r for r in clean_rows
+    }
+    clean_pairs = set(clean_source_rows)
 
     traj_path = Path(trajectories_path)
     if not traj_path.exists():
@@ -272,6 +344,7 @@ def build_arm0_sft_dataset(
                 train_envs=train_envs,
                 clean_pairs=clean_pairs,
                 unseen_rows=unseen_rows,
+                clean_source_rows=clean_source_rows,
             )
         except Arm0SftError as exc:
             rejected.append({"index": i, "reason": str(exc)})
@@ -301,6 +374,7 @@ def build_arm0_sft_dataset(
         raise Arm0SftError(f"Arm 0 SFT dataset unseen overlap detected: {ov}")
 
     out_path = Path(out_dir)
+    _assert_not_frozen_output(out_path)
     out_path.mkdir(parents=True, exist_ok=True)
     train_jsonl = out_path / "arm0_sft_train.jsonl"
     with train_jsonl.open("w", encoding="utf-8", newline="\n") as f:

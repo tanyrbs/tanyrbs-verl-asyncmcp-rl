@@ -35,7 +35,6 @@ from gate5b.pool_builder import (  # noqa: E402
     DEFAULT_SCREENING_MULTIPLIER,
     DEFAULT_TARGET_POOL_SIZE,
     STD_MAX_NUM_TOOLS,
-    PoolBuildError,
     build_from_outcomes,
     emit_screening_candidates,
 )
@@ -109,7 +108,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_num_tools_std=args.max_num_tools_std,
                 verify_frozen_sha=verify,
             )
-    except (PoolBuildError, Exception) as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 1
     print(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
