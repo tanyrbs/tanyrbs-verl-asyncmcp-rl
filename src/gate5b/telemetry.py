@@ -204,13 +204,6 @@ def verify_manifest(manifest_path: str | os.PathLike[str]) -> dict[str, Any]:
     return {"ok": not bad, "mismatched": bad, "count": len(payload.get("files", []))}
 
 
-# Re-export audit-hardening calibration/breaker/validator helpers (single implementation in p0_contracts).
-from .p0_contracts import (  # noqa: E402,F401
-    ERROR_CLASSIFIER_VERSION,
-    evaluate_training_circuit_breaker,
-    summarize_error_rates_dual_denominator,
-    summarize_kl0_calibration,
-    validate_prod_pool_composition,
-    validate_staleness_distribution,
-    write_t0_trajectory_jsonl,
-)
+# Re-export active runtime helpers (single implementation in contract_core / pool_validation).
+from .contract_core import ERROR_CLASSIFIER_VERSION  # noqa: E402,F401
+from .pool_validation import validate_prod_pool_composition  # noqa: E402,F401
