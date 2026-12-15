@@ -5,11 +5,30 @@ Consumes the fail-closed dataset emitted by ``scripts/build_arm0_sft_dataset.py`
 (JSONL rows ``{"messages": [...], "tools": [...]}``), renders each row through
 the official Qwen3 chat template (native ``role="tool"`` observations and
 assistant structured tool_calls), trains an All-Linear LoRA (r=32, alpha=32),
-and merges the adapter into the base model on export with explicit metadata so
-``scripts/eval_arm0_gates.py`` can verify ``lora_alpha == 32``.
+and merges the adapter into the base model on export with explicit metadata
+recording ``lora_alpha == 32``.
 
 This script is CPU-importable and performs no work until ``main()`` is called.
-GPU execution is a Step 4 gate and must not be represented as passed locally.
+GPU execution is not performed on import; real training must not be represented
+as passed without GPU evidence.
+
+Assistant-only fail-closed contract (``assistant_only_loss=True``):
+- Global tokenizer/offset contract failures raise ``Arm0SftError`` for the
+  whole batch and never fall back to full-sequence labels. Fixed global reason
+  tag: ``offset_contract`` (tokenizer exception on return_offsets_mapping,
+  missing/empty/mismatched offset_mapping, all-(0,0) placeholder offsets, or
+  truncation_side != "right"). ``offset_contract`` never appears in
+  ``skipped_samples``.
+- Sample-level skip reasons are deterministic and ordered by priority:
+  ``assistant_span_missing`` > ``assistant_span_truncated`` >
+  ``no_assistant_labels``. A sample truncated before or inside any assistant
+  span is always ``assistant_span_truncated`` (never ``no_assistant_labels``),
+  even if no assistant token remains.
+- Labels are assigned only to tokens overlapping assistant span text; tokens
+  outside spans must remain -100. A post-label invariant failure is a
+  whole-batch ``Arm0SftError`` (not a sample skip), because it indicates a
+  labeling/tokenizer contract bug.
+Explicit ``assistant_only_loss=False`` retains the full-sequence behavior.
 """
 
 from __future__ import annotations
@@ -33,6 +52,30 @@ from gate5b.arm0_sft import (  # noqa: E402
 )
 
 DEFAULT_DATASET = REPO_ROOT / "runs" / "arm0_sft" / "arm0_sft_train.jsonl"
+
+GLOBAL_OFFSET_CONTRACT_REASON = "offset_contract"
+SAMPLE_SKIP_REASONS: tuple[str, ...] = (
+    "assistant_span_missing",
+    "assistant_span_truncated",
+    "no_assistant_labels",
+)
+
+
+class _RowSkipped(Exception):
+    """Deterministic sample-level encode skip (never a full-sequence fallback)."""
+
+    def __init__(self, reason: str) -> None:
+        if reason not in SAMPLE_SKIP_REASONS:
+            raise ValueError(f"unknown sample skip reason: {reason!r}")
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _tokenizer_truncation_side(tokenizer: Any) -> str:
+    raw = getattr(tokenizer, "truncation_side", "right")
+    if raw is None:
+        return "right"
+    return str(raw)
 
 
 def _load_rows(path: Path) -> list[dict[str, Any]]:
@@ -91,6 +134,37 @@ def _encode_row(
         tokenize=False,
         add_generation_prompt=False,
     )
+
+    if not assistant_only_loss:
+        try:
+            enc = tokenizer(
+                rendered,
+                add_special_tokens=False,
+                truncation=True,
+                max_length=max_seq_len,
+                return_offsets_mapping=True,
+            )
+        except Exception:  # noqa: BLE001 - explicit full-sequence opt-in only
+            enc = tokenizer(
+                rendered,
+                add_special_tokens=False,
+                truncation=True,
+                max_length=max_seq_len,
+            )
+        input_ids = list(enc["input_ids"])
+        attention_mask = list(enc.get("attention_mask") or [1] * len(input_ids))
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": list(input_ids),
+        }
+
+    truncation_side = _tokenizer_truncation_side(tokenizer)
+    if truncation_side.strip().lower() != "right":
+        raise Arm0SftError(
+            f"{GLOBAL_OFFSET_CONTRACT_REASON}: assistant_only_loss requires right-side "
+            f"truncation, got truncation_side={truncation_side!r}"
+        )
     try:
         enc = tokenizer(
             rendered,
@@ -99,32 +173,95 @@ def _encode_row(
             max_length=max_seq_len,
             return_offsets_mapping=True,
         )
-        input_ids = list(enc["input_ids"])
-        attention_mask = list(enc.get("attention_mask") or [1] * len(input_ids))
-        offsets = list(enc.get("offset_mapping") or [])
-    except Exception:  # noqa: BLE001 - slow tokenizer fallback
-        enc = tokenizer(
-            rendered,
-            add_special_tokens=False,
-            truncation=True,
-            max_length=max_seq_len,
+    except Exception as exc:  # noqa: BLE001 - fail closed for assistant-only loss
+        raise Arm0SftError(
+            f"{GLOBAL_OFFSET_CONTRACT_REASON}: assistant_only_loss requires tokenizer "
+            "return_offsets_mapping; refusing full-sequence fallback "
+            f"({type(exc).__name__}: {exc})"
+        ) from exc
+
+    input_ids = list(enc["input_ids"])
+    attention_mask = list(enc.get("attention_mask") or [1] * len(input_ids))
+    raw_offsets = enc.get("offset_mapping", None)
+    if raw_offsets is None:
+        raise Arm0SftError(
+            f"{GLOBAL_OFFSET_CONTRACT_REASON}: tokenizer returned no offset_mapping "
+            "for assistant_only_loss"
         )
-        input_ids = list(enc["input_ids"])
-        attention_mask = list(enc.get("attention_mask") or [1] * len(input_ids))
-        offsets = [(0, 0)] * len(input_ids)
+    try:
+        offsets = [(int(pair[0]), int(pair[1])) for pair in raw_offsets]
+    except Exception as exc:  # noqa: BLE001
+        raise Arm0SftError(
+            f"{GLOBAL_OFFSET_CONTRACT_REASON}: malformed offset_mapping "
+            f"({type(exc).__name__}: {exc})"
+        ) from exc
+    if len(offsets) != len(input_ids):
+        raise Arm0SftError(
+            f"{GLOBAL_OFFSET_CONTRACT_REASON}: offset_mapping length {len(offsets)} "
+            f"!= input_ids length {len(input_ids)}"
+        )
+    if not offsets:
+        raise Arm0SftError(
+            f"{GLOBAL_OFFSET_CONTRACT_REASON}: empty input_ids/offset_mapping for assistant_only_loss"
+        )
+    if all(tok_start == 0 and tok_end == 0 for tok_start, tok_end in offsets):
+        raise Arm0SftError(
+            f"{GLOBAL_OFFSET_CONTRACT_REASON}: tokenizer returned only (0,0) placeholder offsets"
+        )
+    if len(input_ids) > max_seq_len:
+        raise Arm0SftError(
+            f"{GLOBAL_OFFSET_CONTRACT_REASON}: tokenizer returned {len(input_ids)} tokens "
+            f"> max_seq_len={max_seq_len} despite truncation=True"
+        )
+
     labels = [-100] * len(input_ids)
-    if not assistant_only_loss:
-        labels = list(input_ids)
-    else:
-        spans = _assistant_char_spans(rendered)
-        for i, (tok_start, tok_end) in enumerate(offsets):
-            if not spans or tok_end <= tok_start:
-                continue
-            if any(tok_end > a and tok_start < b for a, b in spans):
-                labels[i] = input_ids[i]
-        if all(v == -100 for v in labels):
-            # Preserve training signal if a tokenizer lacks offset mappings.
-            labels = list(input_ids)
+    spans = _assistant_char_spans(rendered)
+    if not spans:
+        raise _RowSkipped("assistant_span_missing")
+
+    nonempty_offsets = [(tok_start, tok_end) for tok_start, tok_end in offsets if tok_end > tok_start]
+    if not nonempty_offsets:
+        raise Arm0SftError(
+            f"{GLOBAL_OFFSET_CONTRACT_REASON}: tokenizer returned no non-empty character offsets"
+        )
+    max_retained_end = max(tok_end for _, tok_end in nonempty_offsets)
+
+    # Truncation has priority over missing labels: any assistant span not fully
+    # covered by the retained token prefix is assistant_span_truncated.
+    for span_start, span_end in spans:
+        if span_end > max_retained_end:
+            residual = rendered[max_retained_end:span_end]
+            if residual.strip():
+                raise _RowSkipped("assistant_span_truncated")
+
+    token_in_span = [False] * len(input_ids)
+    for i, (tok_start, tok_end) in enumerate(offsets):
+        if tok_end <= tok_start:
+            continue
+        if any(tok_end > span_start and tok_start < span_end for span_start, span_end in spans):
+            token_in_span[i] = True
+            labels[i] = input_ids[i]
+
+    for span_start, span_end in spans:
+        span_has_label = any(
+            token_in_span[i]
+            and tok_end > span_start
+            and tok_start < span_end
+            for i, (tok_start, tok_end) in enumerate(offsets)
+        )
+        if not span_has_label:
+            raise _RowSkipped("no_assistant_labels")
+    if not any(token_in_span):
+        raise _RowSkipped("no_assistant_labels")
+
+    # Whole-batch invariant: tokens outside assistant spans must stay masked.
+    for i, label in enumerate(labels):
+        if label != -100 and not token_in_span[i]:
+            raise Arm0SftError(
+                "assistant_only label invariant violated: non-assistant token "
+                f"received label (row prompt_id={row.get('prompt_id')!r})"
+            )
+
     return {
         "input_ids": input_ids,
         "attention_mask": attention_mask,
@@ -138,29 +275,61 @@ def build_dataset(rows: list[dict[str, Any]], tokenizer: Any, cfg: dict[str, Any
 
     max_seq_len = int(cfg["max_seq_len"])
     assistant_only = bool((cfg.get("trainer") or {}).get("assistant_only_loss", True))
-    encoded = [
-        _encode_row(
-            tokenizer,
-            row,
-            max_seq_len=max_seq_len,
-            assistant_only_loss=assistant_only,
+    truncation_side = _tokenizer_truncation_side(tokenizer)
+    encoded: list[dict[str, list[int]]] = []
+    skipped_samples: list[dict[str, Any]] = []
+    skipped_by_reason: dict[str, int] = {reason: 0 for reason in SAMPLE_SKIP_REASONS}
+
+    for idx, row in enumerate(rows):
+        try:
+            encoded.append(
+                _encode_row(
+                    tokenizer,
+                    row,
+                    max_seq_len=max_seq_len,
+                    assistant_only_loss=assistant_only,
+                )
+            )
+        except _RowSkipped as exc:
+            skipped_samples.append({"row_index": idx, "reason": exc.reason})
+            skipped_by_reason[exc.reason] += 1
+
+    encoding_stats: dict[str, Any] = {
+        "input_rows": len(rows),
+        "encoded_rows": len(encoded),
+        "skipped_rows": len(skipped_samples),
+        "skipped_by_reason": skipped_by_reason,
+        "skipped_samples": skipped_samples,
+        "max_seq_len": max_seq_len,
+        "assistant_only_loss": assistant_only,
+        "truncation_side": truncation_side,
+    }
+    if not encoded:
+        raise Arm0SftError(
+            "Arm 0 SFT assistant-only encoding produced no trainable samples: "
+            f"input_rows={encoding_stats['input_rows']}, "
+            f"skipped_rows={encoding_stats['skipped_rows']}, "
+            f"skipped_by_reason={skipped_by_reason}, "
+            f"skipped_samples={skipped_samples}"
         )
-        for row in rows
-    ]
 
     class _ListDataset(Dataset):
+        def __init__(self, items: list[dict[str, list[int]]], stats: dict[str, Any]) -> None:
+            self._items = items
+            self.encoding_stats = stats
+
         def __len__(self) -> int:
-            return len(encoded)
+            return len(self._items)
 
         def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-            item = encoded[idx]
+            item = self._items[idx]
             return {
                 "input_ids": torch.tensor(item["input_ids"], dtype=torch.long),
                 "attention_mask": torch.tensor(item["attention_mask"], dtype=torch.long),
                 "labels": torch.tensor(item["labels"], dtype=torch.long),
             }
 
-    return _ListDataset()
+    return _ListDataset(encoded, encoding_stats)
 
 
 def run_training(args: argparse.Namespace) -> dict[str, Any]:
@@ -190,6 +359,28 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
+    # Encode data before model/LoRA loading so encoding failures surface before
+    # any GPU memory allocation.
+    dataset = build_dataset(rows, tokenizer, cfg)
+    encoding_stats = dict(getattr(dataset, "encoding_stats", {}))
+    print(
+        json.dumps(
+            {
+                "event": "arm0_sft_encoding_summary",
+                "input_rows": encoding_stats.get("input_rows"),
+                "encoded_rows": encoding_stats.get("encoded_rows"),
+                "skipped_rows": encoding_stats.get("skipped_rows"),
+                "skipped_by_reason": encoding_stats.get("skipped_by_reason", {}),
+                "max_seq_len": encoding_stats.get("max_seq_len"),
+                "assistant_only_loss": encoding_stats.get("assistant_only_loss"),
+                "truncation_side": encoding_stats.get("truncation_side"),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ),
+        file=sys.stderr,
+    )
+
     model = AutoModelForCausalLM.from_pretrained(
         base_model,
         local_files_only=bool(args.local_files_only),
@@ -209,7 +400,6 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, lora_cfg)
-    dataset = build_dataset(rows, tokenizer, cfg)
 
     out_dir = Path(args.output_dir or (cfg.get("trainer") or {}).get("output_dir") or "runs/arm0_sft/model")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -272,6 +462,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "seed": int(cfg["seed"]),
         "dataset_path": str(dataset_path),
         "dataset_rows": len(rows),
+        "encoding_stats": encoding_stats,
         "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     meta_path = merged_dir / "gate5b_merge_meta.json"
@@ -285,6 +476,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "merged_dir": str(merged_dir),
         "merge_meta_path": str(meta_path),
         "dataset_rows": len(rows),
+        "encoding_stats": encoding_stats,
         "lora_alpha": int(cfg["lora_alpha"]),
         "lora_r": int(cfg["lora_r"]),
     }
