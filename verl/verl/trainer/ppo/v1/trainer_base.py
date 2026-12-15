@@ -1810,15 +1810,19 @@ class PPOTrainer(ABC):
             from gate5b.register import v1_advantage_hook
 
             hook_mask = data.batch["response_mask"] if "response_mask" in data.batch else response_mask.to_padded_tensor()
+            hook_metrics: dict = {}
             hook_out = v1_advantage_hook(
                 data=data,
                 batch_keys=batch.keys,
                 response_mask=hook_mask,
                 config=self.config,
                 partition_id=batch.partition_id,
+                metrics_out=hook_metrics,
             )
             if hook_out is not None:
                 data.batch["advantages"], data.batch["returns"] = hook_out
+                if hook_metrics:
+                    metrics.update(hook_metrics)
                 gate5b_handled = True
         if not gate5b_handled:
             data = compute_advantage_for_multi_trajectories(

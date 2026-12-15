@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,78 @@ _RC_COMMON_MANIFEST_FIELDS: tuple[str, ...] = (
     "loss_type",
     "score_centering",
 )
+
+
+def _validate_advantage_config(cfg: dict[str, Any]) -> None:
+    """Fail-fast compose-time validation of gate5b advantage/budget settings."""
+    gate5b_cfg = cfg.get("gate5b")
+    if not isinstance(gate5b_cfg, dict):
+        raise RunnerError(
+            "gate5b fail-closed: composed config missing root gate5b mapping; "
+            "cannot validate advantage config"
+        )
+    mode_raw = gate5b_cfg.get("advantage_mode", "gvpo_taca")
+    mode = str(mode_raw).strip().lower() if mode_raw is not None else ""
+    if mode not in {"gvpo_taca", "group_centered"}:
+        raise RunnerError(
+            f"gate5b fail-closed: unsupported gate5b.advantage_mode={mode_raw!r}; "
+            "expected 'gvpo_taca' or 'group_centered'"
+        )
+    numeric_defaults = {"b_exec": 0.20, "c_hard": 0.25, "b_max": 0.0}
+    for key, default in numeric_defaults.items():
+        raw = gate5b_cfg.get(key, default)
+        if raw is None or isinstance(raw, bool):
+            raise RunnerError(
+                f"gate5b fail-closed: gate5b.{key} must be a finite number >= 0, got {raw!r}"
+            )
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise RunnerError(
+                f"gate5b fail-closed: gate5b.{key} must be numeric, got {raw!r}"
+            ) from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise RunnerError(
+                f"gate5b fail-closed: gate5b.{key} must be finite and >= 0, got {raw!r}"
+            )
+    raw_clip = gate5b_cfg.get("a_clip", 2.5)
+    if raw_clip is None or isinstance(raw_clip, bool):
+        raise RunnerError(f"gate5b fail-closed: gate5b.a_clip must be > 0, got {raw_clip!r}")
+    try:
+        clip_val = float(raw_clip)
+    except (TypeError, ValueError) as exc:
+        raise RunnerError(
+            f"gate5b fail-closed: gate5b.a_clip must be numeric, got {raw_clip!r}"
+        ) from exc
+    if not math.isfinite(clip_val) or clip_val <= 0.0:
+        raise RunnerError(f"gate5b fail-closed: gate5b.a_clip must be > 0, got {raw_clip!r}")
+    raw_b_exec_enabled = gate5b_cfg.get("b_exec_enabled", True)
+    if not isinstance(raw_b_exec_enabled, bool):
+        raise RunnerError(
+            f"gate5b fail-closed: gate5b.b_exec_enabled must be bool, got {raw_b_exec_enabled!r}"
+        )
+    raw_mtpt = gate5b_cfg.get("max_tokens_per_turn", 512)
+    if raw_mtpt is None or isinstance(raw_mtpt, bool):
+        raise RunnerError(
+            f"gate5b fail-closed: gate5b.max_tokens_per_turn must be > 0, got {raw_mtpt!r}"
+        )
+    try:
+        mtpt_val = float(raw_mtpt)
+        mtpt = int(mtpt_val)
+        if not math.isfinite(mtpt_val) or mtpt_val != float(mtpt):
+            raise ValueError
+    except (TypeError, ValueError) as exc:
+        raise RunnerError(
+            f"gate5b fail-closed: gate5b.max_tokens_per_turn must be a positive integer, "
+            f"got {raw_mtpt!r}"
+        ) from exc
+    if mtpt <= 0:
+        raise RunnerError(
+            f"gate5b fail-closed: gate5b.max_tokens_per_turn must be > 0, got {raw_mtpt!r}"
+        )
+
+
+validate_advantage_config = _validate_advantage_config
 
 
 def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
@@ -440,6 +513,7 @@ def compose_verl_config(
     resolved = OmegaConf.to_container(merged_oc, resolve=True)
     if not isinstance(resolved, dict):
         raise RunnerError("resolved verl config is not a mapping")
+    _validate_advantage_config(resolved)
     from .p0_contracts import Gate5bContractError, validate_gate5b_topology
 
     try:

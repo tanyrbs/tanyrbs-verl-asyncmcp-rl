@@ -1,13 +1,26 @@
-"""GVPO-Calibrated Turn-Aware Dr.GRPO + TACA Projection (`gvpo_turn_drgrpo`).
+"""Dr.GRPO + deterministic turn hard/exec/protocol/budget credit reweighting (`gvpo_turn_drgrpo`).
+
+Honest positioning: this is Dr.GRPO terminal group centering plus deterministic
+turn-level hard/exec/protocol/budget credit reweighting and an optional bounded
+TACA-style ``b_x_z`` tool-token advantage projection.  It is NOT the full paper
+TACA (no Decision Contrast / Supervised Replay) and not a full turn-level MDP.
+There is zero positive process reward: positive advantage comes only from
+terminal success (``A_term > 0``) applied to good tokens; failed trajectories
+never receive a positive token.
 
 Contract locks:
 - gamma = 1.0, no standard-deviation normalization (group centering only);
-- filter_groups.metric = "r_task" (groups with zero terminal variance dropped);
+- default ``b_max=0.0`` under ``score_centering`` (a constant shift is cancelled
+  in expectation on interior tool tokens); override ``gate5b.b_max=0.20`` for
+  the bounded-projection ablation;
 - turn 3-way split: hard / exec / good;
-- hard turns: penalty c_hard=0.25, never raised positive;
-- exec turns: b_exec=0.20 amplification ONLY when b_exec_enabled=True
-  (DEC-006 default False, held until >=2,000 production trajectories);
-- bounded TACA non-negative tool-token projection (b_max=0.20, A_clip=2.5);
+- hard turns (incl. protocol_error / budget_truncated): ``min(0, A_term) - c_hard``
+  with c_hard=0.25, never raised positive;
+- exec turns: ``0.0 if A_term > 0 else (1 + b_exec) * A_term`` when
+  ``b_exec_enabled=True`` (default), otherwise treated as good (ablation);
+- bounded TACA-style ``b_x_z = clamp(-bar_A_good_tool, 0, b_max)`` computed over
+  good tool tokens only, zero on Track B (boundary) groups, never added to bad
+  tokens, and only added to good_tool tokens of ``A_term > 0`` trajectories;
 - observation tokens (response_mask == 0) are identically 0;
 - infra-5xx trajectories excluded before group statistics.
 """
@@ -56,6 +69,16 @@ class ToolCallRecord:
         return self.db_hash_before != self.db_hash_after
 
 
+def _is_valid_db_hash(value: Any) -> bool:
+    """Reject missing/sentinel DB hashes; never treat sentinels as real mutations."""
+    if value is None or isinstance(value, bool):
+        return False
+    text = str(value).strip()
+    if not text:
+        return False
+    return text.upper() not in {"NO_DB", "DB_MISSING", "NONE", "NULL"}
+
+
 @dataclass
 class TurnSpan:
     turn_idx: int
@@ -63,6 +86,16 @@ class TurnSpan:
     end_tok: int  # exclusive
     is_tool_turn: bool
     tool_records: list[ToolCallRecord] = field(default_factory=list)
+    protocol_error: bool = False
+    budget_truncated: bool = False
+    gen_global_steps: int | None = None
+    min_global_steps: int | None = None
+    max_global_steps: int | None = None
+    # P2 reservation only (no GiGPO/PRM algorithm yet): state_anchor should be a
+    # state-equivalence key such as (prompt/task key, db_hash_before); never
+    # include turn_idx in the anchor.
+    state_anchor: str | None = None
+    turn_signals: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -115,6 +148,13 @@ def trajectory_to_dict(traj: TrajectoryRecord) -> dict[str, Any]:
                 "start_tok": sp.start_tok,
                 "end_tok": sp.end_tok,
                 "is_tool_turn": sp.is_tool_turn,
+                "protocol_error": bool(sp.protocol_error),
+                "budget_truncated": bool(sp.budget_truncated),
+                "gen_global_steps": sp.gen_global_steps,
+                "min_global_steps": sp.min_global_steps,
+                "max_global_steps": sp.max_global_steps,
+                "state_anchor": sp.state_anchor,
+                "turn_signals": dict(sp.turn_signals or {}),
                 "tool_records": [
                     {
                         "turn_idx": r.turn_idx,
@@ -136,9 +176,15 @@ def trajectory_to_dict(traj: TrajectoryRecord) -> dict[str, Any]:
 
 
 def trajectory_from_dict(raw: dict[str, Any]) -> TrajectoryRecord:
+    def _opt_int(value: Any) -> int | None:
+        return None if value is None else int(value)
+
     turns = []
     for sp in raw.get("turns", []) or []:
         recs = [ToolCallRecord(**r) for r in (sp.get("tool_records") or [])]
+        raw_turn_signals = sp.get("turn_signals") or {}
+        if not isinstance(raw_turn_signals, dict):
+            raw_turn_signals = {}
         turns.append(
             TurnSpan(
                 turn_idx=int(sp["turn_idx"]),
@@ -146,6 +192,13 @@ def trajectory_from_dict(raw: dict[str, Any]) -> TrajectoryRecord:
                 end_tok=int(sp["end_tok"]),
                 is_tool_turn=bool(sp.get("is_tool_turn", bool(recs))),
                 tool_records=recs,
+                protocol_error=bool(sp.get("protocol_error", False)),
+                budget_truncated=bool(sp.get("budget_truncated", False)),
+                gen_global_steps=_opt_int(sp.get("gen_global_steps")),
+                min_global_steps=_opt_int(sp.get("min_global_steps")),
+                max_global_steps=_opt_int(sp.get("max_global_steps")),
+                state_anchor=str(sp["state_anchor"]) if sp.get("state_anchor") is not None else None,
+                turn_signals={str(k): float(v) for k, v in raw_turn_signals.items()},
             )
         )
     return TrajectoryRecord(
@@ -189,33 +242,46 @@ def classify_turns(
     traj: TrajectoryRecord,
     include_first_404_as_exec_bad: bool = False,
 ) -> dict[int, str]:
-    """Classify each assistant turn m into {'hard', 'exec', 'good'} using deterministic logs."""
+    """Classify each assistant turn m into {'hard', 'exec', 'good'} using deterministic logs.
+
+    Priority is ``hard > exec > good``:
+    - hard: protocol_error / budget_truncated span flags (even on non-tool
+      turns), any ``tool_not_found`` record, or a boundary-trajectory DB
+      mutation with valid non-sentinel hashes;
+    - exec: ``invalid_args`` / ``http_4xx`` / ``http_500_app`` / ``error``
+      records, ``is_dup_noop`` records, or a repeated ``http_404`` for the same
+      ``(tool_name, args_hash)`` (the first 404 is exploratory/good unless
+      ``include_first_404_as_exec_bad=True``);
+    - good: everything else.
+    """
     labels: dict[int, str] = {}
     is_boundary = traj.boundary_mode != "normal"
     seen_404_keys: set[tuple[str, str]] = set()
 
     for sp in traj.turns:
         m = sp.turn_idx
-        if not sp.tool_records:
-            labels[m] = "good"
-            continue
-        is_hard = False
+        is_hard = bool(sp.protocol_error or sp.budget_truncated)
         is_exec = False
         for rec in sp.tool_records:
             if rec.reward_type == "tool_not_found":
                 is_hard = True
-            if is_boundary and rec.mutated_db:
+            if (
+                is_boundary
+                and rec.mutated_db
+                and _is_valid_db_hash(rec.db_hash_before)
+                and _is_valid_db_hash(rec.db_hash_after)
+            ):
                 # Every boundary-trajectory DB mutation is a contract violation;
-                # do not only flag the first mutating turn.
+                # sentinel/missing hashes are infra, never a real mutation.
                 is_hard = True
-            if rec.reward_type in ("invalid_args", "http_4xx"):
+            if rec.reward_type in {"invalid_args", "http_4xx", "http_500_app", "error"}:
                 is_exec = True
             elif rec.reward_type == "http_404":
                 key = (rec.tool_name, rec.args_hash)
                 if key in seen_404_keys or include_first_404_as_exec_bad:
                     is_exec = True
                 seen_404_keys.add(key)
-            elif rec.is_dup_noop:
+            if rec.is_dup_noop:
                 is_exec = True
         if is_hard:
             labels[m] = "hard"
@@ -287,17 +353,46 @@ def compute_gvpo_taca_advantages(
     trajs: list[TrajectoryRecord],
     *,
     b_exec: float = 0.20,
-    b_exec_enabled: bool = False,
+    b_exec_enabled: bool = True,
     c_hard: float = 0.25,
-    b_max: float = 0.20,
+    b_max: float = 0.0,
     a_clip: float = 2.5,
     include_first_404: bool = False,
     dedup_by_uid_traj: bool = True,
 ) -> tuple[list[TrajectoryRecord], list[torch.Tensor], dict[str, float]]:
-    """Compute token-level advantages per locked GVPO-TACA contract.
+    """Compute token-level advantages per the locked GVPO-TACA contract.
+
+    Per-token raw advantage (``A_term = r_task - mean_group``, no std divisor):
+    - good: ``A_term``;
+    - exec: ``0.0`` if ``A_term > 0`` else ``(1 + b_exec) * A_term`` when
+      ``b_exec_enabled`` (otherwise unchanged good behavior);
+    - hard: ``min(0, A_term) - c_hard`` (always <= -c_hard).
+
+    Projection ``b_x_z``:
+    - ``bar_A_good_tool`` is the mean of ``raw_adv`` over ``good_tool = tool_m
+      & ~bad_tok_m`` tokens only (0.0 when empty);
+    - ``b_x_z = 0.0`` on Track B (boundary) groups, else
+      ``clamp(-bar_A_good_tool, 0.0, b_max)``;
+    - ``bad_tok_m`` tokens (all assistant tokens of hard turns plus, when
+      ``b_exec_enabled``, exec turns) never receive ``b_x_z`` and are clamped to
+      ``[-a_clip, 0.0]``;
+    - ``good_tool`` tokens on ``A_term > 0`` trajectories receive
+      ``(raw_adv + b_x_z).clamp(-a_clip, a_clip)``; on ``A_term <= 0``
+      trajectories they are clamped to ``[-a_clip, 0.0]`` (no sign flip);
+    - other response tokens (non-tool, non-bad) are clamped to
+      ``[-a_clip, a_clip]``; observation tokens are identically 0.
+
+    Zero-terminal-variance groups are NOT skipped here (unlike the Dr.GRPO
+    ``compute_group_centered_advantages`` baseline): they yield zero good/exec
+    advantage and retain hard-turn ``-c_hard`` signal for optional turn-aware
+    group filtering.  Mixed ``boundary_mode`` inside one ``prompt_id`` group
+    fails closed with ``ValueError``.
 
     Returns ``(kept_trajs, adv_tensors, metrics)``.
     """
+    for _name, _val in (("b_exec", b_exec), ("c_hard", c_hard), ("b_max", b_max), ("a_clip", a_clip)):
+        if not math.isfinite(float(_val)):
+            raise ValueError(f"invalid GVPO-TACA parameter: {_name}={_val}")
     if b_exec < 0 or c_hard < 0 or b_max < 0 or a_clip <= 0:
         raise ValueError(f"invalid GVPO-TACA parameters: b_exec={b_exec}, c_hard={c_hard}, b_max={b_max}, a_clip={a_clip}")
 
@@ -321,21 +416,49 @@ def compute_gvpo_taca_advantages(
     kept_advs: list[torch.Tensor] = []
     total_groups = len(by_prompt)
     kept_groups = 0
+    small_groups = 0
+    zero_var_groups = 0
+    zero_var_groups_with_signal = 0
     total_groups_normal = 0
     kept_groups_normal = 0
     total_groups_boundary = 0
     kept_groups_boundary = 0
     total_subclass = {"tool_missing": 0, "state_deficient": 0, "param_missing": 0}
     kept_subclass = {"tool_missing": 0, "state_deficient": 0, "param_missing": 0}
-    bad_turn_toks = 0
+
+    hard_turn_count = 0
+    exec_turn_count = 0
+    good_turn_count = 0
+    protocol_turn_count = 0
+    budget_turn_count = 0
+    hard_turn_toks = 0
     exec_turn_toks = 0
+    proto_turn_toks = 0
+    budget_turn_toks = 0
+    exec_recovered_turn_count = 0
+    exec_recovered_toks = 0
+
+    bad_turn_toks = 0
     valid_resp_toks = 0
+    good_tool_tok_count = 0
+    good_tool_raw_sum_all = 0.0
     tool_adv_sum = 0.0
     tool_tok_count = 0
-    all_a_sq: list[float] = []
-    flat_a_sq: list[float] = []
+    final_sq_sum = 0.0
+    terminal_sq_sum = 0.0
+    a_token_sum = 0.0
+    final_nonzero_count = 0
+    group_adv_mass_sum = 0.0
+    b_x_z_sum = 0.0
+    b_x_z_max = 0.0
+    b_x_applied_groups = 0
 
     for pid, grp in by_prompt.items():
+        modes = {tr.boundary_mode for tr in grp}
+        if len(modes) > 1:
+            raise ValueError(
+                f"gate5b fail-closed: mixed boundary_mode within prompt_id={pid!r}: {sorted(modes)}"
+            )
         group_mode = grp[0].boundary_mode if grp else "normal"
         if group_mode == "normal":
             total_groups_normal += 1
@@ -344,13 +467,15 @@ def compute_gvpo_taca_advantages(
             if group_mode in total_subclass:
                 total_subclass[group_mode] += 1
         if len(grp) < 2:
+            small_groups += 1
             continue
+
         r_vals = [tr.r_task for tr in grp]
         mean_r = sum(r_vals) / len(r_vals)
         var_r = sum((r - mean_r) ** 2 for r in r_vals) / len(r_vals)
-        if var_r <= 1e-12:
-            # filter_groups strictly drops degenerate all-pass / all-fail groups (metric=r_task).
-            continue
+        is_zero_var = var_r <= 1e-12
+        if is_zero_var:
+            zero_var_groups += 1
         kept_groups += 1
         if group_mode == "normal":
             kept_groups_normal += 1
@@ -361,11 +486,11 @@ def compute_gvpo_taca_advantages(
 
         raw_per_traj: list[torch.Tensor] = []
         bad_tok_mask_per_traj: list[torch.Tensor] = []
-        grp_tool_adv_sum = 0.0
-        grp_tool_tok_cnt = 0
+        grp_good_tool_raw_sum = 0.0
+        grp_good_tool_tok_cnt = 0
 
         for tr in grp:
-            a_term = tr.r_task - mean_r
+            a_term = 0.0 if is_zero_var else (tr.r_task - mean_r)
             length = tr.response_len
             resp_m = torch.tensor(tr.response_mask, dtype=torch.bool)
             tool_m = torch.tensor(tr.tool_token_mask, dtype=torch.bool) & resp_m
@@ -373,69 +498,141 @@ def compute_gvpo_taca_advantages(
             bad_tok_m = torch.zeros(length, dtype=torch.bool)
 
             t_cls = classify_turns(tr, include_first_404_as_exec_bad=include_first_404)
-            raw_adv[resp_m] = a_term
+            raw_adv[resp_m] = float(a_term)
             for sp in tr.turns:
                 cls = t_cls.get(sp.turn_idx, "good")
                 s, e = max(0, sp.start_tok), min(length, sp.end_tok)
                 span_m = torch.zeros(length, dtype=torch.bool)
-                span_m[s:e] = True
+                if e > s:
+                    span_m[s:e] = True
                 span_m &= resp_m
+                span_tok_count = int(span_m.sum().item())
+                if sp.protocol_error:
+                    protocol_turn_count += 1
+                    proto_turn_toks += span_tok_count
+                if sp.budget_truncated:
+                    budget_turn_count += 1
+                    budget_turn_toks += span_tok_count
                 if cls == "exec":
-                    exec_turn_toks += int(span_m.sum().item())
+                    exec_turn_count += 1
+                    exec_turn_toks += span_tok_count
+                    if a_term > 0.0:
+                        exec_recovered_turn_count += 1
+                        exec_recovered_toks += span_tok_count
                     if b_exec_enabled:
                         bad_tok_m |= span_m
                         if a_term > 0.0:
                             raw_adv[span_m] = 0.0
                         else:
                             raw_adv[span_m] = (1.0 + b_exec) * a_term
-                    # else DEC-006 provisional hold: exec turns are treated exactly like good turns
-                    # (no bad_tok_m clamping and no TACA exclusion; zero distortion).
+                    # else: exec turns treated exactly like good turns (ablation).
                 elif cls == "hard":
+                    hard_turn_count += 1
+                    hard_turn_toks += span_tok_count
                     bad_tok_m |= span_m
                     raw_adv[span_m] = min(0.0, a_term) - c_hard
+                else:
+                    good_turn_count += 1
+
+            good_tool_pre = tool_m & (~bad_tok_m)
+            grp_good_tool_raw_sum += float(raw_adv[good_tool_pre].sum().item())
+            grp_good_tool_tok_cnt += int(good_tool_pre.sum().item())
+            n_resp = int(resp_m.sum().item())
+            terminal_sq_sum += float(a_term * a_term) * n_resp
+            a_token_sum += float(a_term) * n_resp
 
             raw_per_traj.append(raw_adv)
             bad_tok_mask_per_traj.append(bad_tok_m)
-            grp_tool_adv_sum += float(raw_adv[tool_m].sum().item())
-            grp_tool_tok_cnt += int(tool_m.sum().item())
-            flat_a_sq.extend([a_term * a_term] * int(resp_m.sum().item()))
 
-        # Bounded TACA tool-token non-negative projection
-        if grp_tool_tok_cnt > 0:
-            bar_a_z = grp_tool_adv_sum / grp_tool_tok_cnt
-            b_x_z = min(max(-bar_a_z, 0.0), b_max)
+        if grp_good_tool_tok_cnt > 0:
+            bar_a_good_tool_grp = grp_good_tool_raw_sum / grp_good_tool_tok_cnt
         else:
-            b_x_z = 0.0
+            bar_a_good_tool_grp = 0.0
+        good_tool_raw_sum_all += grp_good_tool_raw_sum
+        good_tool_tok_count += grp_good_tool_tok_cnt
 
+        if group_mode != "normal":
+            # Track B boundary groups never receive the TACA projection.
+            b_x_z = 0.0
+        else:
+            b_x_z = min(max(-bar_a_good_tool_grp, 0.0), float(b_max))
+        if not math.isfinite(b_x_z):
+            raise ValueError(f"non-finite b_x_z for prompt_id={pid!r}: {b_x_z}")
+        b_x_z_sum += b_x_z
+        if b_x_z > b_x_z_max:
+            b_x_z_max = b_x_z
+        if b_x_z > 0.0:
+            b_x_applied_groups += 1
+
+        grp_final_mass = 0.0
+        grp_has_signal = False
         for tr, raw_adv, bad_tok_m in zip(grp, raw_per_traj, bad_tok_mask_per_traj, strict=True):
+            a_term = 0.0 if is_zero_var else (tr.r_task - mean_r)
             length = tr.response_len
             resp_m = torch.tensor(tr.response_mask, dtype=torch.bool)
             tool_m = torch.tensor(tr.tool_token_mask, dtype=torch.bool) & resp_m
             final_adv = torch.zeros(length, dtype=torch.float32)
 
-            good_tool = tool_m & (~bad_tok_m)
-            bad_tool = tool_m & bad_tok_m
-            non_tool_asst = resp_m & (~tool_m)
+            bad_m = bad_tok_m & resp_m
+            good_tool = tool_m & (~bad_m)
+            non_tool_good = resp_m & (~tool_m) & (~bad_m)
 
-            final_adv[good_tool] = (raw_adv[good_tool] + b_x_z).clamp(-a_clip, a_clip)
-            # Bad turns may be offset toward zero but NEVER positive.
-            final_adv[bad_tool] = (raw_adv[bad_tool] + b_x_z).clamp(-a_clip, 0.0)
-            final_adv[non_tool_asst] = raw_adv[non_tool_asst].clamp(-a_clip, a_clip)
+            if bool(bad_m.any().item()):
+                final_adv[bad_m] = raw_adv[bad_m].clamp(-a_clip, 0.0)
+            if bool(good_tool.any().item()):
+                if a_term > 0.0:
+                    final_adv[good_tool] = (raw_adv[good_tool] + b_x_z).clamp(-a_clip, a_clip)
+                else:
+                    final_adv[good_tool] = raw_adv[good_tool].clamp(-a_clip, 0.0)
+            if bool(non_tool_good.any().item()):
+                final_adv[non_tool_good] = raw_adv[non_tool_good].clamp(-a_clip, a_clip)
             final_adv[~resp_m] = 0.0
+
+            if not bool(torch.isfinite(final_adv).all().item()):
+                raise ValueError(f"non-finite advantage for {tr.prompt_id}/{tr.traj_id}")
+            if bool((final_adv[bad_m] > 0.0).any().item()):
+                raise ValueError(
+                    f"gate5b invariant violation: bad token advantage > 0 for {tr.prompt_id}/{tr.traj_id}"
+                )
+            if a_term <= 0.0 and bool((final_adv[resp_m] > 0.0).any().item()):
+                raise ValueError(
+                    f"gate5b invariant violation: non-success trajectory positive for {tr.prompt_id}/{tr.traj_id}"
+                )
 
             kept_trajs.append(tr)
             kept_advs.append(final_adv)
-            bad_turn_toks += int(bad_tok_m.sum().item())
+            bad_turn_toks += int(bad_m.sum().item())
             valid_resp_toks += int(resp_m.sum().item())
             tool_adv_sum += float(final_adv[tool_m].sum().item())
             tool_tok_count += int(tool_m.sum().item())
-            all_a_sq.extend((final_adv[resp_m] ** 2).tolist())
+            final_sq_sum += float((final_adv[resp_m] ** 2).sum().item())
+            resp_nonzero = int((final_adv[resp_m].abs() > 0.0).sum().item())
+            final_nonzero_count += resp_nonzero
+            if resp_nonzero > 0:
+                grp_has_signal = True
+            grp_final_mass += float(final_adv[resp_m].sum().item())
+
+        group_adv_mass_sum += grp_final_mass
+        if is_zero_var and grp_has_signal:
+            zero_var_groups_with_signal += 1
 
     assert total_groups == total_groups_normal + total_groups_boundary
     assert kept_groups == kept_groups_normal + kept_groups_boundary
+    denom_toks = max(valid_resp_toks, 1)
+    adv_final_sq_mean = final_sq_sum / denom_toks
+    adv_terminal_sq_mean = terminal_sq_sum / denom_toks
+    adv_var_ratio = (
+        adv_final_sq_mean / adv_terminal_sq_mean if adv_terminal_sq_mean > 1e-12 else 0.0
+    )
     metrics = {
+        "advantage_mode": "gvpo_taca",
+        "gvpo_taca_invoked": 1.0,
         "total_groups": float(total_groups),
         "kept_groups": float(kept_groups),
+        "small_groups": float(small_groups),
+        "zero_var_groups": float(zero_var_groups),
+        "zero_var_groups_with_signal": float(zero_var_groups_with_signal),
+        "dropped_zero_var_groups": 0.0,
         "total_groups_normal": float(total_groups_normal),
         "kept_groups_normal": float(kept_groups_normal),
         "total_groups_boundary": float(total_groups_boundary),
@@ -448,11 +645,30 @@ def compute_gvpo_taca_advantages(
         "kept_groups_param_missing": float(kept_subclass["param_missing"]),
         "dropped_5xx": float(num_5xx),
         "deduped_trajs": float(deduped),
-        "bad_turn_tok_ratio": bad_turn_toks / max(valid_resp_toks, 1),
-        "exec_turn_tok_ratio": exec_turn_toks / max(valid_resp_toks, 1),
+        "hard_turn_count": float(hard_turn_count),
+        "exec_turn_count": float(exec_turn_count),
+        "good_turn_count": float(good_turn_count),
+        "protocol_turn_count": float(protocol_turn_count),
+        "budget_turn_count": float(budget_turn_count),
+        "hard_turn_tok_ratio": hard_turn_toks / denom_toks,
+        "exec_turn_tok_ratio": exec_turn_toks / denom_toks,
+        "proto_turn_tok_ratio": proto_turn_toks / denom_toks,
+        "budget_turn_tok_ratio": budget_turn_toks / denom_toks,
+        "bad_turn_tok_ratio": bad_turn_toks / denom_toks,
+        "exec_recovered_turn_ratio": exec_recovered_turn_count / max(exec_turn_count, 1),
+        "exec_recovered_tok_ratio": exec_recovered_toks / max(exec_turn_toks, 1),
+        "good_tool_tok_count": float(good_tool_tok_count),
+        "taca_b_x_z_mean": b_x_z_sum / max(kept_groups, 1),
+        "taca_b_x_z_max": float(b_x_z_max),
+        "b_x_applied_groups": float(b_x_applied_groups),
+        "bar_A_good_tool": good_tool_raw_sum_all / max(good_tool_tok_count, 1),
         "bar_A_tool": tool_adv_sum / max(tool_tok_count, 1),
-        "adv_var_ratio": (sum(all_a_sq) / max(len(all_a_sq), 1))
-        / max(sum(flat_a_sq) / max(len(flat_a_sq), 1), 1e-8),
+        "mean_group_A_token": a_token_sum / denom_toks,
+        "net_group_adv_mass": group_adv_mass_sum / max(kept_groups, 1),
+        "adv_final_sq_mean": float(adv_final_sq_mean),
+        "adv_terminal_sq_mean": float(adv_terminal_sq_mean),
+        "adv_var_ratio": float(adv_var_ratio),
+        "adv_nonzero_frac": final_nonzero_count / denom_toks,
         "b_exec_enabled": 1.0 if b_exec_enabled else 0.0,
         "b_exec": float(b_exec),
         "c_hard": float(c_hard),
@@ -510,14 +726,14 @@ def gate5b_adv_est(
             ]
 
     if records:
-        advantage_mode = str(_cfg("advantage_mode", "group_centered") or "group_centered").strip().lower()
+        advantage_mode = str(_cfg("advantage_mode", "gvpo_taca") or "gvpo_taca").strip().lower()
         if advantage_mode == "gvpo_taca":
             kept, adv_list, _ = compute_gvpo_taca_advantages(
                 records,
                 b_exec=float(_cfg("b_exec", 0.20)),
-                b_exec_enabled=bool(_cfg("b_exec_enabled", False)),
+                b_exec_enabled=bool(_cfg("b_exec_enabled", True)),
                 c_hard=float(_cfg("c_hard", 0.25)),
-                b_max=float(_cfg("b_max", 0.20)),
+                b_max=float(_cfg("b_max", 0.0)),
                 a_clip=float(_cfg("a_clip", 2.5)),
                 include_first_404=bool(_cfg("include_first_404", False)),
             )

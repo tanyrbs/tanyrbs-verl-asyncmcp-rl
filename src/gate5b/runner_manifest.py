@@ -80,6 +80,14 @@ def write_run_manifest(
         rollout = arr.get("rollout") or {}
         trainer_cfg = resolved_cfg.get("trainer") or {}
         gate5b_cfg = resolved_cfg.get("gate5b") or {}
+        algorithm_cfg = resolved_cfg.get("algorithm") or {}
+        filter_groups_cfg = (
+            algorithm_cfg.get("filter_groups")
+            if isinstance(algorithm_cfg.get("filter_groups"), dict)
+            else {}
+        )
+        data_cfg = resolved_cfg.get("data") or {}
+        multi_turn_cfg = rollout.get("multi_turn") or {}
         reward_cfg = resolved_cfg.get("reward") or {}
         reward_fn_cfg = (
             reward_cfg.get("custom_reward_function")
@@ -110,6 +118,32 @@ def write_run_manifest(
             "loss_scale_factor": actor.get("loss_scale_factor"),
             "loss_mode": gate5b_cfg.get("loss_mode"),
             "advantage_mode": gate5b_cfg.get("advantage_mode"),
+            "advantage": {
+                "mode": gate5b_cfg.get("advantage_mode"),
+                "b_exec_enabled": gate5b_cfg.get("b_exec_enabled"),
+                "b_exec": gate5b_cfg.get("b_exec"),
+                "c_hard": gate5b_cfg.get("c_hard"),
+                "b_max": gate5b_cfg.get("b_max"),
+                "a_clip": gate5b_cfg.get("a_clip"),
+                "include_first_404": gate5b_cfg.get("include_first_404"),
+                "gamma": algorithm_cfg.get("gamma"),
+                "lam": algorithm_cfg.get("lam"),
+                "norm_adv_by_std_in_grpo": algorithm_cfg.get("norm_adv_by_std_in_grpo"),
+                "filter_groups": {
+                    "enable": filter_groups_cfg.get("enable"),
+                    "metric": filter_groups_cfg.get("metric"),
+                    "max_num_gen_batches": filter_groups_cfg.get("max_num_gen_batches"),
+                    "max_inflight_gen_batches": filter_groups_cfg.get("max_inflight_gen_batches"),
+                },
+            },
+            "budget_policy": {
+                "max_tokens_per_turn": gate5b_cfg.get("max_tokens_per_turn"),
+                "max_prompt_length": data_cfg.get("max_prompt_length"),
+                "max_response_length": data_cfg.get("max_response_length"),
+                "max_assistant_turns": multi_turn_cfg.get("max_assistant_turns"),
+                "max_tool_response_length": multi_turn_cfg.get("max_tool_response_length"),
+                "response_budget_includes_obs": True,
+            },
             "rollout_correction": _manifest_rollout_correction(resolved_cfg),
             "rollout_n": rollout.get("n"),
             "batch": {

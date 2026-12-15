@@ -9,12 +9,14 @@ Loaded by the 4-file patch under ``GATE5B_ENABLE_PLUGIN=1`` (NO sitecustomize):
 from __future__ import annotations
 
 import logging
+import math
 import os
 from typing import Any
 
 import torch
 
 from .gvpo_taca import (
+    classify_turns,
     compute_group_centered_advantages,
     compute_gvpo_taca_advantages,
     gate5b_adv_est,
@@ -96,33 +98,129 @@ def _extract_adv_estimator(config: Any, kwargs: dict[str, Any]) -> str | None:
     return str(val) if val else None
 
 
-def _extract_records_from_extra_items(extras: Any) -> list[Any]:
-    if extras is None:
-        return []
-    if isinstance(extras, dict):
-        extras_list = [extras]
-    elif hasattr(extras, "tolist") and not isinstance(extras, list):
-        try:
-            extras_list = extras.tolist()
-        except Exception:  # noqa: BLE001
-            extras_list = list(extras)
-    else:
-        extras_list = list(extras)
-    raw_records: list[Any] = []
-    for extra in extras_list:
-        item = getattr(extra, "data", extra)
-        if not isinstance(item, dict):
+def _lookup_config_path(config: Any, dotted: str, default: Any = None) -> Any:
+    node = config
+    for part in dotted.split("."):
+        if node is None:
+            return default
+        if isinstance(node, dict):
+            if part not in node:
+                return default
+            node = node[part]
             continue
-        # reward_extra_info["gate5b_traj"] is the post-reward authoritative
-        # trajectory (Track B +0.5/-1.0, had_hallucinated_tool override).
-        # The top-level agent-loop copy predates reward sync and must only be
-        # used when the reward copy is absent.
-        rinfo = item.get("reward_extra_info", {})
+        try:
+            if hasattr(node, "__contains__") and part in node:
+                node = node[part]
+            elif hasattr(node, part):
+                node = getattr(node, part)
+            else:
+                return default
+        except Exception:  # noqa: BLE001
+            return default
+    return default if node is None else node
+
+
+def _normalize_extra_items(extra_fields: Any) -> list[Any]:
+    """Normalize extra_fields into a row-ordered list of per-row items.
+
+    Missing/non-dict entries are preserved as ``None`` so row alignment is
+    never silently compacted.
+    """
+    if extra_fields is None:
+        return []
+    if isinstance(extra_fields, dict):
+        extras_list: Any = [extra_fields]
+    elif hasattr(extra_fields, "tolist") and not isinstance(extra_fields, list):
+        try:
+            extras_list = extra_fields.tolist()
+        except Exception:  # noqa: BLE001
+            extras_list = list(extra_fields)
+    else:
+        extras_list = list(extra_fields)
+    if not isinstance(extras_list, (list, tuple)):
+        extras_list = [extras_list]
+    items: list[Any] = []
+    for extra in extras_list:
+        items.append(getattr(extra, "data", extra))
+    return items
+
+
+def _extract_rows_from_items(
+    items: list[Any],
+    *,
+    allow_legacy_top_level_traj: bool = False,
+) -> list[Any]:
+    rows: list[Any] = []
+    for item in items:
+        if not isinstance(item, dict):
+            rows.append(None)
+            continue
+        rinfo = item.get("reward_extra_info")
+        traj = None
         if isinstance(rinfo, dict) and isinstance(rinfo.get("gate5b_traj"), dict):
-            raw_records.append(rinfo["gate5b_traj"])
-        elif isinstance(item.get("gate5b_traj"), dict):
-            raw_records.append(item["gate5b_traj"])
-    return raw_records
+            traj = rinfo["gate5b_traj"]
+        elif allow_legacy_top_level_traj and isinstance(item.get("gate5b_traj"), dict):
+            traj = item["gate5b_traj"]
+        rows.append(traj)
+    return rows
+
+
+def _extract_extra_rows(
+    extra_fields: Any,
+    *,
+    allow_legacy_top_level_traj: bool = False,
+) -> list[Any]:
+    """Strict row-aligned gate5b_traj extraction.
+
+    Preserves row count (never drops missing entries), reads only
+    ``item["reward_extra_info"]["gate5b_traj"]``, and forbids silent fallback
+    to top-level ``item["gate5b_traj"]`` unless explicitly allowed.
+    """
+    return _extract_rows_from_items(
+        _normalize_extra_items(extra_fields),
+        allow_legacy_top_level_traj=allow_legacy_top_level_traj,
+    )
+
+
+def _extract_records_from_extra_items(
+    extras: Any,
+    *,
+    allow_legacy_top_level_traj: bool = False,
+) -> list[Any]:
+    """Backward-compatible helper returning only present dict records."""
+    return [
+        r
+        for r in _extract_extra_rows(
+            extras, allow_legacy_top_level_traj=allow_legacy_top_level_traj
+        )
+        if isinstance(r, dict)
+    ]
+
+
+def _parse_trajectory_key(key: Any) -> tuple[str, int, int] | None:
+    """Parse a TransferQueue trajectory key into ``(uid, sid, idx)``."""
+    text = str(key)
+    parsed = None
+    try:
+        from verl.trainer.ppo.v1 import tq_schema
+
+        parsed = tq_schema.parse_trajectory_key(text)
+    except Exception:  # noqa: BLE001
+        parsed = None
+    if parsed is not None:
+        try:
+            return str(parsed[0]), int(parsed[1]), int(parsed[2])
+        except Exception:  # noqa: BLE001
+            parsed = None
+    parts = text.rsplit("_", 2)
+    if len(parts) == 3:
+        try:
+            return str(parts[0]), int(parts[1]), int(parts[2])
+        except (TypeError, ValueError):
+            pass
+    if text.startswith("pad"):
+        return text, 0, 0
+    return None
 
 
 def register_plugin(*, raise_on_error: bool = False) -> bool:
@@ -166,15 +264,17 @@ def v1_advantage_hook(
     strict: bool | None = None,
     allow_fallback: bool = False,
     adv_estimator: str | None = None,
+    metrics_out: dict[str, Any] | None = None,
+    allow_legacy_top_level_traj: bool = False,
     **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Fail-closed hook used by patched trainer_base._compute_advantage.
 
     Under ``GATE5B_ENABLE_PLUGIN=1`` and ``adv_estimator ==
-    "gvpo_turn_drgrpo"`` (or explicit ``strict=True``), missing
-    ``gate5b_traj`` / TransferQueue failure raises ``RuntimeError`` instead of
-    silently returning ``None``. ``allow_fallback=True`` is honored only for
-    non-``gvpo_turn_drgrpo`` configs or explicit unit-test fallback calls.
+    "gvpo_turn_drgrpo"`` (or explicit ``strict=True``), alignment/validation
+    failures raise ``RuntimeError`` instead of silently returning ``None``.
+    ``allow_fallback=True`` is honored only for non-``gvpo_turn_drgrpo``
+    configs or explicit unit-test fallback calls.
     """
     _ADV_HOOK_STATS["call_count"] += 1
     env_enabled = os.environ.get("GATE5B_ENABLE_PLUGIN") == "1"
@@ -188,112 +288,439 @@ def v1_advantage_hook(
     def _fail(detail: str | None = None) -> None:
         _ADV_HOOK_STATS["failure_count"] += 1
         _ADV_HOOK_STATS["last_error"] = detail or FAIL_CLOSED_MSG
-        raise RuntimeError(FAIL_CLOSED_MSG)
+        raise RuntimeError(f"{FAIL_CLOSED_MSG}: {detail}" if detail else FAIL_CLOSED_MSG)
 
-    raw_records: list[Any] = []
-    if records is not None:
-        raw_records = list(records)
-    elif extra_fields is not None:
-        raw_records = _extract_records_from_extra_items(extra_fields)
-    elif batch_keys is not None and data is not None:
-        try:
-            import transfer_queue as tq
-
-            partition_id = getattr(data, "partition_id", None) or kwargs.get("partition_id", "train")
-            fields = tq.kv_batch_get(keys=batch_keys, partition_id=partition_id, select_fields=["extra_fields"])
-            raw_records = _extract_records_from_extra_items(fields["extra_fields"])
-        except Exception as exc:  # noqa: BLE001
-            if fail_closed:
-                _fail(f"transfer_queue retrieval failed: {exc}")
-            _ADV_HOOK_STATS["fallback_count"] += 1
-            _ADV_HOOK_STATS["last_error"] = f"transfer_queue retrieval failed: {exc}"
-            return None
-    if not raw_records:
-        if fail_closed:
-            _fail("gate5b_traj missing from extra_fields/reward_extra_info")
-        _ADV_HOOK_STATS["fallback_count"] += 1
-        _ADV_HOOK_STATS["last_error"] = "gate5b_traj missing (fallback allowed for non-gvpo)"
-        return None
-    trajs = [trajectory_from_dict(r) if isinstance(r, dict) else r for r in raw_records]
-    cfg = getattr(config, "gate5b", None) if config is not None else None
-    if cfg is None and isinstance(config, dict):
-        cfg = config.get("gate5b", {})
-
-    def _cfg(name: str, default: Any) -> Any:
-        if cfg is None:
-            return default
-        try:
-            return cfg.get(name, default)
-        except Exception:  # noqa: BLE001
-            return getattr(cfg, name, default)
-
-    if response_mask is None:
-        if data is not None and hasattr(data, "batch") and "response_mask" in data.batch:
-            response_mask = data.batch["response_mask"]
-        elif data is not None and isinstance(data, dict) and "response_mask" in data:
-            response_mask = data["response_mask"]
-        else:
-            if fail_closed:
-                _fail("response_mask missing")
-            _ADV_HOOK_STATS["fallback_count"] += 1
-            return None
-    advantage_mode = str(_cfg("advantage_mode", "group_centered") or "group_centered").strip().lower()
-    if advantage_mode == "gvpo_taca":
-        kept, adv_list, metrics = compute_gvpo_taca_advantages(
-            trajs,
-            b_exec=float(_cfg("b_exec", 0.20)),
-            b_exec_enabled=bool(_cfg("b_exec_enabled", False)),
-            c_hard=float(_cfg("c_hard", 0.25)),
-            b_max=float(_cfg("b_max", 0.20)),
-            a_clip=float(_cfg("a_clip", 2.5)),
-        )
-    elif advantage_mode == "group_centered":
-        kept, adv_list, metrics = compute_group_centered_advantages(trajs)
-    else:
-        if fail_closed:
-            _fail(f"unknown advantage_mode={advantage_mode!r}")
-        _ADV_HOOK_STATS["fallback_count"] += 1
-        return None
-    taca_invoked = advantage_mode == "gvpo_taca"
-    _ADV_HOOK_STATS["gvpo_taca_invoked"] = taca_invoked
-    _ADV_HOOK_STATS["success_count"] += 1
-    _ADV_HOOK_STATS["last_metrics"] = dict(metrics)
-    _ADV_HOOK_STATS["last_error"] = None
-    advantages_finite = bool(all(torch.isfinite(a).all().item() for a in adv_list))
-    advantages_abs_sum = float(sum(float(a.abs().sum().item()) for a in adv_list))
-    r_tasks = [float(t.r_task) for t in trajs]
-    degenerate_all_equal = bool(r_tasks) and len(set(r_tasks)) == 1
-    try:
-        from .evidence_collector import append_adv_hook_evidence
-
-        append_adv_hook_evidence(
-            {
-                "gvpo_taca_invoked": taca_invoked,
-                "advantage_mode": advantage_mode,
-                "metrics": dict(metrics),
-                "num_records": len(trajs),
-                "kept_records": len(kept),
-                "kept_groups": float(metrics.get("kept_groups", 0.0) or 0.0),
-                "advantages_finite": advantages_finite,
-                "advantages_abs_sum": advantages_abs_sum,
-                "degenerate_all_equal": degenerate_all_equal,
-            }
-        )
-    except Exception:  # noqa: BLE001
+    class _HookFallback(Exception):
         pass
-    mask = response_mask.bool()
-    adv = torch.zeros(mask.shape, dtype=torch.float32, device=mask.device)
-    kept_map = {(t.prompt_id, t.traj_id): a for t, a in zip(kept, adv_list, strict=True)}
-    n = min(mask.shape[0], len(trajs))
-    for row in range(n):
-        tr = trajs[row]
-        a = kept_map.get((tr.prompt_id, tr.traj_id))
-        if a is None:
-            continue
-        m = min(int(a.numel()), mask.shape[1])
-        adv[row, :m] = a[:m].to(adv.device)
-    adv = adv * mask.float()
-    return adv, adv.clone()
+
+    def _abort(detail: str) -> None:
+        if fail_closed:
+            _fail(detail)
+        _ADV_HOOK_STATS["fallback_count"] += 1
+        _ADV_HOOK_STATS["last_error"] = detail
+        raise _HookFallback()
+
+    try:
+        # --- resolve row source (preserve row order/count) ---
+        direct_records = records is not None
+        raw_records_list: list[Any] | None = None
+        extra_items: list[Any] | None = None
+        extra_rows: list[Any] | None = None
+        if direct_records:
+            raw_records_list = list(records)  # type: ignore[arg-type]
+            if not raw_records_list:
+                _abort("gate5b_traj missing from records")
+        elif extra_fields is not None:
+            extra_items = _normalize_extra_items(extra_fields)
+            extra_rows = _extract_rows_from_items(
+                extra_items, allow_legacy_top_level_traj=allow_legacy_top_level_traj
+            )
+        elif batch_keys is not None and data is not None:
+            try:
+                import transfer_queue as tq
+
+                partition_id = getattr(data, "partition_id", None) or kwargs.get("partition_id", "train")
+                fields = tq.kv_batch_get(keys=batch_keys, partition_id=partition_id, select_fields=["extra_fields"])
+                raw_extra = fields["extra_fields"]
+            except Exception as exc:  # noqa: BLE001
+                _abort(f"transfer_queue retrieval failed: {exc}")
+            extra_items = _normalize_extra_items(raw_extra)
+            extra_rows = _extract_rows_from_items(
+                extra_items, allow_legacy_top_level_traj=allow_legacy_top_level_traj
+            )
+        else:
+            _abort("gate5b_traj missing from extra_fields/reward_extra_info")
+
+        # --- resolve/validate response_mask ---
+        if response_mask is None:
+            if data is not None and hasattr(data, "batch") and "response_mask" in data.batch:
+                response_mask = data.batch["response_mask"]
+            elif data is not None and isinstance(data, dict) and "response_mask" in data:
+                response_mask = data["response_mask"]
+            else:
+                _abort("response_mask missing")
+        if not isinstance(response_mask, torch.Tensor):
+            try:
+                response_mask = torch.as_tensor(response_mask)
+            except Exception as exc:  # noqa: BLE001
+                _abort(f"response_mask invalid: {exc}")
+        if response_mask.ndim != 2:
+            _abort(f"response_mask must be 2D, got shape={tuple(response_mask.shape)}")
+        bsz = int(response_mask.shape[0])
+        tlen = int(response_mask.shape[1])
+        mask_bool = response_mask.bool()
+
+        batch_keys_list: list[Any] | None = None
+        if batch_keys is not None:
+            batch_keys_list = list(batch_keys)
+            if len(batch_keys_list) != bsz:
+                _abort(f"batch_keys length {len(batch_keys_list)} != batch size {bsz}")
+
+        if direct_records:
+            assert raw_records_list is not None
+            if len(raw_records_list) != bsz:
+                _abort(f"records length {len(raw_records_list)} != batch size {bsz}")
+        else:
+            assert extra_rows is not None
+            if len(extra_rows) != bsz:
+                _abort(f"extra_fields rows {len(extra_rows)} != batch size {bsz}")
+
+        # --- per-row padding / alignment / identity validation ---
+        row_infos: list[dict[str, Any]] = []
+        trajs: list[Any] = []
+        canonical_seen: dict[tuple[str, str], int] = {}
+        num_padding_rows = 0
+
+        for row in range(bsz):
+            parsed_key: tuple[str, int, int] | None = None
+            if batch_keys_list is not None:
+                parsed_key = _parse_trajectory_key(batch_keys_list[row])
+                if parsed_key is None:
+                    _abort(f"row {row}: unparseable batch_key={batch_keys_list[row]!r}")
+
+            mask_empty = not bool(mask_bool[row].any().item())
+            if batch_keys_list is not None:
+                assert parsed_key is not None
+                uid, sid, idx = parsed_key
+                if str(uid).startswith("pad"):
+                    num_padding_rows += 1
+                    continue
+                if mask_empty:
+                    _abort(f"row {row}: non-padding row has all-zero response_mask (key={batch_keys_list[row]!r})")
+            else:
+                uid = sid = idx = None
+                if mask_empty:
+                    num_padding_rows += 1
+                    continue
+
+            raw_traj = raw_records_list[row] if direct_records else extra_rows[row]  # type: ignore[index]
+            if isinstance(raw_traj, dict):
+                try:
+                    rec = trajectory_from_dict(raw_traj)
+                except Exception as exc:  # noqa: BLE001
+                    _abort(f"row {row}: invalid gate5b_traj dict: {exc}")
+            elif (
+                hasattr(raw_traj, "response_mask")
+                and hasattr(raw_traj, "turns")
+                and not isinstance(raw_traj, (str, bytes))
+            ):
+                rec = raw_traj
+            else:
+                _abort(f"row {row}: missing/invalid reward_extra_info.gate5b_traj")
+
+            # mask consistency / span validation
+            if not (0 < int(rec.response_len) <= tlen):
+                _abort(f"row {row}: response_len={rec.response_len} out of range 1..{tlen}")
+            if len(rec.response_mask) != int(rec.response_len):
+                _abort(
+                    f"row {row}: response_mask length {len(rec.response_mask)} != response_len {rec.response_len}"
+                )
+            mask_row_list = [int(x) for x in response_mask[row, : rec.response_len].tolist()]
+            rec_mask_list = [int(x) for x in rec.response_mask]
+            if mask_row_list != rec_mask_list:
+                _abort(f"row {row}: response_mask prefix mismatch for {rec.prompt_id}/{rec.traj_id}")
+            if bool(mask_bool[row, rec.response_len :].any().item()):
+                _abort(f"row {row}: response_mask has 1s beyond response_len={rec.response_len}")
+            if not any(x != 0 for x in rec_mask_list):
+                _abort(f"row {row}: response_mask is all zero")
+
+            span_idxs: set[int] = set()
+            prev_turn_idx: int | None = None
+            for sp in rec.turns:
+                if prev_turn_idx is not None and sp.turn_idx <= prev_turn_idx:
+                    _abort(
+                        f"row {row}: turn_idx not strictly increasing/unique "
+                        f"({prev_turn_idx} -> {sp.turn_idx})"
+                    )
+                prev_turn_idx = sp.turn_idx
+                span_idxs.add(sp.turn_idx)
+                if not (0 <= sp.start_tok <= sp.end_tok <= rec.response_len):
+                    _abort(
+                        f"row {row}: invalid span [{sp.start_tok}, {sp.end_tok}) for response_len={rec.response_len}"
+                    )
+                for t in range(sp.start_tok, sp.end_tok):
+                    if int(rec.response_mask[t]) != 1:
+                        _abort(f"row {row}: span turn {sp.turn_idx} covers response_mask==0 token {t}")
+            for sp in rec.turns:
+                for tool_rec in sp.tool_records:
+                    if tool_rec.turn_idx not in span_idxs:
+                        _abort(f"row {row}: tool_record turn_idx={tool_rec.turn_idx} has no matching TurnSpan")
+
+            raw_prompt_id = str(rec.prompt_id)
+            raw_traj_id = str(rec.traj_id)
+            if batch_keys_list is not None:
+                assert uid is not None and sid is not None and idx is not None
+                rec.prompt_id = str(uid)
+                rec.traj_id = f"{sid}:{idx}"
+            canon_key = (rec.prompt_id, rec.traj_id)
+            if canon_key in canonical_seen:
+                _abort(
+                    f"row {row}: duplicate canonical identity {canon_key!r} "
+                    f"(first at row {canonical_seen[canon_key]})"
+                )
+            canonical_seen[canon_key] = row
+            trajs.append(rec)
+            row_infos.append(
+                {
+                    "row": row,
+                    "rec": rec,
+                    "raw_prompt_id": raw_prompt_id,
+                    "raw_traj_id": raw_traj_id,
+                    "uid": uid if batch_keys_list is not None else rec.prompt_id,
+                    "sid": sid,
+                    "idx": idx,
+                    "item": (
+                        extra_items[row]
+                        if extra_items is not None and row < len(extra_items)
+                        else None
+                    ),
+                }
+            )
+
+        # --- resolve config ---
+        cfg = getattr(config, "gate5b", None) if config is not None else None
+        if cfg is None and isinstance(config, dict):
+            cfg = config.get("gate5b", {})
+
+        def _cfg(name: str, default: Any) -> Any:
+            if cfg is None:
+                return default
+            try:
+                return cfg.get(name, default)
+            except Exception:  # noqa: BLE001
+                return getattr(cfg, name, default)
+
+        advantage_mode = str(_cfg("advantage_mode", "gvpo_taca") or "gvpo_taca").strip().lower()
+        include_first_404 = bool(_cfg("include_first_404", False))
+        b_exec = float(_cfg("b_exec", 0.20))
+        b_exec_enabled = bool(_cfg("b_exec_enabled", True))
+        c_hard = float(_cfg("c_hard", 0.25))
+        b_max = float(_cfg("b_max", 0.0))
+        a_clip = float(_cfg("a_clip", 2.5))
+
+        rollout_n_raw = _lookup_config_path(config, "actor_rollout_ref.rollout.n", None)
+        rollout_n: int | None = None
+        if rollout_n_raw is not None and not isinstance(rollout_n_raw, bool):
+            try:
+                rollout_n = int(rollout_n_raw)
+            except (TypeError, ValueError):
+                rollout_n = None
+        if rollout_n is not None and rollout_n <= 0:
+            rollout_n = None
+
+        if advantage_mode == "gvpo_taca":
+            try:
+                kept, adv_list, metrics = compute_gvpo_taca_advantages(
+                    trajs,
+                    b_exec=b_exec,
+                    b_exec_enabled=b_exec_enabled,
+                    c_hard=c_hard,
+                    b_max=b_max,
+                    a_clip=a_clip,
+                    include_first_404=include_first_404,
+                    dedup_by_uid_traj=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                _ADV_HOOK_STATS["failure_count"] += 1
+                _ADV_HOOK_STATS["last_error"] = f"advantage computation failed: {exc}"
+                raise
+        elif advantage_mode == "group_centered":
+            try:
+                kept, adv_list, metrics = compute_group_centered_advantages(trajs)
+            except Exception as exc:  # noqa: BLE001
+                _ADV_HOOK_STATS["failure_count"] += 1
+                _ADV_HOOK_STATS["last_error"] = f"advantage computation failed: {exc}"
+                raise
+        else:
+            _abort(f"unknown advantage_mode={advantage_mode!r}")
+
+        group_counts: dict[str, int] = {}
+        for rec in trajs:
+            if rec.is_infra_5xx:
+                continue
+            group_counts[rec.prompt_id] = group_counts.get(rec.prompt_id, 0) + 1
+        group_sizes = sorted(group_counts.values())
+        if rollout_n is not None and rollout_n > 0:
+            partial_groups = sum(1 for s in group_sizes if s < rollout_n)
+        else:
+            partial_groups = 0
+
+        # --- write back canonical-keyed advantages ---
+        mask = mask_bool
+        adv = torch.zeros(mask.shape, dtype=torch.float32, device=mask.device)
+        kept_map = {(t.prompt_id, t.traj_id): a for t, a in zip(kept, adv_list, strict=True)}
+        for info in row_infos:
+            rec = info["rec"]
+            a = kept_map.get((rec.prompt_id, rec.traj_id))
+            if a is None:
+                continue
+            adv[info["row"], : rec.response_len] = a[: rec.response_len].to(
+                device=adv.device, dtype=torch.float32
+            )
+        adv = adv * mask.float()
+        if tuple(adv.shape) != tuple(mask.shape) or adv.dtype != torch.float32:
+            _fail(f"internal advantage shape/dtype mismatch: shape={tuple(adv.shape)} dtype={adv.dtype}")
+        if adv.device != mask.device:
+            _fail("internal advantage device mismatch")
+        if not bool(torch.isfinite(adv).all().item()):
+            _fail("non-finite advantages after mask application")
+
+        taca_invoked = advantage_mode == "gvpo_taca"
+        hook_level_metrics = dict(metrics)
+        hook_level_metrics["num_padding_rows"] = float(num_padding_rows)
+        hook_level_metrics["partial_groups"] = float(partial_groups)
+        _ADV_HOOK_STATS["gvpo_taca_invoked"] = taca_invoked
+        _ADV_HOOK_STATS["success_count"] += 1
+        _ADV_HOOK_STATS["last_metrics"] = dict(hook_level_metrics)
+        _ADV_HOOK_STATS["last_error"] = None
+
+        # --- metrics_out passthrough to trainer ---
+        if metrics_out is not None:
+            out_metrics: dict[str, float] = {
+                "hard_turn_tok_ratio": 0.0,
+                "exec_turn_tok_ratio": 0.0,
+                "proto_turn_tok_ratio": 0.0,
+                "budget_turn_tok_ratio": 0.0,
+                "exec_recovered_turn_ratio": 0.0,
+                "taca_b_x_z_mean": 0.0,
+                "adv_var_ratio": 0.0,
+                "adv_nonzero_frac": 0.0,
+                "mean_group_A_token": 0.0,
+                "net_group_adv_mass": 0.0,
+                "zero_var_groups": 0.0,
+                "zero_var_groups_with_signal": 0.0,
+                "num_padding_rows": float(num_padding_rows),
+                "partial_groups": float(partial_groups),
+                "kept_groups": 0.0,
+                "total_groups": 0.0,
+                "dropped_5xx": 0.0,
+                "b_exec_enabled": 1.0 if b_exec_enabled else 0.0,
+            }
+            for key, value in metrics.items():
+                if key == "advantage_mode":
+                    continue
+                if isinstance(value, bool):
+                    out_metrics[key] = 1.0 if value else 0.0
+                elif isinstance(value, (int, float)):
+                    fval = float(value)
+                    if math.isfinite(fval):
+                        out_metrics[key] = fval
+            out_metrics["num_padding_rows"] = float(num_padding_rows)
+            out_metrics["partial_groups"] = float(partial_groups)
+            out_metrics["b_exec_enabled"] = 1.0 if b_exec_enabled else 0.0
+            out_metrics["advantage_mode_gvpo_taca"] = 1.0 if taca_invoked else 0.0
+            out_metrics["advantage_mode_group_centered"] = 0.0 if taca_invoked else 1.0
+            for key, value in out_metrics.items():
+                if math.isfinite(float(value)):
+                    metrics_out[f"adv/{key}"] = float(value)
+
+        # --- evidence (best-effort; never affects training) ---
+        try:
+            from .evidence_collector import append_adv_hook_evidence
+
+            advantages_abs_sum = float(adv.abs().sum().item())
+            r_tasks = [float(info["rec"].r_task) for info in row_infos]
+            degenerate_all_equal = bool(r_tasks) and len(set(r_tasks)) == 1
+            params = {
+                "advantage_mode": advantage_mode,
+                "b_exec_enabled": bool(b_exec_enabled),
+                "b_exec": float(b_exec),
+                "c_hard": float(c_hard),
+                "b_max": float(b_max),
+                "a_clip": float(a_clip),
+                "include_first_404": bool(include_first_404),
+                "gamma": _lookup_config_path(config, "algorithm.gamma", None),
+                "lam": _lookup_config_path(config, "algorithm.lam", None),
+                "norm_adv_by_std_in_grpo": _lookup_config_path(
+                    config, "algorithm.norm_adv_by_std_in_grpo", None
+                ),
+                "filter_groups_metric": _lookup_config_path(
+                    config, "algorithm.filter_groups.metric", None
+                ),
+                "rollout_n": rollout_n,
+            }
+            turn_diag = None
+            try:
+                turn_diag = []
+                for info in row_infos:
+                    rec = info["rec"]
+                    adv_tensor = kept_map.get((rec.prompt_id, rec.traj_id))
+                    label_map = classify_turns(rec, include_first_404_as_exec_bad=include_first_404)
+                    item = info["item"] if isinstance(info["item"], dict) else None
+                    min_gs = item.get("min_global_steps") if item is not None else None
+                    max_gs = item.get("max_global_steps") if item is not None else None
+                    if (min_gs is None or max_gs is None) and item is not None:
+                        rinfo = item.get("reward_extra_info")
+                        if isinstance(rinfo, dict):
+                            if min_gs is None:
+                                min_gs = rinfo.get("min_global_steps")
+                            if max_gs is None:
+                                max_gs = rinfo.get("max_global_steps")
+                    resp_mask_bool = torch.tensor(rec.response_mask, dtype=torch.bool)
+                    turns_diag = []
+                    for sp in rec.turns:
+                        s = max(0, int(sp.start_tok))
+                        e = min(rec.response_len, int(sp.end_tok))
+                        span_m = torch.zeros(rec.response_len, dtype=torch.bool)
+                        if e > s:
+                            span_m[s:e] = True
+                        span_m &= resp_mask_bool
+                        tokens = int(span_m.sum().item())
+                        if adv_tensor is not None and tokens > 0:
+                            mean_adv = float(adv_tensor[span_m].mean().item())
+                        else:
+                            mean_adv = 0.0
+                        turns_diag.append(
+                            {
+                                "idx": int(sp.turn_idx),
+                                "label": label_map.get(sp.turn_idx, "good"),
+                                "tokens": tokens,
+                                "mean_adv": mean_adv,
+                            }
+                        )
+                    turn_diag.append(
+                        {
+                            "pid": rec.prompt_id,
+                            "traj_id": rec.traj_id,
+                            "uid": info["uid"],
+                            "sid": info["sid"],
+                            "idx": info["idx"],
+                            "raw_prompt_id": info["raw_prompt_id"],
+                            "raw_traj_id": info["raw_traj_id"],
+                            "r_task": float(rec.r_task),
+                            "boundary_mode": rec.boundary_mode,
+                            "min_global_steps": min_gs,
+                            "max_global_steps": max_gs,
+                            "turns": turns_diag,
+                        }
+                    )
+            except Exception:  # noqa: BLE001
+                turn_diag = None
+            append_adv_hook_evidence(
+                {
+                    "gvpo_taca_invoked": taca_invoked,
+                    "advantage_mode": advantage_mode,
+                    "metrics": dict(metrics),
+                    "num_records": len(trajs),
+                    "kept_records": len(kept),
+                    "kept_groups": float(metrics.get("kept_groups", 0.0) or 0.0),
+                    "advantages_finite": True,
+                    "advantages_abs_sum": advantages_abs_sum,
+                    "degenerate_all_equal": degenerate_all_equal,
+                    "params": params,
+                    "alignment_checked": True,
+                    "num_padding_rows": int(num_padding_rows),
+                    "partial_groups": int(partial_groups),
+                    "group_sizes": group_sizes,
+                    "turn_diag": turn_diag,
+                }
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+        return adv, adv.clone()
+    except _HookFallback:
+        return None
 
 
 def maybe_register_from_env() -> bool:

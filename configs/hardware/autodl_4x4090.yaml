@@ -12,7 +12,8 @@ trainer:
   v1:
     trainer_mode: colocate_async
     colocate_async:
-      watermark_batches: 2
+      # Day-1 safe; raise to 1.25-1.5 after Step 0/pilot
+      watermark_batches: 1
     sampler:
       max_off_policy_threshold: 14
       max_off_policy_strategy: drop

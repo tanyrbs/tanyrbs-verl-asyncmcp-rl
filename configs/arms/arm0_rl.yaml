@@ -1,10 +1,11 @@
 # Arm 0-RL: zero-SFT RL control (starts from Base W0 instead of Arm 0 SFT).
-# Uses the flagship Arm 2b objective with the default simple group-centered
-# terminal advantage; only the SFT initialization differs.
+# Uses the flagship Arm 2b objective with the default main advantage
+# controller inherited from base.yaml (gvpo_taca); only the SFT initialization
+# differs. Use --override gate5b.advantage_mode=group_centered for the plain
+# Dr.GRPO ablation.
 gate5b:
   init_model_path: null  # Base W0 (zero-SFT ablation)
   loss_mode: rsc_tis
-  advantage_mode: group_centered
   beta: 0.01
   lambda_leak: 0.5
 

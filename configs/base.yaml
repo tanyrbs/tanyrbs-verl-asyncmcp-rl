@@ -61,6 +61,9 @@ actor_rollout_ref:
       fsdp_size: 4
       model_dtype: fp32
       use_orig_params: false
+      # Day-1 colocated memory safety on 1xL4 / 4x4090.
+      param_offload: true
+      optimizer_offload: true
   model:
     path: Qwen/Qwen3-4B-Instruct-2507
     trust_remote_code: true
@@ -161,13 +164,18 @@ gate5b:
   init_model_path: null
   # Arm selector: rsc_tis (Arm 2b, default) | sfc_kl (Arm 2a) | ppo_clip (Arm 1).
   loss_mode: rsc_tis
-  # group_centered (default) | gvpo_taca (optional research switch).
-  advantage_mode: group_centered
-  b_exec_enabled: false
+  # TACA default main controller: Dr.GRPO + deterministic turn hard/exec/
+  # protocol/budget credit reweighting + optional bounded TACA-style b_x_z
+  # tool-token projection. group_centered is the plain Dr.GRPO ablation override.
+  advantage_mode: gvpo_taca
+  b_exec_enabled: true
   b_exec: 0.20
   c_hard: 0.25
-  b_max: 0.20
+  # default 0.0 under score_centering; override gate5b.b_max=0.20 for ablation
+  b_max: 0.0
   a_clip: 2.5
+  include_first_404: false
+  max_tokens_per_turn: 512
   # RSC numeric defaults are shared in base; runner.compose_verl_config projects
   # only fields active for the selected loss_mode into typed
   # actor.policy_loss.rollout_correction fields. TIS cap is single-sourced from
@@ -187,7 +195,8 @@ trainer:
   experiment_name: verl_run
   default_local_dir: runs/verl_run/checkpoints
   val_before_train: false
-  save_freq: 1
+  save_freq: 10
+  max_actor_ckpt_to_keep: 2
   logger:
     - console
   resume_mode: disable
