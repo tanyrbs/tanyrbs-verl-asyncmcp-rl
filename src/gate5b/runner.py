@@ -1104,6 +1104,17 @@ def prepare_gate5b_prompt_jsonl(
     with open(out_path, "w", encoding="utf-8") as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    boundary_subclass_counts = {m: 0 for m in ("tool_missing", "state_deficient", "param_missing")}
+    for row in rows:
+        mode = str(
+            row.get("boundary_mode")
+            or (row.get("extra_info") or {}).get("boundary_mode")
+            or "normal"
+        )
+        if mode in boundary_subclass_counts:
+            boundary_subclass_counts[mode] += 1
+    num_boundary = int(sum(boundary_subclass_counts.values()))
+    num_normal = int(len(rows) - num_boundary)
     return {
         "path": str(out_path),
         "sha256": telemetry_sha256(out_path),
@@ -1120,6 +1131,11 @@ def prepare_gate5b_prompt_jsonl(
         "quarantined_tasks": quarantined_tasks,
         "num_tools_filtered_count": num_tools_filtered_count,
         "max_num_tools": max_num_tools,
+        "include_boundary": bool(include_boundary),
+        "boundary_per_subclass": int(boundary_per_subclass),
+        "num_normal": num_normal,
+        "num_boundary": num_boundary,
+        "boundary_subclass_counts": boundary_subclass_counts,
         "round_robin": True,
         "distinct_scenarios": len({r["scenario"] for r in rows}),
     }

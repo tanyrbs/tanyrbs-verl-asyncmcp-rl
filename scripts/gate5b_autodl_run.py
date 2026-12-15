@@ -15,6 +15,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -41,6 +42,7 @@ from gate5b.runner import (  # noqa: E402
 )
 from gate5b.telemetry import (  # noqa: E402
     collect_git_provenance,
+    sha256_file,
     write_sha256_manifest,
 )
 
@@ -48,7 +50,342 @@ MAX_GPU_HOURS_TOTAL = 1.0
 MAX_GPU_HOURS_PER_STEP = 0.30
 MAX_VRAM_GIB = 18.5
 MAX_STEPS = 10
+EXPECTED_STAGEB_GPUS = 4
 DEFAULT_TIMEOUT_SECONDS = 3600.0
+DEFAULT_PROBE_TIMEOUT_SECONDS = 180.0
+STAGEB_PROBE_SCHEMA = "gate5b_stageb_probe_v1"
+STAGEB_PROBE_FILENAME = "stage_b_probe.json"
+
+
+def build_stageb_probe_cmd(
+    out_path: str | os.PathLike[str],
+    *,
+    nproc: int = EXPECTED_STAGEB_GPUS,
+    world_size: int | None = None,
+) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--nnodes",
+        "1",
+        "--nproc_per_node",
+        str(int(nproc)),
+        "--max_restarts",
+        "0",
+        str(Path(__file__).resolve()),
+        "--probe-worker",
+        "--probe-out",
+        str(Path(out_path)),
+        "--probe-world-size",
+        str(int(world_size if world_size is not None else nproc)),
+    ]
+
+
+def run_probe_worker(out_path: str | os.PathLike[str], *, world_size: int | None = None) -> int:
+    """Real multi-GPU probe worker launched by ``torch.distributed.run``.
+
+    Rank 0 writes ``stage_b_probe.json`` with measured NCCL collectives:
+    - NCCL ``all_reduce(SUM)`` across all ranks (``nccl_ok``);
+    - rank-0 -> all-ranks weight tensor ``broadcast`` with exact checksum
+      verification (``weight_sync_ok``).
+    """
+    import torch
+    import torch.distributed as dist
+
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    env_world = int(os.environ.get("WORLD_SIZE", "1"))
+    expected_world = int(world_size if world_size is not None else env_world)
+    artifact: dict[str, Any] = {
+        "schema_version": STAGEB_PROBE_SCHEMA,
+        "probe_kind": "torch_distributed_nccl_allreduce_plus_root_weight_broadcast",
+        "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "backend": "nccl",
+        "world_size": int(expected_world),
+        "rank_count": 0,
+        "nccl_ok": False,
+        "weight_sync_ok": False,
+        "passed": False,
+        "torch_version": str(getattr(torch, "__version__", "")),
+        "cuda_version": str(getattr(torch.version, "cuda", "")),
+        "observed_gpu_name": None,
+        "expected_allreduce_sum": None,
+        "expected_broadcast_checksum": None,
+        "broadcast_elements": None,
+        "ranks": [],
+        "error": None,
+    }
+    initialized = False
+    try:
+        if env_world != expected_world:
+            raise RuntimeError(
+                f"probe world_size mismatch: env WORLD_SIZE={env_world} expected={expected_world}"
+            )
+        if not torch.cuda.is_available():
+            raise RuntimeError("NCCL probe requires CUDA GPU runtime")
+        torch.cuda.set_device(local_rank)
+        device = torch.device("cuda", local_rank)
+        if rank == 0:
+            artifact["observed_gpu_name"] = str(torch.cuda.get_device_name(local_rank))
+        dist.init_process_group(
+            backend="nccl",
+            init_method="env://",
+            world_size=env_world,
+            rank=rank,
+        )
+        initialized = True
+        expected_sum = float(env_world * (env_world + 1) / 2)
+        allreduce_buf = torch.tensor([float(rank + 1)], dtype=torch.float64, device=device)
+        dist.all_reduce(allreduce_buf, op=dist.ReduceOp.SUM)
+        allreduce_val = float(allreduce_buf.item())
+        allreduce_ok = abs(allreduce_val - expected_sum) <= 1e-6
+
+        n_elem = 4096
+        expected_checksum = float(
+            (torch.arange(n_elem, dtype=torch.float64) * 0.5 + 1.0).sum().item()
+        )
+        if rank == 0:
+            weight_buf = (
+                torch.arange(n_elem, dtype=torch.float32, device=device) * 0.5 + 1.0
+            )
+        else:
+            weight_buf = torch.zeros(n_elem, dtype=torch.float32, device=device)
+        dist.broadcast(weight_buf, src=0)
+        broadcast_checksum = float(weight_buf.double().sum().item())
+        broadcast_ok = abs(broadcast_checksum - expected_checksum) <= 1e-2
+        payload = torch.tensor(
+            [
+                float(rank),
+                allreduce_val,
+                broadcast_checksum,
+                1.0 if allreduce_ok else 0.0,
+                1.0 if broadcast_ok else 0.0,
+            ],
+            dtype=torch.float64,
+            device=device,
+        )
+        gathered = [
+            torch.zeros(5, dtype=torch.float64, device=device) for _ in range(env_world)
+        ]
+        dist.all_gather(gathered, payload)
+        dist.barrier()
+        if rank == 0:
+            ranks = []
+            for row in gathered:
+                ranks.append(
+                    {
+                        "rank": int(round(float(row[0].item()))),
+                        "allreduce_sum": float(row[1].item()),
+                        "broadcast_checksum": float(row[2].item()),
+                        "allreduce_ok": bool(float(row[3].item()) > 0.5),
+                        "broadcast_ok": bool(float(row[4].item()) > 0.5),
+                    }
+                )
+            ranks.sort(key=lambda r: int(r["rank"]))
+            nccl_ok = bool(
+                len(ranks) == expected_world
+                and all(r["allreduce_ok"] for r in ranks)
+            )
+            weight_sync_ok = bool(
+                len(ranks) == expected_world
+                and all(r["broadcast_ok"] for r in ranks)
+                and len({round(float(r["broadcast_checksum"]), 6) for r in ranks}) == 1
+            )
+            artifact.update(
+                {
+                    "rank_count": len(ranks),
+                    "nccl_ok": nccl_ok,
+                    "weight_sync_ok": weight_sync_ok,
+                    "passed": bool(nccl_ok and weight_sync_ok),
+                    "expected_allreduce_sum": expected_sum,
+                    "expected_broadcast_checksum": expected_checksum,
+                    "broadcast_elements": n_elem,
+                    "ranks": ranks,
+                }
+            )
+            out_p.write_text(
+                json.dumps(artifact, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        artifact["error"] = f"{type(exc).__name__}: {exc}"
+        if rank == 0:
+            try:
+                out_p.write_text(
+                    json.dumps(artifact, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        print(f"stageb probe rank={rank} failed: {artifact['error']}", file=sys.stderr)
+        return 1
+    finally:
+        if initialized:
+            try:
+                dist.destroy_process_group()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def load_stage_b_probe_artifact(
+    artifact_or_path: str | os.PathLike[str] | dict[str, Any],
+    *,
+    expected_world_size: int = EXPECTED_STAGEB_GPUS,
+) -> dict[str, Any]:
+    """Load and validate independent Stage-B NCCL/weight-sync probe artifact."""
+    if isinstance(artifact_or_path, dict):
+        artifact = dict(artifact_or_path)
+        source_path = None
+    else:
+        source_path = Path(artifact_or_path)
+        if not source_path.is_file():
+            raise RunnerError(f"Stage B probe artifact not found: {source_path}")
+        try:
+            raw = json.loads(source_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise RunnerError(f"invalid Stage B probe artifact JSON {source_path}: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise RunnerError(f"Stage B probe artifact must be a JSON object: {source_path}")
+        artifact = raw
+
+    for key in ("nccl_ok", "weight_sync_ok"):
+        if not isinstance(artifact.get(key), bool):
+            raise RunnerError(f"Stage B probe artifact missing boolean {key}")
+    backend = str(artifact.get("backend", "nccl") or "nccl").strip().lower()
+    if backend != "nccl":
+        raise RunnerError(f"Stage B probe artifact backend must be 'nccl', got {backend!r}")
+    if "world_size" in artifact and artifact.get("world_size") is not None:
+        try:
+            ws = int(artifact["world_size"])
+        except (TypeError, ValueError) as exc:
+            raise RunnerError(f"invalid probe world_size={artifact.get('world_size')!r}") from exc
+        if ws != int(expected_world_size):
+            raise RunnerError(
+                f"Stage B probe world_size={ws} != expected {expected_world_size}"
+            )
+    if "rank_count" in artifact and artifact.get("rank_count") is not None:
+        try:
+            rc = int(artifact["rank_count"])
+        except (TypeError, ValueError) as exc:
+            raise RunnerError(f"invalid probe rank_count={artifact.get('rank_count')!r}") from exc
+        if rc not in (0, int(expected_world_size)):
+            raise RunnerError(
+                f"Stage B probe rank_count={rc} not in (0, {expected_world_size})"
+            )
+    ranks = artifact.get("ranks")
+    if ranks is not None:
+        if not isinstance(ranks, list):
+            raise RunnerError("Stage B probe ranks must be a list")
+        if not ranks and (bool(artifact["nccl_ok"]) or bool(artifact["weight_sync_ok"])):
+            raise RunnerError("Stage B probe has no rank entries but claims success")
+        if ranks:
+            if len(ranks) != int(expected_world_size):
+                raise RunnerError(
+                    f"Stage B probe ranks length {len(ranks)} != {expected_world_size}"
+                )
+            seen_ranks = set()
+            for idx, entry in enumerate(ranks):
+                if not isinstance(entry, dict):
+                    raise RunnerError(f"Stage B probe ranks[{idx}] must be an object")
+                if "rank" not in entry:
+                    raise RunnerError(f"Stage B probe ranks[{idx}] missing rank")
+                seen_ranks.add(int(entry["rank"]))
+            if seen_ranks != set(range(int(expected_world_size))):
+                raise RunnerError(f"Stage B probe ranks ids mismatch: {sorted(seen_ranks)}")
+            ar_vals = [entry.get("allreduce_ok") for entry in ranks]
+            bc_vals = [entry.get("broadcast_ok") for entry in ranks]
+            if all(isinstance(v, bool) for v in ar_vals):
+                if bool(artifact["nccl_ok"]) != bool(all(ar_vals)):
+                    raise RunnerError("Stage B probe nccl_ok disagrees with per-rank allreduce_ok")
+            if all(isinstance(v, bool) for v in bc_vals):
+                if bool(artifact["weight_sync_ok"]) != bool(all(bc_vals)):
+                    raise RunnerError(
+                        "Stage B probe weight_sync_ok disagrees with per-rank broadcast_ok"
+                    )
+    result = dict(artifact)
+    result["backend"] = backend
+    result["world_size"] = int(artifact.get("world_size", expected_world_size) or expected_world_size)
+    result.setdefault("rank_count", len(ranks) if isinstance(ranks, list) else int(expected_world_size))
+    if source_path is not None:
+        result["_artifact_path"] = str(source_path)
+        result["_artifact_sha256"] = sha256_file(source_path)
+    return result
+
+
+def run_stageb_probe(
+    out_dir: str | os.PathLike[str],
+    *,
+    nproc: int = EXPECTED_STAGEB_GPUS,
+    timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Execute the real NCCL + weight-broadcast probe and validate its artifact."""
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    artifact_path = out_p / STAGEB_PROBE_FILENAME
+    log_path = out_p / "stage_b_probe.log"
+    if artifact_path.exists():
+        try:
+            artifact_path.unlink()
+        except OSError:
+            pass
+    env = dict(os.environ)
+    python_paths = [str(REPO_ROOT), str(REPO_ROOT / "src")]
+    if env.get("PYTHONPATH"):
+        python_paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(python_paths))
+    cmd = build_stageb_probe_cmd(artifact_path, nproc=nproc)
+    run = run_logged_command(
+        cmd,
+        cwd=REPO_ROOT,
+        env=env,
+        log_path=log_path,
+        timeout_seconds=timeout_seconds,
+    )
+    summary: dict[str, Any] = {
+        "ok": False,
+        "command": cmd,
+        "returncode": run["returncode"],
+        "timed_out": bool(run["timed_out"]),
+        "elapsed_seconds": run["elapsed_seconds"],
+        "log_path": run["log_path"],
+        "artifact_path": str(artifact_path),
+        "artifact_sha256": None,
+        "artifact": None,
+        "error": None,
+    }
+    if run["timed_out"]:
+        summary["error"] = f"Stage B probe timed out after {timeout_seconds}s"
+        return summary
+    if run["returncode"] != 0 and not artifact_path.exists():
+        tail = (run.get("log_text") or "")[-800:]
+        summary["error"] = f"Stage B probe exited rc={run['returncode']}: {tail}"
+        return summary
+    if not artifact_path.exists():
+        summary["error"] = f"Stage B probe produced no artifact: {artifact_path}"
+        return summary
+    try:
+        artifact = load_stage_b_probe_artifact(artifact_path, expected_world_size=int(nproc))
+    except RunnerError as exc:
+        summary["error"] = str(exc)
+        return summary
+    summary["artifact"] = artifact
+    summary["artifact_sha256"] = sha256_file(artifact_path)
+    summary["ok"] = bool(
+        run["returncode"] == 0
+        and artifact["nccl_ok"]
+        and artifact["weight_sync_ok"]
+    )
+    if not summary["ok"]:
+        summary["error"] = str(
+            artifact.get("error")
+            or f"probe failed: nccl_ok={artifact['nccl_ok']} weight_sync_ok={artifact['weight_sync_ok']}"
+        )
+    return summary
 
 
 def check_autodl_gates(
@@ -191,13 +528,15 @@ def assemble_autodl_report(
     kv_blocks: int,
     stage_b_metrics: dict[str, Any] | None = None,
     step_metrics: dict[str, Any] | None = None,
+    stage_b_probe_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Assemble ``out_dir/autodl_report.json`` from measured Stage B evidence.
 
     Never hardcodes NCCL/weight-sync success and never coerces missing
-    staleness/kl_0/kv_blocks to 0.0.  Missing telemetry stays missing (and the
-    gate fails closed); ``stage_b_metrics``/``step_metrics`` let the runner use
-    separate 1-step and 10-step evidence directories instead of mixing streams.
+    staleness/kl_0/kv_blocks to 0.0.  ``nccl_ok`` / ``weight_sync_ok`` are
+    consumed from the real probe artifact produced by ``run_stageb_probe()``
+    (or an explicitly injected independent artifact via
+    ``stage_b_probe_path``); missing telemetry stays missing and fails closed.
     """
     from gate5b.evidence_collector import collect_runtime_evidence
 
@@ -208,6 +547,33 @@ def assemble_autodl_report(
     actor_metrics = runtime["actor_metrics"]
     stage_metrics = dict(stage_b_metrics or (actor_metrics[0] if actor_metrics else {}) or {})
     final_metrics = dict(step_metrics or (actor_metrics[-1] if actor_metrics else {}) or {})
+
+    probe_path: Path | None = None
+    if stage_b_probe_path is not None:
+        probe_path = Path(stage_b_probe_path)
+    elif (out_path / STAGEB_PROBE_FILENAME).is_file():
+        probe_path = out_path / STAGEB_PROBE_FILENAME
+    probe_summary: dict[str, Any] | None = None
+    if probe_path is not None:
+        probe_artifact = load_stage_b_probe_artifact(
+            probe_path, expected_world_size=EXPECTED_STAGEB_GPUS
+        )
+        stage_metrics["nccl_ok"] = bool(probe_artifact["nccl_ok"])
+        stage_metrics["weight_sync_ok"] = bool(probe_artifact["weight_sync_ok"])
+        probe_summary = {
+            "artifact_path": str(probe_path),
+            "artifact_sha256": probe_artifact.get("_artifact_sha256")
+            or sha256_file(probe_path),
+            "schema_version": probe_artifact.get("schema_version"),
+            "probe_kind": probe_artifact.get("probe_kind"),
+            "backend": probe_artifact.get("backend"),
+            "world_size": int(probe_artifact.get("world_size", EXPECTED_STAGEB_GPUS)),
+            "rank_count": int(probe_artifact.get("rank_count", 0) or 0),
+            "nccl_ok": bool(probe_artifact["nccl_ok"]),
+            "weight_sync_ok": bool(probe_artifact["weight_sync_ok"]),
+            "passed": bool(probe_artifact["nccl_ok"] and probe_artifact["weight_sync_ok"]),
+            "error": probe_artifact.get("error"),
+        }
 
     fsdp_size = int(_safe_float(_nested_get(cfg, "actor_rollout_ref.actor.fsdp_config.fsdp_size", 0), 0))
     n_gpus_per_node = int(_safe_float(_nested_get(cfg, "trainer.n_gpus_per_node", 0), 0))
@@ -279,6 +645,8 @@ def assemble_autodl_report(
             "kv_blocks": int(effective_kv_blocks),
             "peak_vram_gib": float(peak_vram),
             "telemetry_present": bool(stage_metrics),
+            "probe": probe_summary,
+            "probe_verified": bool(probe_summary is not None and probe_summary.get("passed")),
         },
         "step_time_gate": {
             "steps": steps,
@@ -339,6 +707,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--no-boundary", action="store_true")
     ap.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     ap.add_argument(
+        "--stage-b-probe-json",
+        default=None,
+        help="Independent measured Stage-B NCCL/weight-sync probe artifact JSON (else auto-run torchrun 4-GPU probe)",
+    )
+    ap.add_argument(
+        "--probe-timeout-seconds",
+        type=float,
+        default=DEFAULT_PROBE_TIMEOUT_SECONDS,
+        help="Watchdog timeout for the auto-run Stage-B NCCL/weight-sync probe",
+    )
+    ap.add_argument(
+        "--probe-worker",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    ap.add_argument(
+        "--probe-out",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    ap.add_argument(
+        "--probe-world-size",
+        type=int,
+        default=EXPECTED_STAGEB_GPUS,
+        help=argparse.SUPPRESS,
+    )
+    ap.add_argument(
         "--arm-preset",
         default=None,
         help="Select gate5b.arm_presets entry (arm2b|arm1|arm2a)",
@@ -354,6 +749,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if getattr(args, "probe_worker", False):
+        if not getattr(args, "probe_out", None):
+            print("ERROR: --probe-out is required with --probe-worker", file=sys.stderr)
+            return 2
+        return run_probe_worker(
+            args.probe_out,
+            world_size=int(getattr(args, "probe_world_size", EXPECTED_STAGEB_GPUS)),
+        )
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.evaluate_only:
@@ -471,6 +874,91 @@ def main(argv: list[str] | None = None) -> int:
         meta["status"] = "stage_b_1step_timeout" if run1["timed_out"] else "stage_b_1step_failed"
         write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_autodl"})
         return 124 if run1["timed_out"] else run1["returncode"]
+
+    # Real Stage-B NCCL + weight-sync probe producer (or explicit independent artifact).
+    probe_artifact_path: Path | None = None
+    probe_summary: dict[str, Any] = {}
+    if args.stage_b_probe_json:
+        src_probe = Path(args.stage_b_probe_json).resolve()
+        try:
+            artifact = load_stage_b_probe_artifact(
+                src_probe, expected_world_size=EXPECTED_STAGEB_GPUS
+            )
+        except RunnerError as exc:
+            meta["status"] = "stage_b_probe_failed"
+            meta["stage_b_probe"] = {
+                "ok": False,
+                "source_artifact_path": str(src_probe),
+                "error": str(exc),
+            }
+            write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_autodl"})
+            print(f"ERROR: Stage B probe artifact invalid: {exc}", file=sys.stderr)
+            return 7
+        dest_probe = out_dir / STAGEB_PROBE_FILENAME
+        try:
+            if src_probe.resolve() != dest_probe.resolve():
+                shutil.copyfile(src_probe, dest_probe)
+            artifact = load_stage_b_probe_artifact(
+                dest_probe, expected_world_size=EXPECTED_STAGEB_GPUS
+            )
+            probe_artifact_path = dest_probe
+            probe_summary = {
+                "ok": bool(artifact["nccl_ok"] and artifact["weight_sync_ok"]),
+                "source": "independent_artifact",
+                "source_artifact_path": str(src_probe),
+                "artifact_path": str(dest_probe),
+                "artifact_sha256": sha256_file(dest_probe),
+                "nccl_ok": bool(artifact["nccl_ok"]),
+                "weight_sync_ok": bool(artifact["weight_sync_ok"]),
+                "world_size": int(artifact.get("world_size", EXPECTED_STAGEB_GPUS)),
+                "rank_count": int(artifact.get("rank_count", 0) or 0),
+                "error": artifact.get("error"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            meta["status"] = "stage_b_probe_failed"
+            meta["stage_b_probe"] = {
+                "ok": False,
+                "source": "independent_artifact",
+                "source_artifact_path": str(src_probe),
+                "error": str(exc),
+            }
+            write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_autodl"})
+            print(f"ERROR: Stage B probe artifact copy failed: {exc}", file=sys.stderr)
+            return 7
+    else:
+        probe_run = run_stageb_probe(
+            out_dir,
+            nproc=EXPECTED_STAGEB_GPUS,
+            timeout_seconds=float(args.probe_timeout_seconds),
+        )
+        probe_artifact = probe_run.get("artifact") if isinstance(probe_run.get("artifact"), dict) else {}
+        probe_summary = {
+            "ok": bool(probe_run.get("ok")),
+            "source": "auto_torchrun_probe",
+            "command": probe_run.get("command"),
+            "returncode": probe_run.get("returncode"),
+            "timed_out": bool(probe_run.get("timed_out", False)),
+            "elapsed_seconds": probe_run.get("elapsed_seconds"),
+            "log_path": probe_run.get("log_path"),
+            "artifact_path": probe_run.get("artifact_path"),
+            "artifact_sha256": probe_run.get("artifact_sha256"),
+            "nccl_ok": bool(probe_artifact.get("nccl_ok", False)),
+            "weight_sync_ok": bool(probe_artifact.get("weight_sync_ok", False)),
+            "world_size": int(probe_artifact.get("world_size", EXPECTED_STAGEB_GPUS) or 0),
+            "rank_count": int(probe_artifact.get("rank_count", 0) or 0),
+            "error": probe_run.get("error"),
+        }
+        if probe_run.get("artifact_path") and Path(str(probe_run["artifact_path"])).is_file():
+            probe_artifact_path = Path(str(probe_run["artifact_path"]))
+    meta["stage_b_probe"] = probe_summary
+    if not probe_summary.get("ok"):
+        meta["status"] = "stage_b_probe_failed"
+        write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_autodl"})
+        print(
+            f"ERROR: Stage B NCCL/weight-sync probe failed: {probe_summary.get('error')}",
+            file=sys.stderr,
+        )
+        return 7
     reset_runtime_evidence(step_dir)
     env10 = subprocess_env(verl_dir, composed_config=cfg_10step_path)
     run10 = run_logged_command(
@@ -495,6 +983,19 @@ def main(argv: list[str] | None = None) -> int:
     step_ev = collect_runtime_evidence(step_dir)
     stage_b_metrics = dict(stage_b_ev["actor_metrics"][0]) if stage_b_ev["actor_metrics"] else {}
     step_metrics = dict(step_ev["actor_metrics"][-1]) if step_ev["actor_metrics"] else {}
+    if probe_artifact_path is not None:
+        try:
+            artifact = load_stage_b_probe_artifact(
+                probe_artifact_path, expected_world_size=EXPECTED_STAGEB_GPUS
+            )
+            stage_b_metrics["nccl_ok"] = bool(artifact["nccl_ok"])
+            stage_b_metrics["weight_sync_ok"] = bool(artifact["weight_sync_ok"])
+        except RunnerError as exc:
+            meta["status"] = "stage_b_probe_failed"
+            meta["stage_b_probe_error"] = str(exc)
+            write_meta_and_manifest(out_dir, meta, {"stage": "gate5b_autodl"})
+            print(f"ERROR: Stage B probe artifact disappeared/invalid: {exc}", file=sys.stderr)
+            return 7
     peak_from_metrics = [
         _safe_float(m.get("peak_vram_gib", 0.0), 0.0)
         for m in (stage_b_ev["actor_metrics"] + step_ev["actor_metrics"])
@@ -513,6 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
         kv_blocks=kv_blocks,
         stage_b_metrics=stage_b_metrics,
         step_metrics=step_metrics,
+        stage_b_probe_path=probe_artifact_path,
     )
     report_path = out_dir / "autodl_report.json"
     meta["report_path"] = str(report_path)
