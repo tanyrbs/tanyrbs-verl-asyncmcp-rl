@@ -91,7 +91,7 @@ cupy-cu130 = ["cupy-cuda13x==14.0.1"]
 vllm = [
     "verl[verl-core]",
     "torch==2.14.0",
-    "torchvision==0.29.0",
+    "torchvision==0.29.2",
     "torchaudio==2.11.0",
     # PyPI's 0.34.0 wheel is already a cu130 / torch-2.14 abi3 build, so it needs
     # no wheelhouse routing and no source build. 0.34 brings vLLM's reload lifecycle
@@ -107,7 +107,7 @@ vllm = [
 sglang = [
     "verl[verl-core]",
     "torch==2.14.1",
-    "torchvision==0.29.1",
+    "torchvision==0.29.2",
     "torchaudio==2.11.0",
     # sglang + sglang-kernel come from PyPI; upstream's 1.0.0 wheels are cu130 /
     # torch-2.14.1 builds already (sglang-kernel links libcudart.so.13).
@@ -240,7 +240,7 @@ torchtitan = [
 cpu = [
     "verl[verl-core]",
     "torch==2.14.1",
-    "torchvision==0.29.1",
+    "torchvision==0.29.2",
     "torchaudio==2.11.0",
     "transformers==5.18.0",
     # Plain source package (torch / numpy / packaging + one pybind11 C++ ext, no
