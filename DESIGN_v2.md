@@ -3,7 +3,7 @@
 > 版本：**v2**（2026-12-15）
 > 状态：**当前唯一设计 / 实验矩阵口径**；[DESIGN_v1.md](DESIGN_v1.md) 与 [SFT_RL_DESIGN_v1.md](SFT_RL_DESIGN_v1.md) 保留为历史快照，不再作为当前事实依据。
 > 硬约束与目标以 [PROTOCOL.md](PROTOCOL.md)、待拍板事项以 [DECISIONS.md](DECISIONS.md) 为准；超参以 `configs/` 与 `runs/<run_id>/manifest.json` 为准。
-> 本版（M1）只统一文档、实验矩阵与无行为 config 清理/注释，不改算法、运行时代码或数值字段；当前真实代码状态与未验证边界如下。
+> 本文件持续同步已完成模块（M1 文档/实验矩阵统一、M2 config 单源化、M7a agent loop 预算、M9a Arm0 SFT label、M4/M5 结构拆分）；未完成模块与未验证边界见 §5。代码/verl 拉取、模型/数据存储与 Drive 同步见 [README.md](README.md)「拉取与环境准备」「模型与数据存储」「Google Drive 上传 / 下载」。
 
 ---
 
@@ -26,7 +26,7 @@
 | **Arm 2a** | Arm 0 SFT merged（`gate5b.init_model_path=runs/arm0_sft/model/merged`） | `configs/arms/arm2a_sfc.yaml` | `gate5b.loss_mode=sfc_kl`；`bypass_mode + reinforce + score_centering=true` | `rollout_is=null`、`rollout_is_threshold=null`；hook 加常数 `sfc_beta_0=0.08` 的 `D_KL(q||p^S) + (-log p_theta(S))` | `advantage_mode=group_centered`；无 IS 权重；base beta/lambda 不再投影到该臂。 |
 | **Arm 2b（旗舰）** | Arm 0 SFT merged（`gate5b.init_model_path=runs/arm0_sft/model/merged`） | `configs/arms/arm2b_rsc.yaml` | `gate5b.loss_mode=rsc_tis`；`bypass_mode + reinforce + score_centering=true` | `rollout_is=token`、`rollout_is_threshold=2.0`、`rollout_is_batch_normalize=false`；hook 加 `beta=0.01`、`lambda_leak=0.5` 的 support-aligned reverse KL | `advantage_mode=group_centered`；主矩阵从此臂对比 Arm 1 / 2a；与 Arm0-RL RL 目标字段相同，仅初始化路径不同。 |
 
-**SFT 配置当前实际读取字段**：`model`、`lora_r`、`lora_alpha`、`merge_on_export`、`seed`、`num_train_epochs`、`max_seq_len`、`trainer.output_dir`、`trainer.gradient_checkpointing`、`trainer.assistant_only_loss`。`arm0_sft.py` 硬编码 `verified is True` 且 `r_task > 0`，不读取 `dataset.min_r_task`；`require_verified_metadata/dedup/reject_hallucinated_tools/input_schema/dataset.output_dir/max_prompt_length/trainer.script/trainer.backend` 当前未被脚本读取，待 M2 统一。未使用的旧 `gates` 块已在 M1 从 `configs/arms/arm0_sft.yaml` 移除。
+**SFT 配置当前实际读取字段**：`model`、`lora_r`、`lora_alpha`、`merge_on_export`、`seed`、`num_train_epochs`、`max_seq_len`、`trainer.output_dir`、`trainer.gradient_checkpointing`、`trainer.assistant_only_loss`。`arm0_sft.py` 硬编码 `verified is True` 且 `r_task > 0`，不读取 `dataset.min_r_task`；`require_verified_metadata/dedup/reject_hallucinated_tools/input_schema/dataset.output_dir/max_prompt_length/trainer.script/trainer.backend` 当前未被脚本读取（M2 未触及 arm0_sft 配置面，待后续 M9b 收口）。未使用的旧 `gates` 块已在 M1 从 `configs/arms/arm0_sft.yaml` 移除。
 
 ### 1.3 实际 config 字段与预算
 
@@ -61,7 +61,7 @@
 
 ### 1.6 评测协议与配置生效范围
 
-- **AWM-Unseen（`configs/eval/awm_unseen.yaml` + `eval_base_awm_unseen.py`）**：250 tasks / 80 envs、冻结 CSV SHA256 `546c4634111a89181b02169341431c0e6d55e67eafd4510d40f3380f1b4f9cf8`；实际生效参数：`model=Qwen/Qwen3-4B-Instruct-2507`、`seeds=[2026..2029]`、`temperature=0.6`、`top_p=1.0`、`top_k=63`、`max_turns=8`、每轮 `max_tokens=512`（同时受总 `max_response_tokens=2048` 剩余预算限制）、`max_parallel_calls=1`、`max_context=16384`、`concurrency=24`、cluster ratio bootstrap `n_boot=10000 / seed=2026`；共享 `gate5b.awm_prompt` 的 schema/message 规范化。配置中的 `pool/csv/csv_sha256/avg_at_n/bootstrap.estimator` 当前脚本不读取（SHA 在脚本内硬编码，`--expected-sha256` 默认不读 YAML），`paired_cluster_ratio_bootstrap` 已实现但 CLI 未接线。训练侧当前未按剩余总预算限制每轮 `max_tokens`，与评测口径仍有差异（M7 修复前不得声称完全对齐）。
+- **AWM-Unseen（`configs/eval/awm_unseen.yaml` + `eval_base_awm_unseen.py`）**：250 tasks / 80 envs、冻结 CSV SHA256 `546c4634111a89181b02169341431c0e6d55e67eafd4510d40f3380f1b4f9cf8`；实际生效参数：`model=Qwen/Qwen3-4B-Instruct-2507`、`seeds=[2026..2029]`、`temperature=0.6`、`top_p=1.0`、`top_k=63`、`max_turns=8`、每轮 `max_tokens=512`（同时受总 `max_response_tokens=2048` 剩余预算限制）、`max_parallel_calls=1`、`max_context=16384`、`concurrency=24`、cluster ratio bootstrap `n_boot=10000 / seed=2026`；共享 `gate5b.awm_prompt` 的 schema/message 规范化。配置中的 `pool/csv/csv_sha256/avg_at_n/bootstrap.estimator` 当前脚本不读取（SHA 在脚本内硬编码，`--expected-sha256` 默认不读 YAML），`paired_cluster_ratio_bootstrap` 已实现但 CLI 未接线。训练侧 M7a 已修复每轮按剩余 `response_length` 收紧 `max_tokens` 且越界 fail-closed；评测/训练在 parse error、多 tool call 与 final_text 细节上的完全对齐仍待 M7b，不得声称完全一致。
 - **BFCL v4 Path B（`configs/eval/bfcl_v4.yaml` + `eval_base_bfcl.py`）**：20 类离线 raw category accuracy，**不冒充**官方 weighted Overall（官方 Overall 权重 Agentic 40% + Multi-Turn 30% + Live 10% + Non-Live 10% + Hallucination 10%；Web Search / format sensitivity 不在离线范围）。配置声明 `handler=QwenFCHandler / endpoint=/v1/completions / tool_call_parser=null / max_model_len=32768 / temperature=0.001 / repeats screening=1 finalist=3 / excluded=[web_search, format_sensitivity]`；当前脚本实际只向外部 `bfcl` CLI 传模型与 20 类，`max_model_len` 未传入，`handler/endpoint/tool_call_parser/temperature/repeats/excluded` 未生效（M10 待收口）。
 
 ---
@@ -79,13 +79,14 @@
 | `verl/trainer/ppo/v1/trainer_base.py` | `GATE5B_ENABLE_PLUGIN=1` 时导入 `gate5b.register`；`_compute_advantage` 调用 `v1_advantage_hook` 并把返回写回 `advantages/returns`；无 hook 时走 verl 原生路径。 |
 
 **验证边界**：`validate_verl_patch.py --check-structure` 只校验补丁结构与 5 个 target/preimage 常量；`rollout_correction.py` 的 preimage hash 来自 pinned commit raw blob，未列入 `environment.lock` 的 4 个文件 hash。当前**未在真实 `verl@9cd40aa` checkout 执行 `git apply --check`，未运行真实 GPU 训练**；`GATE5B_ENABLE_PLUGIN` 是 patch 启用开关，必须由 runner runtime_env 注入。
+**固定 verl 仓库迁移（计划/迁移中）**：把 `9cd40aa` + 本表 5 文件改动固化为独立 GitHub verl 仓库的 commit/tag，之后 Colab/AutoDL 直接 `git clone` + `checkout <pinned-commit/tag>`，不再 apply patch；迁移完成后移除 `patches/` 与 `validate_verl_patch.py`，并更新 `environment.lock` / `bootstrap_repro_env.py`。当前文档中的拉取命令见 [README.md](README.md)「拉取与环境准备」。
 
 ---
 
 ## 3. 当前证据链与目录
 
 - 训练入口：`scripts/train_verl.py`（`--hardware/--arm/--steps/--train-files/--val-files/--model-path/--override/--dry-run`）；生成 resolved config、Ray runtime_env 与 `runs/<run_id>/manifest.json`（git SHA、resolved config、data SHA256、关键参数、日志路径）。
-- SFT 入口：`scripts/export_arm0_messages.py`（证据→Arm0 输入）、`scripts/build_arm0_sft_dataset.py`、`scripts/train_arm0_sft.py`；当前证据字段与 Arm0 输入字段的桥接、`--include-unverified` 行为、assistant-only 标签失败策略仍需 M9 审计修复。
+- SFT 入口：`scripts/export_arm0_messages.py`（证据→Arm0 输入）、`scripts/build_arm0_sft_dataset.py`、`scripts/train_arm0_sft.py`；M9a 已修 assistant-only 标签 fail-closed（offset 契约失败整批报错、span 缺失/截断/无 label skip + 全量记录、全 skip 失败、`build_dataset` 前移）；证据字段与 Arm0 输入字段的桥接（`verified/tools/task`、`--include-unverified`）仍待 M9b。
 - 数据池：`scripts/build_prod_pool_2000.py`（emit screening / build outcomes / export verl）+ `scripts/merge_pool_outcomes.py`；冻结数据只读在 `data/frozen/`（SHA 见 `EXPECTED_SHA256.txt`），不修改 CSV。
 - 环境/工具：`scripts/awm_env_server.py`、`src/gate5b/awm_agent_loop.py`、`scripts/bootstrap_repro_env.py`、`scripts/validate_verl_patch.py`、`scripts/audit_tool_schema_lengths.py`。
 - 版本化文档：`PROTOCOL.md`（硬约束）、`DESIGN_v2.md`（本文件，当前设计与实验矩阵）、`DECISIONS.md`（待拍板事项）、`STRUCTURE.md` / `HANDOFF.md`（工程结构/交接）；`DESIGN_v1.md`、`SFT_RL_DESIGN_v1.md` 为冻结历史快照。
@@ -104,7 +105,7 @@
 
 ## 5. 诚实边界、当前未验证项与后续模块
 
-- **验证事实**：历史 v1 记录声称临时 CPU smoke（配置组合、import、prompt/schema、support KL、guard、bootstrap 等）通过；M1 做文档/静态与 YAML 解析校验；M2 做静态与临时 CPU compose/字段校验；M7a/M9a 做临时 CPU mock 校验。**未在真实 `verl@9cd40aa` checkout 应用 patch，未跑真实 GPU 1-step/80-step，未跑真实 OpenEnv/vLLM 评测**；任何静态检查、CPU mock 或配置解析都不能当作 GPU/真实训练结论。
+- **验证事实**：历史 v1 记录声称临时 CPU smoke（配置组合、import、prompt/schema、support KL、guard、bootstrap 等）通过；M1 做文档/静态与 YAML 解析校验；M2 做静态与临时 CPU compose/字段校验；M4/M5 做拆分前后 CPU baseline 等价/import 校验；M7a/M9a 做临时 CPU mock 校验。**未在真实 `verl@9cd40aa` checkout 应用 patch，未跑真实 GPU 1-step/80-step，未跑真实 OpenEnv/vLLM 评测**；任何静态检查、CPU mock 或配置解析都不能当作 GPU/真实训练结论。
 - **已知待修/待裁决（M2 已修项与现存待办）**：
   1. 已修（M2）：`gate5b.init_model_path` 已加入 base/arms（arm0_rl=null/Base W0；arm1/2a/2b=`runs/arm0_sft/model/merged`）；优先级 CLI 显式（`--model-path` / `--override actor_rollout_ref.model.path`，冲突报错）> config `gate5b.init_model_path` > base default；本地形态缺失 compose fail-closed（提示先跑 Arm0 SFT 或显式 `--model-path`），CLI 显式保持宽松；manifest `key_params.init_model` 记录 `{path, source, detail, is_local, exists}`；
   2. 已修（M2）：seed 单源（root seed 唯一根 + 未显式路径继承；`gate5b.seed_resolution` / manifest `key_params.seeds` 记录 `{value, source, inherited_from?}`；`--override seed` 与嵌套 override 生效）；

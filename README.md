@@ -10,34 +10,134 @@
 
 ## 目录
 - `configs/`：`base.yaml` + `hardware/autodl_4x4090.yaml` + `arms/{arm0_sft,arm0_rl,arm1_dapo,arm2a_sfc,arm2b_rsc}.yaml` + `eval/{awm_unseen,bfcl_v4}.yaml`；运行时按 `base <- hardware <- arm <- overrides` 用 OmegaConf 组合。
-- `src/gate5b/`：agent loop、共享 prompt/schema、reward、advantage、RSC loss 钩子、boundary/pool 构建、Arm0 SFT 构建、统计、telemetry、runner。
+- `src/gate5b/`：agent loop、共享 prompt/schema、reward、advantage、RSC loss 钩子、boundary/pool 构建、Arm0 SFT 构建、统计、telemetry、runner（`runner.py` 为兼容 façade + `runner_*.py` 子模块）。
 - `scripts/`：`train_verl.py`（训练主入口）、`eval_base_awm_unseen.py`、`eval_base_bfcl.py`、`build_arm0_sft_dataset.py`、`train_arm0_sft.py`、`export_arm0_messages.py`、`build_prod_pool_2000.py`、`merge_pool_outcomes.py`、`awm_env_server.py`、`bootstrap_repro_env.py`、`validate_verl_patch.py`、`audit_tool_schema_lengths.py`。
-- `patches/verl_9cd40aa_gate5b.patch`：对 verl@9cd40aa 的最小修改。
+- `patches/verl_9cd40aa_gate5b.patch`：对 pinned `verl@9cd40aa` 的 5 文件最小修改（当前 patch 方式；固定 verl GitHub 仓库迁移见下）。
 - `runs/<run_id>/manifest.json`：统一记录 resolved config、git SHA、数据 SHA256、关键参数与日志路径。
+
+## 拉取与环境准备
+
+### 1) 本仓库
+从 GitHub 拉取本仓库并 checkout 到精确 commit/tag（每次训练的 `manifest.json` 记录 `git_head`；仓库不提交 `runs/`、`hf_cache/`、`models/`、`verl/`、`OpenEnv/`）：
+
+```bash
+git clone <AsyncMCP-RL-v2 GitHub URL> AsyncMCP-RL-v2
+cd AsyncMCP-RL-v2
+git checkout <commit-or-tag>
+```
+
+### 2) verl（固定版本）
+唯一基线来源是 `environment.lock` 的 `verl_commit = 9cd40aac10c2412ddb31fcc1728a14d0501e83a4`。
+
+- **当前仓库方式（上游 checkout + patch）**：
+```bash
+# checkout 必须在 repo root 之外，并保持干净
+python scripts/bootstrap_repro_env.py --ensure-verl-readonly "$HOME/verl-pinned"
+python scripts/validate_verl_patch.py --verl-dir "$HOME/verl-pinned"   # 补丁前校验 preimage + git apply --check
+git -C "$HOME/verl-pinned" apply "$PWD/patches/verl_9cd40aa_gate5b.patch"
+# 训练时传 --verl-dir "$HOME/verl-pinned"，或 export VERL_DIR / GATE5B_VERL_DIR 指向该目录
+```
+注意：打完 patch 的 checkout 是 dirty 状态；`--ensure-verl-readonly` 会拒绝 dirty checkout，一个 checkout 只打一次 patch（或 clone 多份）。
+- **目标方式（固定 verl GitHub 仓库，迁移中）**：把 `9cd40aa` + 5 文件改动提交到独立 GitHub verl 仓库并打 tag/commit。之后 Colab/AutoDL 直接 `git clone <verl-fork-url> verl-pinned && git -C verl-pinned checkout <pinned-commit-or-tag>`，不再需要 patch 文件；迁移完成后同步更新 `environment.lock` 与 `scripts/bootstrap_repro_env.py` 的 repo URL/commit，并移除 `patches/` 与 `validate_verl_patch.py`。每次本地 verl 改动提交后 push 新 commit/tag，项目侧只更新 pinned commit。
+
+### 3) OpenEnv（固定 `be4c714`）
+```bash
+python scripts/bootstrap_repro_env.py --ensure-openenv-readonly "$HOME/OpenEnv-pinned"
+# 等价于 git clone https://github.com/meta-pytorch/OpenEnv.git && checkout be4c71432b20570e2748c1c940ab942850a5ee60
+```
+
+### 4) 三隔离 venv
+`environment.lock` 是唯一版本来源（`verl` / `openenv` / `bfcl` 三个 profile）：
+
+```bash
+python scripts/bootstrap_repro_env.py --print-install-commands > /tmp/install_env.sh
+bash /tmp/install_env.sh       # $WORK_ROOT 默认 $HOME/.venvs；生成 gate5b-verl / gate5b-openenv / gate5b-bfcl
+# 在各 venv 内校验：
+"$HOME/.venvs/gate5b-verl/bin/python" scripts/bootstrap_repro_env.py --check-env --profile verl
+```
+Windows 本地只做 CPU/静态检查；训练与真实评测在 Linux（Colab / AutoDL）执行。
 
 ## 快速使用
 ```bash
-# 1) 准备/校验环境
-python scripts/bootstrap_repro_env.py --print-install-commands
-python scripts/validate_verl_patch.py --verl-dir <verl@9cd40aa>
-
-# 2) 启动 verl 训练（arm/hardware 一行切换；--dry-run 只组合配置与 manifest）
-# 注意：默认 runs/pool_prod_2000.jsonl / runs/awm_unseen_250.jsonl 未随仓库提交；
-# compose 与 --dry-run 都要求真实 verl@9cd40aa 目录和已存在的 JSONL/parquet 数据文件。
-# 主矩阵 Arm 1/2a/2b 需显式 --model-path 指向 Arm0 SFT merged；Arm0-RL 传 Base 模型路径。
+# RL 训练 dry-run / 启动（arm/hardware 一行切换；--dry-run 只组合配置与 manifest）
+# 数据：configs 默认 runs/pool_prod_2000.jsonl / runs/awm_unseen_250.jsonl 未随仓库提交，
+# compose 与 --dry-run 都要求数据文件真实存在；先用 build_prod_pool_2000.py / merge_pool_outcomes.py 生成，
+# 或用 --train-files / --val-files 传入真实 JSONL/parquet。
+# 模型起点：Arm1/2a/2b 的 config 默认 gate5b.init_model_path=runs/arm0_sft/model/merged
+# （目录不存在会在 compose 阶段 fail-closed；可显式 --model-path 覆盖）；Arm0-RL 为 null，默认 Base。
 python scripts/train_verl.py --hardware autodl_4x4090 --arm arm2b_rsc \
-  --verl-dir <verl@9cd40aa> --train-files <pool_prod_2000.jsonl> \
-  --val-files <awm_unseen_250.jsonl> --model-path runs/arm0_sft/model/merged \
-  --out-dir runs/arm2b_80step --dry-run
+  --verl-dir "$HOME/verl-pinned" --train-files runs/pool_prod_2000.jsonl \
+  --val-files runs/awm_unseen_250.jsonl --out-dir runs/arm2b_80step --dry-run
 
-# 3) Arm 0 SFT 数据与训练
+# Arm 0 SFT 数据与训练（默认输出 runs/arm0_sft/model/merged + gate5b_merge_meta.json）
 python scripts/build_arm0_sft_dataset.py --trajectories <rollouts.jsonl> --out-dir runs/arm0_sft
 python scripts/train_arm0_sft.py --config configs/arms/arm0_sft.yaml --dataset runs/arm0_sft/arm0_sft_train.jsonl
 
-# 4) 评测
+# 评测（默认跑 /content 目录约定，可用 --model / --out-dir 等覆盖）
 python scripts/eval_base_awm_unseen.py --config configs/eval/awm_unseen.yaml \
   --csv data/frozen/awm_unseen_250.csv --out-dir runs/base_awm
 python scripts/eval_base_bfcl.py --config configs/eval/bfcl_v4.yaml --run-idx 1
 ```
 
-> 当前口径说明：Arm 起点矩阵、实际 config 字段与预算、RL seed 覆盖规则（当前 compose 强制 2026）、训练/评测 `r_task` 口径差异（训练 ±1/±0.5 vs AWM eval 0/1）、5 文件 verl patch 与“仅静态/CPU 未验证 GPU”边界统一见 [DESIGN_v2.md](DESIGN_v2.md)。
+## 模型与数据存储
+
+| 资产 | 默认位置 / 解析顺序 | 说明 |
+| :--- | :--- | :--- |
+| Base 模型 `Qwen/Qwen3-4B-Instruct-2507` | `--model-path` > `GATE5B_MODEL_PATH` > `<repo>/hf_cache/Qwen3-4B-Instruct-2507` > `<cwd>/hf_cache/Qwen3-4B-Instruct-2507` > `/content/drive/MyDrive/AsyncMCP-RL/hf_cache/Qwen3-4B-Instruct-2507` > `/content/hf_models/Qwen3-4B-Instruct-2507` > HF id | `runner_runtime.resolve_model_path_info`；`hf_cache/` 已在 `.gitignore`；大权重不入库 |
+| Arm 0 SFT merged | `runs/arm0_sft/model/merged/`（附 `gate5b_merge_meta.json`） | `train_arm0_sft.py` 默认输出；Arm1/2a/2b 的 `gate5b.init_model_path` 默认指向它；Arm0-RL 为 `null` 走 Base |
+| RL 运行目录 | `runs/<run_id>/`：resolved config、`manifest.json`、日志、checkpoint、`_runtime_evidence` | checkpoint 目录由 `--out-dir`/`trainer.default_local_dir` 决定；checkpoint 不入库 |
+| 冻结数据（只读） | `data/frozen/awm_train_candidates.csv`、`data/frozen/awm_unseen_250.csv`（SHA 见 `EXPECTED_SHA256.txt`） | 禁止修改/重写；禁止直接喂 CSV 给 verl |
+| 训练/验证 JSONL | 配置默认 `runs/pool_prod_2000.jsonl`、`runs/awm_unseen_250.jsonl` | 由 `build_prod_pool_2000.py` / `merge_pool_outcomes.py` 生成，或显式传入真实路径 |
+| 原始 AWM 数据 | Drive `/content/drive/MyDrive/AsyncMCP-RL/awm_data/`；评测脚本默认 `--awm-data-dir /content/awm_data` | 429 MiB 原始 AWM-1K |
+| 评测输出 | AWM：`--out-dir`（示例 `/content/awm_runs/...`）；BFCL：`/content/bfcl_runs/`、`/content/logs/` | 建议把需要保留的结果同步回 Drive |
+
+常用环境变量：`VERL_DIR` / `GATE5B_VERL_DIR`、`GATE5B_MODEL_PATH`、`GATE5B_SHM_DIR`（默认 `/dev/shm`）、`GATE5B_AWM_SERVER_URL`、`GATE5B_EVIDENCE_DIR`、`OPENENV_DIR`、`AWM_DATA_DIR`、`WORK_ROOT`。
+
+## Google Drive 上传 / 下载
+
+约定根目录：**`/content/drive/MyDrive/AsyncMCP-RL/`**（Colab 挂载路径）。已持久化资产：
+
+```text
+MyDrive/AsyncMCP-RL/
+├── awm_data/                      # 原始 AWM-1K *.jsonl (~429 MiB)
+├── artifacts/                     # awm_clean_1000.json、awm_unseen_250.csv、awm_train_candidates.csv、awm_unseen_audit.json
+├── hf_cache/Qwen3-4B-Instruct-2507/   # base 模型权重 (~7.6 GiB)
+├── repos/                         # OpenEnv.tar.gz、verl_src.tar.gz（历史快照；新流程优先 GitHub）
+└── audit_logs/                    # 评测/审计日志；建议把 runs/<run_id>/ 证据也归档到 runs/<run_id>/
+```
+
+### Colab：挂载、下载、上传
+```python
+from google.colab import drive
+drive.mount('/content/drive')
+DRIVE = '/content/drive/MyDrive/AsyncMCP-RL'
+```
+```bash
+# Drive -> Colab 本地盘（推荐：先从 Drive 拷到 /content 本地盘再加载，避免直接从 Drive 读大权重）
+mkdir -p /content/hf_models
+cp -r "$DRIVE/hf_cache/Qwen3-4B-Instruct-2507" /content/hf_models/
+cp -r "$DRIVE/awm_data" /content/awm_data
+cp "$DRIVE/artifacts/awm_unseen_250.csv" /content/awm_unseen_250.csv
+
+# 训练/评测产物 -> Drive 备份
+mkdir -p "$DRIVE/runs"
+rsync -ah --info=progress2 runs/<run_id>/ "$DRIVE/runs/<run_id>/"
+rsync -ah --info=progress2 /content/awm_runs/ "$DRIVE/runs/awm_runs/"
+```
+说明：`runner_runtime.resolve_model_path_info` 的候选路径已包含 Drive 的 `hf_cache` 和 `/content/hf_models`；但推荐上面先 `cp` 到本地盘，再用 `--model-path` / `GATE5B_MODEL_PATH` 指向本地路径（如 `/content/hf_models/Qwen3-4B-Instruct-2507`）。下载/同步也可用 `gdown` / `rclone` 操作同一 Drive 目录。
+
+### AutoDL：无法直接挂载 Google Drive
+AutoDL 机器不能直接 mount Drive，用本机中转或网盘/SCP 同步：
+```bash
+# 1) 本机从 Drive 下载（Drive 网页 / gdown / rclone）后上传到 AutoDL（JupyterLab 上传或 scp/rsync）
+scp -r ./hf_cache/Qwen3-4B-Instruct-2507 root@<autodl-host>:/root/autodl-tmp/hf_cache/
+scp -r ./awm_data root@<autodl-host>:/root/autodl-tmp/awm_data/
+# 2) AutoDL 上把路径显式传给脚本
+export GATE5B_MODEL_PATH=/root/autodl-tmp/hf_cache/Qwen3-4B-Instruct-2507
+python scripts/train_verl.py --hardware autodl_4x4090 --arm arm2b_rsc --verl-dir /root/verl-pinned \
+  --train-files <pool_prod_2000.jsonl> --val-files <awm_unseen_250.jsonl>
+# 3) 结果回传本地再归档到 Drive（或直接从 AutoDL 上传到 Drive 可访问的机器）
+```
+把大权重/数据放在持久数据盘（如 `/root/autodl-tmp/`）和 `/root/verl-pinned`（仓库外），不要放进 git 仓库。
+
+> 当前口径说明：Arm 起点矩阵、实际 config 字段与预算、RL seed 覆盖规则（root seed 单源，`--override seed` 生效）、训练/评测 `r_task` 口径差异（训练 ±1/±0.5 vs AWM eval 0/1）、5 文件 verl patch 与“仅静态/CPU 未验证 GPU”边界统一见 [DESIGN_v2.md](DESIGN_v2.md)。
