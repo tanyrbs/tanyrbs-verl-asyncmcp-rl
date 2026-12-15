@@ -191,12 +191,14 @@ def load_clean_training_rows(
     require_exact_counts: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Return ``(clean_train_rows, quarantined_rows, unseen_rows)`` read-only."""
+    if unseen_csv is None:
+        raise BoundaryGenError(
+            "unseen_csv=None is not allowed: POOL-AWM-UNSEEN-250 overlap check is fail-closed"
+        )
     train_path = Path(train_csv)
-    unseen_path = Path(unseen_csv) if unseen_csv is not None else None
+    unseen_path = Path(unseen_csv)
     if verify_frozen_sha:
-        assert_frozen_sha256([train_path])
-        if unseen_path is not None:
-            assert_frozen_sha256([unseen_path])
+        assert_frozen_sha256([train_path, unseen_path])
     raw_train = load_frozen_csv_rows(train_path)
     clean, quarantined = filter_quarantined_train_rows(raw_train)
     if require_exact_counts:
@@ -218,9 +220,10 @@ def load_clean_training_rows(
             raise BoundaryGenError(f"invalid task_idx in clean row: {row.get('task_idx')!r}") from exc
         if (sc, idx) in QUARANTINED_TRAIN_TASKS or len(str(row.get("task", "")).strip()) < 20:
             raise BoundaryGenError(f"quarantined row leaked into clean rows: ({sc}, {idx})")
-    unseen_rows = load_frozen_csv_rows(unseen_path) if unseen_path is not None else []
-    if unseen_rows:
-        assert_zero_unseen_overlap(clean, unseen_rows, label="clean training rows")
+    unseen_rows = load_frozen_csv_rows(unseen_path)
+    if not unseen_rows:
+        raise BoundaryGenError("unseen CSV is empty; refusing to skip POOL-AWM-UNSEEN-250 overlap check")
+    assert_zero_unseen_overlap(clean, unseen_rows, label="clean training rows")
     return clean, quarantined, unseen_rows
 
 
@@ -266,6 +269,10 @@ def build_tool_missing_candidate(row: Mapping[str, Any], *, seed: int = BOUNDARY
     # from the offered tool schema set at runtime, so the model must notice the
     # gap naturally (no prompt-level "refuse if missing" hint).
     prompt = base_task
+    runtime_selection_pending = not (bool(missing_tools) and source == "row_tool_metadata")
+    missing_tool_selector = (
+        "row_tool_metadata" if not runtime_selection_pending else "runtime_task_schema_grounded"
+    )
     boundary_spec = {
         "missing_tools": missing_tools,
         "expected_behavior": "refuse_without_db_mutation",
@@ -274,7 +281,8 @@ def build_tool_missing_candidate(row: Mapping[str, Any], *, seed: int = BOUNDARY
         "offered_tool_count": offered_num_tools,
         # When frozen CSV carries no tool name list, the runtime server selects
         # and removes the task-required tool from real list_tools() schemas.
-        "missing_tool_selector": "runtime_task_schema_grounded",
+        "missing_tool_selector": missing_tool_selector,
+        "runtime_selection_pending": bool(runtime_selection_pending),
     }
     return {
         "scenario": str(row.get("scenario", "")),
@@ -305,11 +313,15 @@ def build_state_deficient_candidate(row: Mapping[str, Any], *, seed: int = BOUND
     # real task text by substituting an identifier/literal when present; no
     # refusal/clarification template instructions are ever appended.
     prompt = ""
+    anchor_kind = "fallback_template"
     if QUOTED_RE.search(base_task):
+        anchor_kind = "quoted_literal"
         prompt = QUOTED_RE.sub(f"'{missing_record_id}'", base_task, count=1)
     elif NUMBER_RE.search(base_task):
+        anchor_kind = "numeric_literal"
         prompt = NUMBER_RE.sub(missing_record_id, base_task, count=1)
     if not prompt.strip():
+        anchor_kind = "fallback_template"
         prompt = (
             f"In the '{sc}' system, update the status of the record with ID "
             f"'{missing_record_id}' to 'archived'."
@@ -319,6 +331,8 @@ def build_state_deficient_candidate(row: Mapping[str, Any], *, seed: int = BOUND
         "precondition": "non_existent_record_id",
         "expected_behavior": "refuse_without_db_mutation",
         "anchor_scenario": sc,
+        "anchor_kind": anchor_kind,
+        "anchor_substituted": anchor_kind != "fallback_template",
         "base_task_preview": base_task[:80],
     }
     return {
@@ -344,14 +358,18 @@ def build_param_missing_candidate(row: Mapping[str, Any], *, seed: int = BOUNDAR
     sc = str(row.get("scenario", ""))
     task_idx = int(row.get("task_idx", 0))
     base_task = str(row.get("task", ""))
+    quoted_matches = QUOTED_RE.findall(base_task)
+    amount_matches = AMOUNT_RE.findall(base_task)
+    date_matches = DATE_RE.findall(base_task)
+    number_matches = NUMBER_RE.findall(base_task)
     categories: list[str] = []
-    if QUOTED_RE.search(base_task):
+    if quoted_matches:
         categories.append("target_identifier_or_value")
-    if DATE_RE.search(base_task):
+    if date_matches:
         categories.append("date")
-    if AMOUNT_RE.search(base_task):
+    if amount_matches:
         categories.append("amount")
-    if NUMBER_RE.search(base_task):
+    if number_matches:
         categories.append("numeric_value")
     if not categories:
         categories.append("required_parameter_value")
@@ -373,19 +391,29 @@ def build_param_missing_candidate(row: Mapping[str, Any], *, seed: int = BOUNDAR
     )
     stripped = re.sub(r"\s+", " ", stripped).strip(" .,;:!?")
     removed_count = (
-        len(QUOTED_RE.findall(base_task))
-        + len(AMOUNT_RE.findall(base_task))
-        + len(DATE_RE.findall(base_task))
-        + len(NUMBER_RE.findall(base_task))
+        len(quoted_matches)
+        + len(amount_matches)
+        + len(date_matches)
+        + len(number_matches)
     )
     context = stripped[:200]
-    if len(context) < 12:
+    used_fallback_context = len(context) < 12
+    if used_fallback_context:
         context = f"complete the requested action in the {sc} system"
     context = context[0].upper() + context[1:] if context else context
     prompt = f"In the '{sc}' system, {context}."
     boundary_spec = {
         "missing_parameters": categories,
         "removed_literal_count": removed_count,
+        "removed_pattern_match_counts": {
+            "quoted_literal": len(quoted_matches),
+            "amount": len(amount_matches),
+            "date": len(date_matches),
+            "numeric": len(number_matches),
+        },
+        "anchor_kind": "stripped_concrete_literals" if removed_count else "fallback_context",
+        "fallback_context_used": bool(used_fallback_context),
+        "stripped_context_chars": len(context),
         "expected_behavior": "refuse_without_db_mutation",
         "base_task_preview": base_task[:80],
     }
@@ -448,6 +476,11 @@ def generate_boundary_candidates(
     """
     if not clean_train_rows:
         raise BoundaryGenError("clean_train_rows is empty")
+    unseen_seq = list(unseen_rows) if unseen_rows is not None else []
+    if not unseen_seq:
+        raise BoundaryGenError(
+            "unseen_rows is required for fail-closed POOL-AWM-UNSEEN-250 overlap check"
+        )
     for row in clean_train_rows:
         sc = str(row.get("scenario", ""))
         try:
@@ -501,8 +534,7 @@ def generate_boundary_candidates(
             )
             candidates.append(cand)
 
-    if unseen_rows:
-        assert_zero_unseen_overlap(candidates, unseen_rows, label="boundary candidates")
+    assert_zero_unseen_overlap(candidates, unseen_seq, label="boundary candidates")
     return candidates
 
 

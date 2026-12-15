@@ -113,24 +113,6 @@ MAX_MODEL_LEN_EXTERNAL_NOTE = (
     "only enforces client max_context and does not receive a max_model_len flag"
 )
 
-_FALLBACK_INFRA_VERIFIER_REWARD_TYPES = frozenset(
-    {"no_verifier", "judge_error", "server_error", "timeout", "verifier_error"}
-)
-_FALLBACK_INFRA_REWARD_TYPES = frozenset(
-    {
-        "infra_5xx",
-        "http_5xx_infra",
-        "transport_timeout",
-        "server_crash",
-        "server_error",
-        "timeout",
-        "no_verifier",
-        "judge_error",
-        "verifier_error",
-    }
-)
-
-
 class EvalConfigError(ValueError):
     pass
 
@@ -327,11 +309,7 @@ def obs_payload(obs):
 
 
 def _load_reward_helpers():
-    """Lazily import existing reward.py classification helpers.
-
-    reward.py is owned by another work module; keep this import lazy and fall
-    back to the minimal protocol constants if it is transiently unavailable.
-    """
+    """Import shared gate5b.reward classifiers; fail closed with a clear error."""
     try:
         from gate5b.reward import (
             INFRA_REWARD_TYPES,
@@ -340,24 +318,21 @@ def _load_reward_helpers():
             classify_verify_dump,
             parse_verify_outcome,
         )
-
-        return {
-            "infra_verifier_types": frozenset(INFRA_VERIFIER_REWARD_TYPES),
-            "infra_reward_types": frozenset(INFRA_REWARD_TYPES),
-            "classify_tool_error": classify_tool_error,
-            "classify_verify_dump": classify_verify_dump,
-            "parse_verify_outcome": parse_verify_outcome,
-            "import_error": None,
-        }
     except Exception as exc:  # noqa: BLE001
-        return {
-            "infra_verifier_types": _FALLBACK_INFRA_VERIFIER_REWARD_TYPES,
-            "infra_reward_types": _FALLBACK_INFRA_REWARD_TYPES,
-            "classify_tool_error": None,
-            "classify_verify_dump": None,
-            "parse_verify_outcome": None,
-            "import_error": f"{type(exc).__name__}: {exc}",
-        }
+        raise RuntimeError(
+            "failed to import gate5b.reward classification helpers "
+            f"(ensure repo src is on sys.path): {type(exc).__name__}: {exc}"
+        ) from exc
+    if not callable(classify_verify_dump):
+        raise RuntimeError("gate5b.reward.classify_verify_dump is unavailable")
+    return {
+        "infra_verifier_types": frozenset(INFRA_VERIFIER_REWARD_TYPES),
+        "infra_reward_types": frozenset(INFRA_REWARD_TYPES),
+        "classify_tool_error": classify_tool_error,
+        "classify_verify_dump": classify_verify_dump,
+        "parse_verify_outcome": parse_verify_outcome,
+        "import_error": None,
+    }
 
 
 def _obs_to_dump(ver):
@@ -388,6 +363,8 @@ def _obs_to_dump(ver):
             "r_task",
             "final_answer",
             "had_hallucinated_tool",
+            "error_message",
+            "judge_error",
         ):
             try:
                 value = getattr(ver, attr, None)
@@ -431,94 +408,37 @@ def _is_finite_number(value):
 
 def _classify_verify_observation(ver, helpers):
     dump = _obs_to_dump(ver)
-    # Pull nested verify_dump / verify_result fields only when top-level is absent.
-    for nested_key in ("verify_dump", "verify_result"):
-        nested = dump.get(nested_key)
-        if isinstance(nested, dict):
-            for field in (
-                "reward_type",
-                "reward",
-                "execution_status",
-                "error",
-                "is_infra_5xx",
-                "verify_passed",
-                "r_task",
-                "verify_result",
-            ):
-                if dump.get(field) is None and nested.get(field) is not None:
-                    dump[field] = nested[field]
     raw_reward_type = dump.get("reward_type")
-    if raw_reward_type is None:
-        verify_result = dump.get("verify_result")
-        if isinstance(verify_result, dict):
-            nested_result = verify_result.get("result")
-            if isinstance(nested_result, str) and nested_result.strip():
-                raw_reward_type = nested_result.strip()
-    if raw_reward_type is None:
-        reward_type = None
-    else:
-        text = str(raw_reward_type).strip()
-        reward_type = text or None
-    infra_reasons = []
-
-    if dump.get("is_infra_5xx") is True:
-        infra_reasons.append("is_infra_5xx")
-
+    reward_type = (
+        str(raw_reward_type).strip()
+        if raw_reward_type is not None and str(raw_reward_type).strip()
+        else None
+    )
+    classify_dump = helpers.get("classify_verify_dump") if isinstance(helpers, dict) else None
+    if not callable(classify_dump):
+        raise RuntimeError(
+            "classify_verify_dump is unavailable; refusing fallback verify classification"
+        )
     classified = {}
-    classify_dump = helpers.get("classify_verify_dump")
-    if classify_dump is not None:
-        try:
-            result = classify_dump(dump, dump.get("verify_passed"))
-            if isinstance(result, dict):
-                classified = result
-        except Exception:
-            classified = {}
-    parsed = {}
-    parse_outcome = helpers.get("parse_verify_outcome")
-    if parse_outcome is not None:
-        try:
-            result = parse_outcome(dump, dump.get("verify_passed"))
-            if isinstance(result, dict):
-                parsed = result
-        except Exception:
-            parsed = {}
-
-    if classified.get("is_infra_5xx"):
-        infra_reasons.append("classify_verify_dump.is_infra_5xx")
-    if classified.get("verifier_error"):
-        infra_reasons.append("classify_verify_dump.verifier_error")
-    if parsed.get("verifier_error"):
-        infra_reasons.append("parse_verify_outcome.verifier_error")
-
-    infra_types = set(helpers.get("infra_verifier_types") or ())
-    infra_reward_types = set(helpers.get("infra_reward_types") or ())
-    for rt_value in _collect_nested_values(dump, "reward_type"):
-        if rt_value is not None and str(rt_value).strip().lower() in (
-            infra_types | infra_reward_types
-        ):
-            infra_reasons.append(f"infra_reward_type:{rt_value}")
-            break
-    if reward_type and reward_type.lower() in (infra_types | infra_reward_types):
-        infra_reasons.append(f"infra_reward_type:{reward_type}")
-
-    # Fallback structured inspection when reward helpers are unavailable.
-    if classify_dump is None and parse_outcome is None:
-        exec_status = dump.get("execution_status")
-        verify_result = dump.get("verify_result")
-        if exec_status is None and isinstance(verify_result, dict):
-            exec_status = verify_result.get("execution_status")
-        if exec_status is not None and str(exec_status).strip().lower() not in ("", "success", "ok"):
-            infra_reasons.append(f"execution_status:{exec_status}")
-        if isinstance(verify_result, dict) and verify_result.get("error") not in (
-            None,
-            "",
-            False,
-            {},
-            [],
-        ):
-            infra_reasons.append("verify_result.error")
-        if reward_type and reward_type.lower() == "error":
-            infra_reasons.append("reward_type:error")
+    infra_reasons = []
+    try:
+        result = classify_dump(dump, dump.get("verify_passed"), verifier_mode="code")
+        if isinstance(result, dict):
+            classified = result
+    except Exception as exc:  # noqa: BLE001
+        classified = {}
+        infra_reasons.append(f"verify_parser_error:{type(exc).__name__}")
+    if not classified:
+        infra_reasons.append("verify_parser_failed")
+    else:
+        if classified.get("is_infra_5xx"):
+            infra_reasons.append(
+                str(classified.get("failure_reason") or "classify_verify_dump.is_infra_5xx")
+            )
+        if classified.get("verifier_error"):
+            infra_reasons.append("classify_verify_dump.verifier_error")
+        if reward_type is None and classified.get("reward_type"):
+            reward_type = str(classified.get("reward_type")).strip() or None
 
     explicit_r_task_values = _collect_nested_values(dump, "r_task")
     if any(not _is_finite_number(value) for value in explicit_r_task_values):
@@ -536,13 +456,15 @@ def _classify_verify_observation(ver, helpers):
         "infra": bool(infra_reasons),
         "infra_reasons": infra_reasons,
         "explicit_r_task_values": explicit_r_task_values,
+        "passed": classified.get("passed") if classified else None,
         "classified": classified,
-        "parsed": parsed,
+        "parsed": classified,
     }
 
 
 def _classify_tool_observation(obs, payload, helpers):
     info = {}
+    error_msg = ""
     for source in (obs, payload):
         if isinstance(source, dict):
             for key in (
@@ -554,6 +476,12 @@ def _classify_tool_observation(obs, payload, helpers):
             ):
                 if key in source and source[key] is not None and key not in info:
                     info[key] = source[key]
+            if not error_msg:
+                for key in ("error_msg", "error_message", "error"):
+                    value = source.get(key)
+                    if value not in (None, ""):
+                        error_msg = str(value)
+                        break
         else:
             for attr in (
                 "http_status",
@@ -568,6 +496,15 @@ def _classify_tool_observation(obs, payload, helpers):
                     value = None
                 if value is not None and attr not in info:
                     info[attr] = value
+            if not error_msg:
+                for attr in ("error_msg", "error_message", "error"):
+                    try:
+                        value = getattr(source, attr, None)
+                    except Exception:
+                        value = None
+                    if value not in (None, ""):
+                        error_msg = str(value)
+                        break
     http_status = info.get("http_status")
     reward_type = info.get("reward_type")
     is_infra_exception = bool(info.get("is_infra_exception") or info.get("is_infra_5xx"))
@@ -578,7 +515,7 @@ def _classify_tool_observation(obs, payload, helpers):
                 http_status=http_status,
                 reward_type=str(reward_type or ""),
                 is_infra_exception=is_infra_exception,
-                error_msg="",
+                error_msg=error_msg,
             )
             if is_infra:
                 return True, f"tool_infra:{norm_type}"
@@ -598,6 +535,46 @@ def _classify_tool_observation(obs, payload, helpers):
     if is_infra_exception or rt_low in infra_types or status_int in (502, 503, 504):
         return True, "tool_infra"
     return False, None
+
+
+def _apply_verify_outcome(rec, verify_info):
+    """Apply unified parser result + Option A protocol/budget override to a row."""
+    rec["reward_type"] = verify_info.get("reward_type")
+    rec["reward"] = verify_info.get("reward")
+    verify_result = verify_info.get("verify_result")
+    if isinstance(verify_result, dict):
+        rec["verify_result"] = {
+            "result": verify_result.get("result"),
+            "execution_status": verify_result.get("execution_status"),
+        }
+    if verify_info.get("infra_reasons"):
+        rec.setdefault("infra_reasons", []).extend(verify_info["infra_reasons"])
+    classified = verify_info.get("classified") or {}
+    passed = verify_info.get("passed")
+    if verify_info.get("infra"):
+        rec["is_infra_error"] = True
+        rec["error"] = rec.get("error") or (
+            f"verifier_error:{rec.get('reward_type') or 'unrecognized'}"
+        )
+        rec["r_task"] = 0.0
+    elif rec.get("reward_type") is None and not (
+        classified.get("recognized") and passed is not None
+    ):
+        rec["error"] = "verify_returned_no_reward_type"
+        rec["is_infra_error"] = True
+        rec["r_task"] = 0.0
+    else:
+        rec["r_task"] = 1.0 if bool(passed) else 0.0
+        rec["is_infra_error"] = False
+    protocol_override = bool(
+        rec.get("protocol_errors")
+        or rec.get("budget_truncation")
+        or rec.get("budget_truncated")
+    )
+    if protocol_override and not rec.get("is_infra_error"):
+        rec["r_task"] = 0.0
+        rec["is_infra_error"] = False
+    return rec
 
 
 def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_path):
@@ -802,12 +779,20 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
                         "content": payload_str,
                     })
                 except Exception as e:
+                    if not rec["is_infra_error"]:
+                        rec["is_infra_error"] = True
+                        rec["error"] = (
+                            rec["error"]
+                            or f"tool_infra_error:exception:{type(e).__name__}:{str(e)[:120]}"
+                        )
+                    rec["infra_reasons"].append(f"tool_step_exception:{tname}")
                     call_records.append({
                         "call_id": call_id,
                         "name": tname,
                         "arguments": targs,
                         "content": json.dumps({"error": f"tool_exec_error: {str(e)[:150]}"}),
                     })
+                    break
             tool_calls_payload = [
                 {
                     "id": item["call_id"],
@@ -847,26 +832,7 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
                     arguments={"verifier_mode": "code", "final_answer": final_text},
                 ))
                 verify_info = _classify_verify_observation(ver, reward_helpers)
-                rec["reward_type"] = verify_info["reward_type"]
-                rec["reward"] = verify_info["reward"]
-                verify_result = verify_info.get("verify_result")
-                if isinstance(verify_result, dict):
-                    rec["verify_result"] = {
-                        "result": verify_result.get("result"),
-                        "execution_status": verify_result.get("execution_status"),
-                    }
-                if verify_info["infra_reasons"]:
-                    rec["infra_reasons"].extend(verify_info["infra_reasons"])
-                if rec["reward_type"] is None:
-                    rec["error"] = "verify_returned_no_reward_type"
-                    rec["is_infra_error"] = True
-                    rec["r_task"] = 0.0
-                elif verify_info["infra"]:
-                    rec["is_infra_error"] = True
-                    rec["error"] = rec["error"] or f"verifier_error:{rec['reward_type']}"
-                    rec["r_task"] = 0.0
-                else:
-                    rec["r_task"] = 1.0 if rec["reward_type"] == "complete" else 0.0
+                _apply_verify_outcome(rec, verify_info)
             except Exception as e:
                 rec["error"] = f"verify_error: {str(e)[:200]}"
                 rec["is_infra_error"] = True
