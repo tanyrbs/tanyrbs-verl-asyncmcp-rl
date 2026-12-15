@@ -21,7 +21,7 @@
 │   └── gate5b_agent_loop.yaml
 ├── src/gate5b/
 │   ├── awm_agent_loop.py / awm_prompt.py        # 多轮 agent loop + 共享 prompt/schema
-│   ├── env_adapter.py                           # OpenEnv/AWM 客户端与 official_env 适配
+│   ├── env_adapter.py / tool_env.py             # OpenEnv/AWM 客户端与纯 stdlib 异步 ToolEnv 协议
 │   ├── reward.py / gvpo_taca.py                 # 确定性奖励 + 优势
 │   ├── rsc_tis.py / register.py                 # RSC/Arm loss hook + verl 注册
 │   ├── boundary_gen.py / pool_builder.py        # 数据池/边界构建
@@ -69,7 +69,7 @@
 3. **loss 归一化一致**：PG/KL 共用 `seq-mean-token-sum-norm` + `loss_scale_factor=512`，hook 在缺失/不一致时 fail-closed。
 4. **精确 support-aligned KL**：共享 `support_kl_in`，patch 与 standalone 实现不分叉；KL 不做 log-ratio clamp，TIS clamp 只作用于权重。
 5. **agent loop 工程细节完整**：CT merge 的 prefix 删除/边界插入与 mask/logprob/top-k/support rows 同步；observation dummy support；无 CT helper fail-closed。
-6. **奖励/优势/边界解耦**：确定性双轨奖励、infra failure_keys、默认 group-centered 优势、GVPO-TACA 可选，避免把算法开关塞进 reward。
+6. **奖励/优势/边界解耦**：确定性双轨奖励、infra `failure_keys`、默认 `gvpo_taca` 主控（`b_exec_enabled=true`、`b_max=0.0`）、`group_centered` 可选对照，避免把算法开关塞进 reward。
 7. **评测口径诚实**：AWM 用 task-weighted cluster ratio bootstrap；BFCL 只报 raw accuracy，明确不冒充官方 weighted Overall。
 
 ## 已知结构债（建议后续 v2 再做）

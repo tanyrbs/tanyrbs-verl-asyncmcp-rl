@@ -1,5 +1,7 @@
 # AsyncMCP-RL-v2
 
+> **当前状态（2026-12-16，代码提交 `c16020d` 已推 `origin/main`）**：核心代码（M7b/M8/M9b/M10 + 最小 M11 GVPO-TACA 主控与 Day-1 安全默认 + 最小 M12 异步 `ToolEnv`/无锁 reset/agent loop 集成）已落地并通过本地 CPU/mock 联调；**尚未运行真实 GPU / OpenEnv**。下一步按 [HANDOFF.md](HANDOFF.md) 执行：**Step 0 实测探针 → GPU 1-step & 2-step async → 20–30 step pilot → 正式实验**（已移除硬性路线锁，按实测推进）。
+
 多轮有状态 MCP 工具智能体 RL（`Qwen3-4B-Instruct-2507` + `verl@9cd40aa` v1 + Ray + TransferQueue + `OpenEnv@be4c714` AWM-1K）。
 
 - 目标、核心思想与硬约束：[PROTOCOL.md](PROTOCOL.md)
@@ -10,7 +12,7 @@
 
 ## 目录
 - `configs/`：`base.yaml` + `hardware/autodl_4x4090.yaml` + `arms/{arm0_sft,arm0_rl,arm1_dapo,arm2a_sfc,arm2b_rsc}.yaml` + `eval/{awm_unseen,bfcl_v4}.yaml`；运行时按 `base <- hardware <- arm <- overrides` 用 OmegaConf 组合。
-- `src/gate5b/`：agent loop、共享 prompt/schema、reward、advantage、RSC loss 钩子、boundary/pool 构建、Arm0 SFT 构建、统计、telemetry、runner（`runner.py` 为兼容 façade + `runner_*.py` 子模块）。
+- `src/gate5b/`：agent loop、共享 prompt/schema、`tool_env.py`（纯 stdlib 异步 `ToolEnv` 协议与线程池状态机）、`env_adapter.py`、reward、advantage（默认 `gvpo_taca`）、RSC loss 钩子、boundary/pool 构建、Arm0 SFT 构建、统计、telemetry、runner（`runner.py` 为兼容 façade + `runner_*.py` 子模块）。
 - `scripts/`：`train_verl.py`（训练主入口）、`eval_base_awm_unseen.py`、`eval_base_bfcl.py`、`build_arm0_sft_dataset.py`、`train_arm0_sft.py`、`export_arm0_messages.py`、`build_prod_pool_2000.py`、`merge_pool_outcomes.py`、`awm_env_server.py`、`bootstrap_repro_env.py`、`audit_tool_schema_lengths.py`。
 - `verl/`：项目内置的固定 verl 源码（baseline `verl@9cd40aa` + 5 文件插件 hooks；不再单独 clone、不再打 patch；随项目一起 commit/push）。
 - `runs/<run_id>/manifest.json`：统一记录 resolved config、git SHA、数据 SHA256、关键参数与日志路径。
@@ -87,7 +89,7 @@ python scripts/eval_base_bfcl.py --config configs/eval/bfcl_v4.yaml --run-idx 1
 | 原始 AWM 数据 | Drive `/content/drive/MyDrive/AsyncMCP-RL/awm_data/`；评测脚本默认 `--awm-data-dir /content/awm_data` | 429 MiB 原始 AWM-1K |
 | 评测输出 | AWM：`--out-dir`（示例 `/content/awm_runs/...`）；BFCL：`/content/bfcl_runs/`、`/content/logs/` | 建议把需要保留的结果同步回 Drive |
 
-常用环境变量：`VERL_DIR` / `GATE5B_VERL_DIR`、`GATE5B_MODEL_PATH`、`GATE5B_SHM_DIR`（默认 `/dev/shm`）、`GATE5B_AWM_SERVER_URL`、`GATE5B_EVIDENCE_DIR`、`OPENENV_DIR`、`AWM_DATA_DIR`、`WORK_ROOT`。
+常用环境变量：`VERL_DIR` / `GATE5B_VERL_DIR`、`GATE5B_MODEL_PATH`、`GATE5B_SHM_DIR`（默认 `/dev/shm`）、`GATE5B_AWM_SERVER_URL`（服务端与客户端默认端口均已统一为 `18900`，仍建议显式导出 `http://127.0.0.1:18900`）、`GATE5B_EVIDENCE_DIR`、`OPENENV_DIR`、`AWM_DATA_DIR`、`WORK_ROOT`。
 
 ## Google Drive 上传 / 下载
 

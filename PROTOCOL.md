@@ -1,24 +1,31 @@
 # 核心目标与约束
 
-## 目标
-多轮有状态 MCP 工具智能体 RL：`Qwen3-4B-Instruct-2507` + `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4`（v1 + Ray + TransferQueue）+ `OpenEnv@be4c71432b20570e2748c1c940ab942850a5ee60`（AWM-1K）。主矩阵在 `4×RTX 4090`、`≤140 GPU-h` 内完成。
+> 更新日期：2026-12-16。本文件明确区分**硬底线（不可违反）**与**默认路线（可按实测灵活调整）**；不再对实验顺序、单卡/多卡策略或可选工程项设死锁。当前进度与执行步骤见 [HANDOFF.md](HANDOFF.md)，配置细节见 [DESIGN_v2.md](DESIGN_v2.md)。
 
-## 核心思想
-- **数据边界**：评测只用冻结 `POOL-AWM-UNSEEN-250`（80 env / 250 题 / 4 固定种子，SHA256 可复算）；训练用冻结 train CSV 并隔离 3 条坏题 + 短题过滤，训练/eval 零重叠，禁止泄露答案或拒答模板。
-- **模型起点**：`Qwen3-4B-Instruct-2507`，All-Linear LoRA `r=32 / alpha=32 / merge=true`（合并导出并校验 `lora_alpha==32`）。
-- **对比公平**：所有实验臂共用同一评测脚本、测试集、协议、精度与种子策略；只有算法变量不同。超参放 config/CLI 并写入 run manifest，不做静态 YAML 断言锁。
-- **Arm 定义**：
-  - Arm 0：轻度 SFT 起点（RFT/STaR 风格：base rollout 训练子集 → 官方 verifier 筛选 `r_task>0` 且 verified 元数据齐全 → 去重/拒绝幻觉工具 → Hermes/Qwen3 SFT JSONL）；Arm 0-RL 为从 Base W0 起步的 Zero-SFT 消融。
-  - Arm 1：DAPO Clip-Higher `[0.2, 0.28]` + token IS 语义，走 verl 原生 `bypass_mode` + `rollout_correction.loss_type=ppo_clip` + `score_centering=true`，插件只加零额外 KL。
-  - Arm 2a：SFC+KL，verl 原生 `reinforce` + `score_centering`，`rollout_is=null`；KL hook 注入常数 `beta_0=0.08` 的 forward KL `D_KL(q||p^S) + (-log p_theta(S))`。
-  - Arm 2b（旗舰）：RSC+TIS，verl 原生 `reinforce` + token rollout IS（threshold 2.0，不归一）+ `score_centering=true`；KL hook 注入 support-aligned reverse KL `D_KL(p^S||q) + 0.5*(-log p_theta(S))`，`beta=0.01`，`fp32 logsumexp`。
-- **奖励与边界**：确定性双轨奖励——Track A 官方 verifier `+1/-1`；Track B 合规拒答 `+0.5` 否则 `-1.0`；infra/verifier 错误路由 `infra_5xx`/`failure_keys`（无 `r_task`），零正向过程分。
-- **优势估计**：默认简单终局组中心化优势（Dr.GRPO/DAPO 思路，`filter_groups.metric=r_task`，`gamma=1.0`，不除以 std）；GVPO-TACA 作为 `advantage_mode=gvpo_taca` 可选实验开关（`b_exec_enabled=false`）。
-- **诚实证据**：对外数字必须可由 `path + SHA256` 复算；GPU 结论不能由 CPU mock 或静态 YAML 冒充。
+## 目标
+多轮有状态 MCP 工具智能体 RL：以 `Qwen3-4B-Instruct-2507` + 内置 `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4`（v1 + Ray + TransferQueue）+ `OpenEnv@be4c71432b20570e2748c1c940ab942850a5ee60`（AWM-1K）为当前基线。参考主实验预算为 `4×RTX 4090`、`≤140 GPU-h`；Colab（如 `1×L4` / `A100`）用于 Step 0 探针、1-step 闭环与早期小规模验证。核心技术亮点为**轮级信用分配（GVPO-TACA 主控）**与**真异步多轮训练及支持集对齐的 TIS/RSC**。
+
+## 硬底线（不可违反）
+- **数据边界**：`data/frozen/` 只读；评测只用冻结 `POOL-AWM-UNSEEN-250`（80 env / 250 题 / SHA256 可复算）；训练用冻结 train CSV 并过滤坏题/短题，训练与评测零重叠，禁止泄露答案或在 Track B 题面注入拒答模板。
+- **对比公平**：需要横向比较的实验臂须共用同一评测脚本、测试集、协议、精度与种子策略，仅改变算法变量；所有超参通过 config/CLI 传入并记录在 `runs/<run_id>/manifest.json`，不靠静态 YAML 断言锁死超参。
+- **诚实证据**：对外结论与数字必须可由 `path + SHA256` 复算；**禁止用 CPU mock、静态检查或 config compose 冒充 GPU / 真实 OpenEnv 结果**。
+- **不做的事**：不要静态门禁/gate/Stage A/B、不要永久 `tests/` 留档、不要过期合同与多份总表、不要 env 超参链、不要平行 loss/PG 实现、不要合成假工具或伪造 verified/success 训练数据。
+
+## 默认方案（可按 Step 0 / Pilot 实测灵活调整）
+- **模型起点与 LoRA**：默认 `Qwen3-4B-Instruct-2507`，All-Linear LoRA `r=32 / alpha=32 / merge=true`（合并导出并校验 `lora_alpha==32`）。若 `1×L4` 等显存受限环境在 `fp32` + `lora.merge=true` 下 OOM，**允许**通过 config/CLI 测试 `param_offload/optimizer_offload=true`、`gpu_memory_utilization=0.40–0.45`、`lora.merge=false` 或 `model_dtype=bf16`，并在 manifest 中如实记录。
+- **实验推进与 Arm 矩阵**（不强制固定顺序或一次性跑满，按实测信息量与预算取舍）：
+  - **Arm 0（SFT 起点）**：RFT/STaR 风格（base rollout 训练子集 → 官方 verifier 筛选 `r_task>0` 且 verified 元数据齐全 → 去重/拒绝幻觉工具 → Hermes/Qwen3 SFT JSONL）；**Arm 0-RL** 为从 Base W0 起步的 Zero-SFT 路径，可直接用于早期 1-step、pilot 或对比。
+  - **Arm 2b（旗舰，RSC+TIS）**：verl 原生 `reinforce` + token rollout IS（threshold 2.0，不归一）+ `score_centering=true`；KL hook 注入 support-aligned reverse KL `D_KL(p^S||q) + 0.5*(-log p_theta(S))`，默认 `beta=0.01`，`fp32 logsumexp`。
+  - **Arm 1（DAPO Clip-Higher）**：verl 原生 `bypass_mode` + `rollout_correction.loss_type=ppo_clip` + `score_centering=true`（`clip [0.2, 0.28]`，`rollout_is=null`、`rollout_is_threshold=null`），插件注入零额外 KL。
+  - **Arm 2a（SFC+KL）**：verl 原生 `reinforce` + `score_centering`，`rollout_is=null`；KL hook 注入常数 `sfc_beta_0=0.08` 的 forward KL `D_KL(q||p^S) + (-log p_theta(S))`。
+  - **推荐优先级**：先跑通 1-step/2-step async 与 20–30 step pilot；随后优先做核心对比（如 `Arm 2b TACA` vs `group_centered`、`b_max=0.0` vs `0.20`），再按剩余预算补齐 `Arm 0 SFT` / `Arm 1` / `Arm 2a`。
+- **奖励与边界**：确定性双轨奖励——Track A 官方 verifier `+1/-1`；Track B 合规拒答 `+0.5` 否则 `-1.0`（跳过 Track A verifier，改走轻量 `state_check`）；infra/verifier 错误路由 `infra_5xx`/`failure_keys`（无 `r_task`），零正向过程奖励。
+- **优势估计（当前默认 GVPO-TACA）**：
+  - 默认 `gate5b.advantage_mode=gvpo_taca`、`b_exec_enabled=true`、`b_max=0.0`、`c_hard=0.25`、`b_exec=0.20`、`a_clip=2.5`、`include_first_404=false`、`gamma=1.0`、不除以 std。
+  - `b_x_z` 仅基于 `good_tool` 计算，Track B 强制 `0.0`，不加到坏 token 或 `A_term<=0` 轨迹上；默认 `b_max=0.0`（`score_centering` 下常数偏移在 `<tool_call>` 内部 token 期望梯度抵消），可通过 `--override gate5b.b_max=0.20` 做消融；可通过 `--override gate5b.advantage_mode=group_centered` 做纯 Dr.GRPO 对照。
+  - `filter_groups.metric` 默认 `r_task`；`gvpo_taca` 内部保留零方差组（仅 `hard` 轮产生 `-c_hard`），pilot 统计 `0/8` 组占比后可按需切 `turn_metric`。
+  - `turn_scores`/`tool_rewards` 保持 `[]`，结构化轮级标签保存在 `TurnSpan` 与 `reward_extra_info["turn_labels"]`。
 
 ## 评测口径
-- AWM-Unseen：task-weighted `Avg@4 = sum(r_task)/sum(rows)`，80-env cluster ratio bootstrap（`B=10,000`）；配对比较用 paired cluster ratio bootstrap；阶段化评测（筛选可 1 次固定种子，finalist 3 次均值确认）。
-- BFCL v4 Path B 离线 20 类（`QwenFCHandler`，`/v1/completions`，无 `--tool-call-parser`，`max-model-len>=32K`）：报告每类 raw accuracy，不冒充官方 weighted Overall（Agentic 40% + Multi-Turn 30% + Live 10% + Non-Live 10% + Hallucination 10%；不含 Web Search / format sensitivity）。
-
-## 不做的事
-不要门禁/gate/Stage A/B、不要测试留档、不要过期合同与多份总表、不要 env 超参链、不要平行 loss/PG 实现、不要合成假工具或伪造 verified/success 数据。
+- **AWM-Unseen**：task-weighted `Avg@4 = sum(r_task)/sum(rows)`（注意当前 eval `r_task` 为 `0/1` 二值，与训练 `±1/+0.5` 刻度不同，勿混用），80-env cluster ratio bootstrap（`B=10,000`）；配对比较用 paired cluster ratio bootstrap；筛选可 1 次固定种子，finalist 3 次均值确认。
+- **BFCL v4 Path B**：离线 20 类（`QwenFCHandler`，`/v1/completions`，无 `--tool-call-parser`，`max-model-len>=32K`）：报告每类 raw accuracy，不冒充官方 weighted Overall（Agentic 40% + Multi-Turn 30% + Live 10% + Non-Live 10% + Hallucination 10%；不含 Web Search / format sensitivity）。
