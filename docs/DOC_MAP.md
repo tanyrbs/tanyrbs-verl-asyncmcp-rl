@@ -63,6 +63,7 @@
 | `docs/impl_notes/DS_ROLE_PROPOSAL.md` | 归档 → `docs/archive/2026-12-14/DS_ROLE_PROPOSAL.md` | `docs/02_GOVERNANCE.md` + `OWNERS.md` |
 | `docs/impl_notes/DS_ALGO_DECISION.md` | 归档 → `docs/archive/2026-12-14/DS_ALGO_DECISION.md` | `docs/00_THESIS.md` + `docs/reviews/REVIEW-algo-decision.md` |
 | `docs/impl_notes/PLAN-gate5b.md` | 归档 → `docs/archive/2026-12-14/PLAN-gate5b.md` | 待 DS 按 `TASK-gate5b.md`（真 `verl v1`）重写新 PLAN |
+| `docs/impl_notes/PLAN-gate5b-verl.md` | 归档 → `docs/archive/2026-12-15/PLAN-gate5b-verl.md` | 已实现并由 `docs/impl_notes/CHANGESET-gate5b.md` §16–§17 与现行代码/测试取代 |
 | `docs/impl_notes/CORRECTION-2026-12-14.md` | 归档 → `docs/archive/2026-12-14/CORRECTION-2026-12-14.md` | `docs/reviews/REVIEW-strict-audit-2026-12-14.md` + `docs/CLAIM_LEDGER.md` |
 | `docs/impl_notes/TAKEOVER-2026-12-14.md` | 归档 → `docs/archive/2026-12-14/TAKEOVER-2026-12-14.md` | `HANDOFF.md` + `docs/DECISIONS.md` |
 | `docs/impl_notes/COLAB_HARNESS_PULL.md` | 归档 → `docs/archive/2026-12-14/COLAB_HARNESS_PULL.md` | `docs/EVIDENCE_MANIFEST.md` |

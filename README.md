@@ -31,4 +31,4 @@
   - [BASELINE](file:///D:/00_project/AsyncMCP-RL-v2/docs/experiments/BASELINE/STATUS.md)（Base 评测与 Gate 1–7）
 - **合同 / 现行裁决 / 原始证据与审计报告**：`docs/tasks/` | `docs/audit/` | `docs/DECISIONS.md` + `docs/CLAIM_LEDGER.md`（`docs/reviews/` 为 `DEC-007` 冻结只读历史参考，不再写入）
 - **根治理文件**：[OWNERS.md](file:///D:/00_project/AsyncMCP-RL-v2/OWNERS.md) | [AGENTS.md](file:///D:/00_project/AsyncMCP-RL-v2/AGENTS.md)
-- **历史归档与只读参考**：`docs/archive/2026-12-14/` | `docs/plan/` | `docs/reference/`
+- **历史归档与只读参考**：`docs/archive/2026-12-14/` | `docs/archive/2026-12-15/` | `docs/plan/` | `docs/reference/`

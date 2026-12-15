@@ -711,3 +711,49 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 - `python scripts/drive_upload_bundle.py --bundle step4_data --dry-run --out-dir "$env:TEMP\step4_bundle_check_m9"` -> exit 0; `num_files=20`; `max_observed_file_bytes=57111 <= 583680`
 - `python scripts/bootstrap_repro_env.py --print-install-commands` -> exit 0; `git status --short -- data/frozen` -> empty; zero GPU / zero live Drive mutation / Base eval track untouched.
 
+## 17. 问题7＋ 修复 — N1–N8 证据/边界/短周期 LR/运行时闭环（2026-12-15）
+
+**Commit SHA**: `M10_sha: b02beec35a577d8fc3d9586f30b64da0c5f3937a`（`fix(gate5b): close 问题7+ N1-N8 evidence, boundary, LR and runtime gaps`）
+
+**修复对照（问题7＋ N1–N8）**：
+1. **N1（优势 Hook 旧轨迹优先）**：`register._extract_records_from_extra_items` 改为优先读取 `reward_extra_info["gate5b_traj"]`（reward 同步后的 Track B `+0.5/-1.0` 与 `had_hallucinated_tool` 覆盖），仅在缺失时回退 top-level `gate5b_traj`；新增双键值不同 + 边界组优势 `±0.75/kept_groups=1` 回归。
+2. **N2（Track B 全 transcript 关键词匹配）**：`reward.compute_score` 边界分支只评分权威 `gate5b_traj["final_answer"]`（无 traj 的显式 legacy 单元测试才回退 `solution_str`），并记录 `boundary_answer_source`；新增“工具观测/参数含关键词但最终答案 `Done.` → `-1.0`”与真实最终拒答 → `+0.5` 回归。
+3. **N3（短周期 warmup=5 导致 LR=0/不足）**：`verl_gate5b_1step` / `verl_movement_gate_3step` 的 overrides 显式设置 `optim.lr=1e-5, lr_warmup_steps=0, lr_scheduler_type="constant"`；两个 runner 持久化 `verl_run.log`，从实际输出解析 `lr` metrics 写入 evidence/meta：1-step 校验 `actual_lr_values` 全为 `1e-5`，3-step 校验至少 3 个 optimizer LR 且全为 `1e-5`，否则 `CONTRACT_VIOLATION_ACTUAL_LR`；Stage B 1-step 也设零 warmup/constant。
+4. **N4（边界数据未接 verl 输入链路）**：
+   - `runner.export_pool_to_verl_jsonl()` / `prepare_pool_prompt_jsonl()`（别名 `export_verl_prompt_jsonl`）将 `pool_prod_2000.jsonl` / `candidates.jsonl` 转为 verl JSONL，保留 `boundary_mode/boundary_spec/task_variant/awm_env_spec/verifier_spec`、不默认丢弃 `num_tools>42` heavy bucket，并记录 `source_jsonl_sha256` / `source_csv_sha256`；`prepare_gate5b_prompt_jsonl(..., source_jsonl= / pool_jsonl=)` 委托该转换器；CSV smoke 路径支持 `include_boundary=True` 生成三子类边界提示；`scripts/build_prod_pool_2000.py` 新增 `--export-verl` CLI；三个 runner 新增 `--pool-jsonl` / `--max-num-tools` / `--no-boundary` 与来源 SHA  provenance；`pool_builder` 输出补齐 `awm_env_spec/verifier_spec/task_variant`。
+   - `AWMEnvClient.reset` payload 传入 `boundary_spec`、`task_variant`/`task`、可选 `tools`；`awm_env_server.py` `/reset` 应用 `task_variant`（不被 base task 覆盖）、`tool_missing` 真实工具移除/阻断、可选工具过滤，并在 reset 返回过滤后的真实 tools；`AWMMCPAgentLoop` 传递 task variant 且边界模式不被环境 base task 覆盖。
+5. **N5（`filter_groups.metric=r_task` 小数据无界重采样）**：三个 runner 增加硬墙钟 watchdog `--timeout-seconds`（超时杀进程树/记录 `watchdog_timeout`/返回 `124`，避免无限烧 GPU）；`run_logged_command` 持久化完整日志；`extract_filter_group_metrics_from_log` 解析 `training/filter_groups/evicted_samples` / `discarded_surplus_samples` / rollout failure evicted，写入 1-step `evidence.json`、3-step `movement_verdict.json` 与 `meta.json`（无 evicted key 的 trainer step 推断实际 `0`）。
+6. **N6（证据流按 prompt uid 覆盖）**：`AWMMCPAgentLoop` 增加 rollout 级 `evidence_uid=f"{prompt_id}::{traj_id}"`；`reward._extract_uid` 优先 `evidence_uid` 并派生 `prompt_id::traj_id`（不以 prompt 级 `uid` 作唯一键）；reward evidence 同步写 `evidence_uid/trajectory_key`；`p0_contracts.route_trajectory_partitions` 与 `assemble_1step_evidence` 对重复 uid 以 `prompt_id::traj_id`/序号消歧，不覆盖 finished 记录。
+7. **N7（真实 verl 构造错误被静默降级）**：`AWMMCPAgentLoop` 在 `_VerlAgentLoopOutput` 存在时不再 `except Exception` 回退 `SimpleNamespace`，`AgentLoopMetrics`/`AgentLoopOutput` 构造异常直接抛出；新增 fake-real output 注入回归（失败传播 + 成功返回输出对象）。
+8. **N8（多臂 loss mode 配置未达 ActorConfig）**：`gate5b_colab.yaml` / `gate5b_autodl.yaml` 补齐与生产 overlay 一致的 `loss_mode: rsc_tis, sfc_beta_0: 0.08, effective_lag: 1.0, arm_presets{arm2b,arm1,arm2a}`；四份 overlay 均显式 `effective_lag`；`apply_arm_preset` + `gate5b_runtime_env` 已闭环 `GATE5B_LOSS_MODE/BETA/LAMBDA_LEAK/TIS_CAP/L_NORM/SFC_BETA_0/EFFECTIVE_LAG` 注入 Ray runtime_env；新增三臂 preset + Colab arm1 compose/env 回归。
+
+**Updated file SHA256（M10）**:
+| Path | SHA256 |
+|---|---|
+| `configs/gate5b_colab.yaml` | `7ce9384ed0c5b837066c6ef68ff50473da90624b3a6d3197b7ea89643935eca1` |
+| `configs/gate5b_autodl.yaml` | `3d4b6d149962b5f019ad01c6b4be18c428c54e94ac3fe014cebb433caf0e1fd9` |
+| `configs/gate5b_async_prod.yaml` | `8907da871dc492801c0281ad255b3c4ecad9065450a230a94508051dc1b2abf7` |
+| `configs/gate5b_colocate_async.yaml` | `783536d5e4cf78531f4c4eb092435a1c5b856afdb3fbd2f616c505488bb46663` |
+| `src/gate5b/register.py` | `3db038a5567e8c9832a59d846f2cfbf8381ba27188f5fa7f1dea5def7761e94c` |
+| `src/gate5b/reward.py` | `1a7d4682a67072012e76ff5128821f429f68988c26a8e34b6001dc8d633c348a` |
+| `src/gate5b/runner.py` | `183e583f7f088645744d25770f7b9ccb004abfd7614846a30eb05d3a1162ff0f` |
+| `src/gate5b/awm_agent_loop.py` | `bd0c264e38584c2a51baf007b3aa5839206860059c16fbe082f2cae50b3d05d7` |
+| `src/gate5b/env_adapter.py` | `ad47592f53e43bf1006990af6cb20908142d19f3b3c2bd927244d282eac17850` |
+| `src/gate5b/p0_contracts.py` | `f5fc309dfcb38d54ec7bfa676fab52655ff5fb1a50a23052bef439c037376c05` |
+| `src/gate5b/pool_builder.py` | `a732e63779cc3c3de9a923f59576dcb279a59ac41901973fd2b602f392d7223d` |
+| `scripts/verl_gate5b_1step.py` | `d8e7a359b8d431c66b79f654218e44f0b12795f6a45f46983b09931446e9df2f` |
+| `scripts/verl_movement_gate_3step.py` | `babf4be3f0e3632434cd573926bb22c4b016fb91cef5e8957a9b2e1a2afb9371` |
+| `scripts/gate5b_autodl_run.py` | `dbfb3b7d12a0d716c4da1f7ff0feaa7f253bd541d7c4f9db75685da7673121e2` |
+| `scripts/awm_env_server.py` | `c62f27b1319bc0ba277cb7d19fb13a51eb2ad1580b824343c3da6c548526b1fc` |
+| `scripts/build_prod_pool_2000.py` | `24376672ed8b7db0de67eab3b8cf5c1b80d7143aec2130cd8e4b062dbe27e715` |
+| `scripts/drive_upload_bundle.py` | `803e6b64a1ad9ef494cf6fcc8916cc106c77e9da4fa0ec55f29235488a960d24` |
+| `tests/ds_audit/gate5b_smoke.py` | `bc058c4f27c731cea3513941f3abcb7fb8056dcafd0b9e21b3addc76418b170a` |
+| `tests/ds_audit/test_question7_repair.py` | `bf295e4df01c50aa40eb08cda02c4d337bc258e1fd5af6707793eacfeb851dfa` |
+
+**Verification (M10, verbatim)**:
+- `python -m pytest tests/ds_audit/ -q -p no:cacheprovider` -> `100 passed in 198.28s`
+- `python scripts/validate_verl_patch.py --verl-dir <locked verl@9cd40aa>` -> `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA`（patch 未改动，SHA `d58df98b...`）
+- `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_bundle_check_q7"` -> exit 0; `num_files=33`; `max_observed_file_bytes=185635 <= 583680`
+- `python scripts/drive_upload_bundle.py --bundle step4_data --dry-run --out-dir "$env:TEMP\step4_bundle_check_q7"` -> exit 0; `num_files=21`; `max_observed_file_bytes=59177 <= 583680`
+- `git status --short -- data/frozen` -> empty; 本地零 GPU 训练（训练留待 Colab/AutoDL GPU 环境执行）；Base eval 轨文件保持未提交。**说明**：N5/N7 已通过离线 watchdog/真实 `AgentLoopOutput` 构造路径回归，真实 GPU Stage A 的 dropped groups 与 lr metrics 证据待 Colab/AutoDL 运行落盘。文档收口：`docs/impl_notes/PLAN-gate5b-verl.md` 已归档至 `docs/archive/2026-12-15/PLAN-gate5b-verl.md`（旧计划由 `CHANGESET-gate5b.md` §17 与当前代码取代）。
+

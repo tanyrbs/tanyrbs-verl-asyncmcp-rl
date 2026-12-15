@@ -1,7 +1,7 @@
 # DS `impl_notes`（实现者 Lane）
 
 > Owner: **DS**（anti 只读；跨目录规则以 [docs/02_GOVERNANCE.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/02_GOVERNANCE.md) 与 [OWNERS.md](file:///D:/00_project/AsyncMCP-RL-v2/OWNERS.md) 为准）  
-> Navigation: 全仓文档导航见 [docs/DOC_MAP.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/DOC_MAP.md)（旧 `INDEX.md` 与 `DS_ROLE_PROPOSAL.md` 已归档至 `docs/archive/2026-12-14/`）。
+> Navigation: 全仓文档导航见 [docs/DOC_MAP.md](file:///D:/00_project/AsyncMCP-RL-v2/docs/DOC_MAP.md)（旧 `INDEX.md` 与 `DS_ROLE_PROPOSAL.md` 已归档至 `docs/archive/2026-12-14/`；已完成使命的 `PLAN-gate5b-verl.md` 已归档至 `docs/archive/2026-12-15/`）。
 
 ---
 
