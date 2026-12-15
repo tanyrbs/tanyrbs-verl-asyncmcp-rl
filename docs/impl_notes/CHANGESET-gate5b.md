@@ -757,3 +757,27 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 - `python scripts/drive_upload_bundle.py --bundle step4_data --dry-run --out-dir "$env:TEMP\step4_bundle_check_q7"` -> exit 0; `num_files=21`; `max_observed_file_bytes=59177 <= 583680`
 - `git status --short -- data/frozen` -> empty; 本地零 GPU 训练（训练留待 Colab/AutoDL GPU 环境执行）；Base eval 轨文件保持未提交。**说明**：N5/N7 已通过离线 watchdog/真实 `AgentLoopOutput` 构造路径回归，真实 GPU Stage A 的 dropped groups 与 lr metrics 证据待 Colab/AutoDL 运行落盘。文档收口：`docs/impl_notes/PLAN-gate5b-verl.md` 已归档至 `docs/archive/2026-12-15/PLAN-gate5b-verl.md`（旧计划由 `CHANGESET-gate5b.md` §17 与当前代码取代）。
 
+## 18. 追问 R1/R3 修复 — Stage-B 真实 NCCL/weight-sync 探测 + CSV boundary 摘要（2026-12-15）
+
+**Commit SHA**: `R1R3_sha: dd7f3c4276e59b0576d981840e35b923795d496b`（`fix(gate5b): add real Stage-B NCCL/weight-sync probe and CSV boundary summary`）
+
+**修复对照**：
+1. **R1（Stage-B `nccl_ok` / `weight_sync_ok` 无真实生产者）**：
+   - `scripts/gate5b_autodl_run.py` 新增 `--probe-worker` 模式（由 `torch.distributed.run --nproc_per_node 4` 启动）及 `build_stageb_probe_cmd()` / `run_probe_worker()` / `run_stageb_probe()`：4 卡 NCCL `all_reduce(SUM)` 校验跨卡 collective（`nccl_ok`），rank0 -> 全 rank 权重张量 `broadcast` + 校验和/全 rank 一致性校验（`weight_sync_ok`），rank0 落盘 `stage_b_probe.json`（`schema_version=gate5b_stageb_probe_v1`, `backend=nccl`, `world_size=4`, `rank_count=4`, per-rank 明细、GPU 名、SHA 元数据）。
+   - `Gate 5b-AutoDL` 1-step 成功后先执行该真实探测（或通过 `--stage-b-probe-json <independent_artifact.json>` 注入独立测量 artifact；校验 schema/backend/world_size/rank_count/per-rank 一致性并复制到 `<out_dir>/stage_b_probe.json`）；探测失败 fail-closed 返回 7，不进入 10-step。`assemble_autodl_report(..., stage_b_probe_path=...)` 优先从真实 artifact 读取 `nccl_ok`/`weight_sync_ok` 并写入 `stage_b_1step.probe{artifact_path,artifact_sha256,...}` 与 `probe_verified`，不再依赖测试手工注入 `stage_b_metrics`。
+2. **R3（frozen CSV boundary smoke 摘要字段缺失）**：`prepare_gate5b_prompt_jsonl()` 返回摘要补齐 `include_boundary` / `num_normal` / `num_boundary` / `boundary_subclass_counts`（三子类计数）；Stage A/B runner 的 `meta.json` `data_boundary_subclass_counts` 不再为 `None`。
+3. **Tests**：新增 `tests/ds_audit/test_r1_r3_repair.py`（artifact 校验/负例、out_dir 自动发现与显式 `stage_b_probe_path` 注入、真实探测 producer 编排与缺失 artifact fail-closed、CLI 参数/worker 守护、CSV 5 normal + 3 boundary 摘要字段）。
+
+**Updated file SHA256（R1/R3）**:
+| Path | SHA256 |
+|---|---|
+| `scripts/gate5b_autodl_run.py` | `2bcbf593fec8cb5177ce9168c57f4256795fafc94413a0c9a5e47bd074a0bcd1` |
+| `src/gate5b/runner.py` | `87f1daa239cea15e49e53a68dc463d8b36acccf3849cd344065e07694520559e` |
+| `tests/ds_audit/test_r1_r3_repair.py` | `b78b4c5dc60e0c6e1f6e22c8c760075b1a6ae3cf1279002fbe416fc30530b583` |
+
+**Verification (R1/R3, verbatim)**:
+- `python -m pytest tests/ds_audit/ -q -p no:cacheprovider` -> `103 passed in 178.10s`
+- `python scripts/validate_verl_patch.py --verl-dir <locked verl@9cd40aa>` -> `PATCH_APPLY_CHECK: PASS_VERL_9CD40AA`
+- `python scripts/drive_upload_bundle.py --bundle gate5b --dry-run --out-dir "$env:TEMP\gate5b_bundle_check_r1r3"` -> exit 0; `num_files=33`; `max_observed_file_bytes=185635 <= 583680`
+- 本地无 GPU：producer 的真实 4×4090 NCCL/weight-broadcast 执行待 AutoDL 运行；离线测试覆盖 artifact 校验/注入/编排与 fail-closed 路径。Base eval 轨文件保持未提交。
+
