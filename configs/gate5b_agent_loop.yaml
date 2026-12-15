@@ -1,6 +1,6 @@
 # verl@9cd40aa custom agent loop registry config (loaded by agent_loop_config_path).
 # Each list item is registered by OmegaConf `name`; `_target_` is instantiated by hydra.
+# Turn/tool budgets come solely from actor_rollout_ref.rollout.multi_turn
+# (configs/base.yaml and CLI overrides); do not duplicate tuning keys here.
 - name: awm_mcp_agent
   _target_: gate5b.awm_agent_loop.AWMMCPAgentLoop
-  max_assistant_turns: 8
-  max_parallel_calls: 1
