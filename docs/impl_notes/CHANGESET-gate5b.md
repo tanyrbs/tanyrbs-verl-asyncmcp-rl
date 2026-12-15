@@ -668,6 +668,8 @@ tests/ds_audit/test_bf16_merge_ulp.py::test_all_metrics_finite PASSED    [100%]
 
 ## 16. M9 Code Repair — Fail-Closed Evidence, Runtime Classification, Config/Pool/Env Hardening (2026-12-15)
 
+**Commit SHA**: `M9_sha: 88ffb46234a42e10d4629f7099eba9e4160e2a84` (`fix(gate5b): M9 fail-closed evidence, runtime classification, and env/config hardening`)
+
 **M9 changes (code-only maintenance; Base eval track untouched)**:
 1. **Fail-closed evidence (`P0-2`)**: `gate5b_adv_est` now rejects missing turn records unless explicit `allow_generic_fallback=True` (unit diagnostic only); `verl_gate5b_1step` removes reward-counter fallback, requires `tool_records_total > 0` == `awm_tool_calls_total`, validates trajectory/gate5b_traj consistency + adv-hook num_records/finite/kept-or-degenerate, records `seed`/all seed fields and arm preset/loss mode in `config`; `reward.compute_score` fails closed on missing/invalid `gate5b_traj`; stale `_runtime_evidence` streams are reset before launch and pre-existing adapter candidates are excluded by mtime; adapter config requires real weight files.
 2. **Stage B / movement (`P0-3`)**: `gate5b_autodl_run` removes hardcoded `stage_b_1step.ok`/`nccl_ok`/`weight_sync_ok` and 0.0 telemetry defaults; requires real metrics (`nccl_ok`, `weight_sync_ok`, `kv_blocks > 0`, `8 <= staleness_age <= 14`, `kl_0 > 0`, 4 GPUs/FSDP=4) and uses separate 1-step/10-step evidence dirs; `verl_movement_gate_3step` requires adapter weight files and records weight SHA256; `telemetry.write_sha256_manifest` covers `.safetensors/.bin/.pt/.pth/.ckpt/.npy/.npz` weights.
