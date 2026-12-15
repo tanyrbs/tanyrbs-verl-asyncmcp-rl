@@ -8,8 +8,8 @@ Audits:
 Recomputes exact ``num_tools`` / ``num_tables`` distributions and percentiles
 (nearest-rank), ``num_tools > 42`` counts and bucket counts
 (``<=30, 31-42, 43-50, 51-60, 61-72``), and estimates rendered Hermes
-``<tools>`` prompt lengths versus ``max_prompt_length=4096`` and
-``max_model_len=8192``.
+``<tools>`` prompt lengths versus ``max_prompt_length=8192`` and
+``max_model_len=16384``.
 
 Backends:
   - ``--tokenizer-path``: real HF Qwen3 tokenizer (local_files_only).
@@ -52,7 +52,6 @@ from gate5b.awm_prompt import (  # noqa: E402
     DEFAULT_PROMPT_TOKEN_CAP_MARGIN,
     derive_prompt_token_cap,
 )
-from gate5b.boundary_gen import overlap_summary  # noqa: E402
 from gate5b.env_adapter import (  # noqa: E402
     FROZEN_DIR,
     assert_frozen_sha256,

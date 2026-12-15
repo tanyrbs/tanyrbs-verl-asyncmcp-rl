@@ -3,6 +3,13 @@
 # NOT claim the official weighted Overall score (official Overall = Agentic 40%
 # + Multi-Turn 30% + Live 10% + Non-Live 10% + Hallucination 10%; Web Search and
 # format sensitivity are excluded in this offline setup).
+# Script behavior: handler=QwenFCHandler and endpoint=/v1/completions are
+# declared BFCL registry/handler contracts (selected by BFCL for the -FC model,
+# not CLI flags); tool_call_parser must be null and --tool-call-parser is never
+# passed; temperature is passed explicitly via --temperature; max_model_len is
+# an external vLLM server startup contract (bfcl generate has no
+# --max-model-len flag) recorded but unverified by this script.  repeats are
+# documented here while run_idx staging remains manual (no BFCL CLI seed).
 protocol: bfcl_v4_path_b
 handler: QwenFCHandler
 endpoint: /v1/completions
@@ -34,6 +41,10 @@ categories:
   - memory_kv
   - memory_vector
   - memory_rec_sum
+# categories must be non-empty and disjoint from excluded; summaries parse
+# BFCL score JSONL headers ({accuracy, correct_count, total_count}) and ignore
+# failure rows for accuracy.  Raw-only accuracy is reported; weighted Overall
+# is never computed.
 excluded:
   - web_search
   - format_sensitivity
