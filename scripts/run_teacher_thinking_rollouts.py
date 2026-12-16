@@ -52,6 +52,7 @@ from gate5b.awm_prompt import (  # noqa: E402
     tool_schema_fingerprint,
 )
 from gate5b.telemetry import collect_git_provenance  # noqa: E402
+from gate5b.tool_env import truncate_obs_text  # noqa: E402
 
 THINKING_STRIP_RULE = (
     "prompt_ends_with_<think>\\n; reject finish_reason==length; "
@@ -398,7 +399,7 @@ async def run_one_rollout(
                     break
                 if tdata.get("had_hallucinated_tool"):
                     had_halluc = True
-                obs_text = str(tdata.get("obs_text") or "")[:1200]
+                obs_text = truncate_obs_text(str(tdata.get("obs_text") or ""), 1200)
                 messages.append({"role": "tool", "tool_call_id": f"call_{turn_idx}", "content": obs_text})
 
                 cand_student_prompt = _render_student(messages, tools, add_gen=True)
@@ -508,6 +509,38 @@ def _dist(vals: list[int]) -> dict[str, Any]:
     }
 
 
+def _load_and_clean_existing_rollouts(rollouts_path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Load resumable rows, retiring infra rows and superseded duplicates.
+
+    Retried infra rows remain in a sidecar archive instead of the live JSONL so
+    ``merge_pool_outcomes.py`` still sees exactly one row per (prompt_id, run_idx).
+    """
+    if not rollouts_path.exists():
+        return [], 0
+    raw_lines = [ln for ln in rollouts_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    order: list[tuple[str, int]] = []
+    for ln in raw_lines:
+        r = json.loads(ln)
+        if r.get("is_infra_5xx", False):
+            continue
+        key = (str(r["prompt_id"]), int(r["run_idx"]))
+        if key not in by_key:
+            order.append(key)
+        by_key[key] = r
+    clean_rows = [by_key[k] for k in order]
+    total_removed = len(raw_lines) - len(clean_rows)
+    if total_removed > 0:
+        archive_path = rollouts_path.with_name(rollouts_path.stem + "_superseded.jsonl")
+        with archive_path.open("a", encoding="utf-8") as af:
+            for ln in raw_lines:
+                af.write(ln + "\n")
+        with rollouts_path.open("w", encoding="utf-8", newline="\n") as f:
+            for r in clean_rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return clean_rows, total_removed
+
+
 async def main_async(args: argparse.Namespace) -> None:
     cand_path = Path(args.candidates).resolve()
     cands = [json.loads(ln) for ln in cand_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -564,13 +597,11 @@ async def main_async(args: argparse.Namespace) -> None:
     done_keys: set[tuple[str, int]] = set()
     all_rows: list[dict[str, Any]] = []
     arm0_count = 0
+    retired_superseded_rows = 0
     if rollouts_path.exists():
-        for ln in rollouts_path.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            r = json.loads(ln)
-            if not r.get("is_infra_5xx", False):
-                done_keys.add((r["prompt_id"], int(r["run_idx"])))
+        existing_rows, retired_superseded_rows = _load_and_clean_existing_rollouts(rollouts_path)
+        for r in existing_rows:
+            done_keys.add((r["prompt_id"], int(r["run_idx"])))
             all_rows.append(r)
     if arm0_path.exists():
         arm0_count = sum(1 for ln in arm0_path.read_text(encoding="utf-8").splitlines() if ln.strip())
@@ -646,6 +677,7 @@ async def main_async(args: argparse.Namespace) -> None:
     manifest["tasks_solved"] = sum(1 for rs in by_pid.values() if any(r.get("r_task", -1.0) > 0 for r in rs))
     manifest["task_solve_rate"] = round(manifest["tasks_solved"] / max(len(by_pid), 1), 4)
     manifest["arm0_verified_rows"] = arm0_count
+    manifest["retired_superseded_rows"] = int(retired_superseded_rows)
     manifest["n_infra_errors"] = sum(1 for r in all_rows if r.get("is_infra_5xx"))
     manifest["n_protocol_errors"] = sum(1 for r in all_rows if r.get("protocol_error"))
     manifest["n_budget_truncated"] = sum(1 for r in all_rows if r.get("budget_truncated"))

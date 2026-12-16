@@ -46,6 +46,7 @@ from gate5b.awm_prompt import (  # noqa: E402
 )
 from gate5b.gvpo_taca import score_boundary_refusal  # noqa: E402
 from gate5b.telemetry import collect_git_provenance  # noqa: E402
+from gate5b.tool_env import truncate_obs_text  # noqa: E402
 
 
 def _sha256_file(path: Path) -> str:
@@ -296,7 +297,7 @@ async def run_one_rollout(
                     had_halluc = True
                 if tdata.get("ever_mutated_db"):
                     ever_mutated = True
-                obs_text = str(tdata.get("obs_text") or "")[:1200]
+                obs_text = truncate_obs_text(str(tdata.get("obs_text") or ""), 1200)
                 messages.append({"role": "tool", "tool_call_id": f"call_{turn_idx}", "content": obs_text})
 
                 cand_prompt = _render(messages, tools)
@@ -400,6 +401,38 @@ async def run_one_rollout(
         ), arm0_row
 
 
+def _load_and_clean_existing_rollouts(rollouts_path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Load resumable rows, retiring infra rows and superseded duplicates.
+
+    Retried infra rows remain in a sidecar archive instead of the live JSONL so
+    ``merge_pool_outcomes.py`` still sees exactly one row per (prompt_id, run_idx).
+    """
+    if not rollouts_path.exists():
+        return [], 0
+    raw_lines = [ln for ln in rollouts_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    order: list[tuple[str, int]] = []
+    for ln in raw_lines:
+        r = json.loads(ln)
+        if r.get("is_infra_5xx", False):
+            continue
+        key = (str(r["prompt_id"]), int(r["run_idx"]))
+        if key not in by_key:
+            order.append(key)
+        by_key[key] = r
+    clean_rows = [by_key[k] for k in order]
+    total_removed = len(raw_lines) - len(clean_rows)
+    if total_removed > 0:
+        archive_path = rollouts_path.with_name(rollouts_path.stem + "_superseded.jsonl")
+        with archive_path.open("a", encoding="utf-8") as af:
+            for ln in raw_lines:
+                af.write(ln + "\n")
+        with rollouts_path.open("w", encoding="utf-8", newline="\n") as f:
+            for r in clean_rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return clean_rows, total_removed
+
+
 async def main_async(args: argparse.Namespace) -> None:
     cand_path = Path(args.candidates).resolve()
     cands_raw = [json.loads(ln) for ln in cand_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -450,13 +483,11 @@ async def main_async(args: argparse.Namespace) -> None:
     done_keys: set[tuple[str, int]] = set()
     by_pid: dict[str, list[dict[str, Any]]] = defaultdict(list)
     arm0_count = 0
+    retired_superseded_rows = 0
     if rollouts_path.exists():
-        for ln in rollouts_path.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            r = json.loads(ln)
-            if not r.get("is_infra_5xx", False):
-                done_keys.add((r["prompt_id"], int(r["run_idx"])))
+        existing_rows, retired_superseded_rows = _load_and_clean_existing_rollouts(rollouts_path)
+        for r in existing_rows:
+            done_keys.add((r["prompt_id"], int(r["run_idx"])))
             by_pid[r["prompt_id"]].append(r)
     if arm0_path.exists():
         arm0_count = sum(1 for ln in arm0_path.read_text(encoding="utf-8").splitlines() if ln.strip())
@@ -518,6 +549,7 @@ async def main_async(args: argparse.Namespace) -> None:
     manifest["finished_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     manifest["total_rollouts"] = completed_rollouts
     manifest["arm0_verified_rows"] = arm0_count
+    manifest["retired_superseded_rows"] = int(retired_superseded_rows)
     manifest["rollouts_sha256"] = _sha256_file(rollouts_path)
     manifest["arm0_candidates_sha256"] = _sha256_file(arm0_path)
     (out_dir / "screening_run_manifest.json").write_text(

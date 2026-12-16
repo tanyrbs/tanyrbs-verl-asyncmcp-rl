@@ -24,8 +24,8 @@ Assistant-only fail-closed contract (``assistant_only_loss=True``):
   ``no_assistant_labels``. A sample truncated before or inside any assistant
   span is always ``assistant_span_truncated`` (never ``no_assistant_labels``),
   even if no assistant token remains.
-- Labels are assigned only to tokens overlapping assistant span text; tokens
-  outside spans must remain -100. A post-label invariant failure is a
+- Labels are assigned to assistant body tokens and their trailing <|im_end|>
+  marker token(s); tokens outside assistant spans must remain -100. A post-label invariant failure is a
   whole-batch ``Arm0SftError`` (not a sample skip), because it indicates a
   labeling/tokenizer contract bug.
 Explicit ``assistant_only_loss=False`` retains the full-sequence behavior.
@@ -102,10 +102,17 @@ def _load_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _assistant_char_spans(rendered: str) -> list[tuple[int, int]]:
+def _assistant_char_spans(rendered: str) -> list[dict[str, tuple[int, int] | None]]:
+    """Return assistant body spans plus matching ``<|im_end|>`` marker spans.
+
+    ``body`` excludes the role prefix (``<|im_start|>assistant\n``) and the
+    trailing ``<|im_end|>`` marker so body truncation checks never depend on
+    whether a fast tokenizer reports accurate offsets for added special tokens.
+    ``marker`` is the exact ``<|im_end|>`` character interval when present.
+    """
     marker = "<|im_start|>assistant\n"
     end_marker = "<|im_end|>"
-    spans: list[tuple[int, int]] = []
+    spans: list[dict[str, tuple[int, int] | None]] = []
     start = 0
     while True:
         pos = rendered.find(marker, start)
@@ -114,13 +121,36 @@ def _assistant_char_spans(rendered: str) -> list[tuple[int, int]]:
         body_start = pos + len(marker)
         end = rendered.find(end_marker, body_start)
         if end >= 0:
-            span_end = end + len(end_marker)
+            body_end = end
+            marker_span: tuple[int, int] | None = (end, end + len(end_marker))
+            next_start = end + len(end_marker)
         else:
-            span_end = len(rendered)
-        if span_end > body_start:
-            spans.append((body_start, span_end))
-        start = max(span_end, body_start + 1)
+            body_end = len(rendered)
+            marker_span = None
+            next_start = body_end
+        if body_end > body_start or marker_span is not None:
+            spans.append({"body": (body_start, body_end), "marker": marker_span})
+        start = max(next_start, body_start + 1)
     return spans
+
+
+def _resolve_marker_token_ids(tokenizer: Any, token: str) -> set[int]:
+    """Resolve the single special-token id for ``token`` when available."""
+    ids: set[int] = set()
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    try:
+        raw = tokenizer.convert_tokens_to_ids(token)
+        if isinstance(raw, int) and raw >= 0 and raw != unk_id:
+            ids.add(int(raw))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        encoded = tokenizer.encode(token, add_special_tokens=False)
+        if len(encoded) == 1 and int(encoded[0]) != unk_id:
+            ids.add(int(encoded[0]))
+    except Exception:  # noqa: BLE001
+        pass
+    return ids
 
 
 def _encode_row(
@@ -229,32 +259,61 @@ def _encode_row(
             f"{GLOBAL_OFFSET_CONTRACT_REASON}: tokenizer returned no non-empty character offsets"
         )
     max_retained_end = max(tok_end for _, tok_end in nonempty_offsets)
+    marker_token_ids = _resolve_marker_token_ids(tokenizer, "<|im_end|>")
 
-    # Truncation has priority over missing labels: any assistant span not fully
+    # Truncation has priority over missing labels: any assistant body not fully
     # covered by the retained token prefix is assistant_span_truncated.
-    for span_start, span_end in spans:
+    for span in spans:
+        body_span = span["body"]
+        assert body_span is not None
+        span_start, span_end = body_span
         if span_end > max_retained_end:
             residual = rendered[max_retained_end:span_end]
             if residual.strip():
                 raise _RowSkipped("assistant_span_truncated")
 
     token_in_span = [False] * len(input_ids)
-    for i, (tok_start, tok_end) in enumerate(offsets):
-        if tok_end <= tok_start:
-            continue
-        if any(tok_end > span_start and tok_start < span_end for span_start, span_end in spans):
-            token_in_span[i] = True
-            labels[i] = input_ids[i]
 
-    for span_start, span_end in spans:
-        span_has_label = any(
-            token_in_span[i]
-            and tok_end > span_start
-            and tok_start < span_end
-            for i, (tok_start, tok_end) in enumerate(offsets)
-        )
-        if not span_has_label:
+    def _mark_token(token_idx: int) -> None:
+        token_in_span[token_idx] = True
+        labels[token_idx] = input_ids[token_idx]
+
+    for span in spans:
+        body_span = span["body"]
+        marker_span = span["marker"]
+        assert body_span is not None
+        body_start, body_end = body_span
+        body_indices: list[int] = []
+        for i, (tok_start, tok_end) in enumerate(offsets):
+            if tok_end <= tok_start:
+                continue
+            if tok_end > body_start and tok_start < body_end:
+                body_indices.append(i)
+                _mark_token(i)
+        if body_end > body_start and not body_indices:
             raise _RowSkipped("no_assistant_labels")
+
+        marker_labeled = False
+        if marker_span is not None:
+            marker_start, marker_end = marker_span
+            for i, (tok_start, tok_end) in enumerate(offsets):
+                if tok_end <= tok_start:
+                    continue
+                if tok_end > marker_start and tok_start < marker_end:
+                    _mark_token(i)
+                    marker_labeled = True
+            if not marker_labeled and body_indices:
+                # Special tokens may carry (0, 0) offsets in some fast
+                # tokenizers; ``<|im_end|>`` is the next token after the body.
+                search_from = max(body_indices) + 1
+                for j in range(search_from, len(input_ids)):
+                    if int(input_ids[j]) in marker_token_ids:
+                        _mark_token(j)
+                        marker_labeled = True
+                        break
+            if not marker_labeled:
+                raise _RowSkipped("assistant_span_truncated")
+
     if not any(token_in_span):
         raise _RowSkipped("no_assistant_labels")
 

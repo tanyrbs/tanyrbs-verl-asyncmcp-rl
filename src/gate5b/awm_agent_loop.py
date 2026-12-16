@@ -62,7 +62,7 @@ from .awm_prompt import (
 from .env_adapter import AWMEnvClient
 from .gvpo_taca import ToolCallRecord, TurnSpan, trajectory_to_dict
 from .p0_contracts import ERROR_CLASSIFIER_VERSION
-from .tool_env import ensure_async_tool_env
+from .tool_env import ensure_async_tool_env, truncate_obs_text
 
 logger = logging.getLogger(__name__)
 
@@ -1626,9 +1626,9 @@ class AWMMCPAgentLoop(_Base):
                             if call_res.get("is_infra_5xx"):
                                 infra_flag = True
                             obs_content = str(call_res.get("obs_text", ""))
-                            if self.max_tool_response_length > 0 and len(obs_content) > self.max_tool_response_length:
-                                obs_content = (
-                                    obs_content[: self.max_tool_response_length] + "... [truncated]"
+                            if self.max_tool_response_length > 0:
+                                obs_content = truncate_obs_text(
+                                    obs_content, int(self.max_tool_response_length)
                                 )
                             # Native Qwen3/Hermes protocol: tool observations stay
                             # role="tool" with raw content; the official chat template

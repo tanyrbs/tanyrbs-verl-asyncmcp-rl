@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .gvpo_taca import TrajectoryRecord
+from .tool_env import truncate_obs_text
 from .p0_contracts import (
     ShmLeakError,
     get_shm_root,
@@ -904,8 +905,11 @@ class AWMEnvClient:
                 status_int = 400
             else:
                 status_int = 200
+            obs_text_local = json.dumps(dump.get("result", dump), ensure_ascii=False, default=str)
+            if self.max_obs_chars > 0:
+                obs_text_local = truncate_obs_text(obs_text_local, self.max_obs_chars)
             return {
-                "obs_text": json.dumps(dump.get("result", dump), ensure_ascii=False, default=str)[: self.max_obs_chars],
+                "obs_text": obs_text_local,
                 "record": {
                     "turn_idx": int(payload.get("turn_idx", 0)),
                     "tool_name": str(payload.get("tool_name")),
@@ -1506,8 +1510,8 @@ class AWMEnvClient:
         if obs_text is None:
             obs_text = json.dumps(resp.get("obs", resp), ensure_ascii=False, default=str)
         obs_text = str(obs_text)
-        if self.max_obs_chars > 0 and len(obs_text) > self.max_obs_chars:
-            obs_text = obs_text[: self.max_obs_chars] + "... [truncated]"
+        if self.max_obs_chars > 0:
+            obs_text = truncate_obs_text(obs_text, self.max_obs_chars)
         return {
             "obs_text": obs_text,
             "record": record,
