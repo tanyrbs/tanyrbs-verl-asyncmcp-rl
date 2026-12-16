@@ -91,18 +91,38 @@ python scripts/eval_base_bfcl.py --config configs/eval/bfcl_v4.yaml --run-idx 1
 
 常用环境变量：`VERL_DIR` / `GATE5B_VERL_DIR`、`GATE5B_MODEL_PATH`、`GATE5B_SHM_DIR`（默认 `/dev/shm`）、`GATE5B_AWM_SERVER_URL`（服务端与客户端默认端口均已统一为 `18900`，仍建议显式导出 `http://127.0.0.1:18900`）、`GATE5B_EVIDENCE_DIR`、`OPENENV_DIR`、`AWM_DATA_DIR`、`WORK_ROOT`。
 
-## Google Drive 上传 / 下载
+## Google Drive 资产登记与上传 / 下载
 
-约定根目录：**`/content/drive/MyDrive/AsyncMCP-RL/`**（Colab 挂载路径）。已持久化资产：
+约定根目录：**`/content/drive/MyDrive/AsyncMCP-RL/`**（Colab 挂载路径；Windows 本地可用 `orca drive` 直接检索与读取）。当前已核验持久化资产：
 
 ```text
 MyDrive/AsyncMCP-RL/
-├── awm_data/                      # 原始 AWM-1K *.jsonl (~429 MiB)
-├── artifacts/                     # awm_clean_1000.json、awm_unseen_250.csv、awm_train_candidates.csv、awm_unseen_audit.json
-├── hf_cache/Qwen3-4B-Instruct-2507/   # base 模型权重 (~7.6 GiB)
-├── repos/                         # OpenEnv.tar.gz、verl_src.tar.gz（历史快照；新流程优先 GitHub）
-└── audit_logs/                    # 评测/审计日志；建议把 runs/<run_id>/ 证据也归档到 runs/<run_id>/
+├── hf_cache/Qwen3-4B-Instruct-2507/   # Base 模型权重 (~7.6 GiB)
+├── awm_data/                          # 原始 AWM-1K *.jsonl (~429 MiB)
+├── artifacts/                         # awm_clean_100.json、awm_clean_1000.json、awm_train_candidates.csv、awm_unseen_250.csv、awm_unseen_audit.json
+├── baseline_eval_base_w0/2026-12-15_0050/   # 真实 Base W0 基线归档（均通过 MANIFEST.sha256 精确核验）
+│   ├── MANIFEST.sha256                      # 全量文件 SHA256 清单
+│   ├── awm_runs/base_avg4/                  # AWM-Unseen-250 Base Avg@4=21.60% [16.21%, 27.35%]（历史 max_turns=6 口径；summary.json SHA e8edda21...）
+│   ├── bfcl_runs/run1/                      # BFCL v4 Path B Run 1 20类 raw=66.55%（summary_scores.json SHA a16515ac...；false_refusal.json SHA 4b272ec8...）
+│   ├── local_evidence_extra/                # multi_turn long_context / miss_func / miss_param 压缩结果与得分
+│   └── artifacts/ & logs/                   # awm_unseen_250.csv (546c4634...)、bfcl_run1.sh、历史 eval 脚本与日志
+├── runs/                              # Colab 1×L4 实证实验归档（v2 主线）
+│   ├── step0_probe/                         # Step 0 探针 P1–P4（summary.json SHA 2e59147f...）
+│   ├── gpu_sync_1step_fsdp2/                # 全量 4B Sync 1-step（manifest.json SHA 79872bef...）
+│   ├── gpu_async_2step_fsdp2/               # 全量 4B colocate_async 2-step（manifest.json SHA b66057da...）
+│   └── pilot_20step_n8_fsdp2/               # Stage 2 20-step n=8 Pilot（pilot_summary.json SHA 20954d1c...）
+├── audit_logs/                        # 历史 BFCL / vLLM 审计日志
+├── repos/                             # OpenEnv.tar.gz、verl_src.tar.gz（历史快照；新流程优先 GitHub）
+└── colab_validation/ envs/ local_to_colab/ scripts/ wheelhouse/   # 历史 Colab 辅助目录
 ```
+
+| Drive 资产 | 关键文件与 SHA256 | 核验状态 / 备注 |
+| :--- | :--- | :--- |
+| **Base W0 BFCL v4 Path B (Run 1)** | `baseline_eval_base_w0/2026-12-15_0050/bfcl_runs/run1/summary_scores.json` (`a16515ac48421f986044d9c046b1ab395e9e07bb21fea6c13aa7636bc1d9ea9c`)；`false_refusal.json` (`4b272ec83a695cd30ba030b9ad01febe845d0d339b28ff19621b9af586c89576`) | 20 类 4,906 题 raw `66.55%`（Non-Live `89.50%` / Live `78.32%` / Hallucination `82.83%` / Multi-Turn `21.75%` / Memory `18.06%`）；可直接复用 |
+| **Base W0 AWM-Unseen-250 (历史 6-turn)** | `baseline_eval_base_w0/2026-12-15_0050/awm_runs/base_avg4/summary.json` (`e8edda215d878f36b2ec89a3de05462b97f7a59a696c18155ad28871ab4a0e8b`)；`manifest.json` (`f71ccbb9278fd30dde874d83a7b60f3fb6f89b2fda1361fe12f9953652d53226`) | `Avg@4=21.60%` `[16.21%, 27.35%]`、`infra=0`；历史 `max_turns=6` 口径，横向对比新 `max_turns=20` 臂前在 A100 补跑新版 Base |
+| **Step 0 探针 (P1–P4)** | `runs/step0_probe/summary.json` (`2e59147fc5be0b7bc9bbcb443b0e795983bbe06fe8f312912d63eb065998a9d5`) | 真实 `OpenEnv@be4c714` + `Qwen3-4B-Instruct-2507` tokenizer 全通 |
+| **GPU Sync 1-step & Async 2-step** | `runs/gpu_sync_1step_fsdp2/manifest.json` (`79872bef...`)；`runs/gpu_async_2step_fsdp2/manifest.json` (`b66057da...`) | `1×L4` 全量 4B FSDP2 `bf16 + offload_policy=true` 闭环零 OOM |
+| **Stage 2 20-step `n=8` Pilot** | `runs/pilot_20step_n8_fsdp2/pilot_summary.json` (`20954d1cbf7a50052d5bdd800138ab2954683dd4f49ab1c5eac7a5c32960bba8`) | 40 组 / 326 轨迹，GVPO-TACA 有效组 `4.5×`，GiGPO 锚点率 `0.0%` 归档 |
 
 ### Colab：挂载、下载、上传
 ```python

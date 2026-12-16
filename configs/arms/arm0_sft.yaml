@@ -9,7 +9,7 @@ lora_alpha: 32
 merge_on_export: true
 seed: 2026
 num_train_epochs: 1.2
-max_seq_len: 8192
+max_seq_len: 16384
 
 trainer:
   output_dir: runs/arm0_sft/model

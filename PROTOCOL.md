@@ -13,6 +13,7 @@
 
 ## 默认方案（可按 Step 0 / Pilot 实测灵活调整）
 - **模型起点与 LoRA**：默认 `Qwen3-4B-Instruct-2507`，All-Linear LoRA `r=32 / alpha=32 / merge=true`（合并导出并校验 `lora_alpha==32`）。在 `1×L4 (23 GiB)` 等单卡显存受限环境下，**已实证**使用 `strategy=fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65` 可保留 `lora.merge=true` 与全量 4B 零 OOM 运行 Sync 1-step 与 Async 2-step（见 `DEC-015`）；多卡或特殊调试仍允许通过 config/CLI 调整并在 manifest 如实记录。
+- **长程多轮预算（已对齐 `DEC-018`）**：面向 `AWM-Unseen`、`BFCL v4 Multi-Turn`（`MAXIMUM_STEP_LIMIT=20`）与 `tau2-bench`（30 步双控）等 OOD 多轮泛化，统一默认 **`max_assistant_turns = 20`**、`data.max_prompt_length = 8192`、`data.max_response_length = 8192`（含 tool obs，适配 `max_model_len = 16384`；A100 80GB 可通过 CLI 放宽至 `max_response_length = 16384` + `max_model_len = 24576`，A100 40GB 可摸底 `12288`），保持 `max_tokens_per_turn = 512`、`max_tool_response_length = 1200` 字符与 `loss_scale_factor = 512`；训练与 `configs/eval/awm_unseen.yaml` 同步锁定一致。
 - **实验推进与 Arm 矩阵**（不强制固定顺序或一次性跑满，按实测信息量与预算取舍）：
   - **Arm 0（SFT 起点）**：RFT/STaR 风格（base rollout 训练子集 → 官方 verifier 筛选 `r_task>0` 且 verified 元数据齐全 → 去重/拒绝幻觉工具 → Hermes/Qwen3 SFT JSONL）；**Arm 0-RL** 为从 Base W0 起步的 Zero-SFT 路径，可直接用于早期 1-step、pilot 或对比。
   - **Arm 2b（旗舰，RSC+TIS）**：verl 原生 `reinforce` + token rollout IS（threshold 2.0，不归一）+ `score_centering=true`；KL hook 注入 support-aligned reverse KL `D_KL(p^S||q) + 0.5*(-log p_theta(S))`，默认 `beta=0.01`，`fp32 logsumexp`。
@@ -28,4 +29,5 @@
 
 ## 评测口径
 - **AWM-Unseen**：task-weighted `Avg@4 = sum(r_task)/sum(rows)`（注意当前 eval `r_task` 为 `0/1` 二值，与训练 `±1/+0.5` 刻度不同，勿混用），80-env cluster ratio bootstrap（`B=10,000`）；配对比较用 paired cluster ratio bootstrap；筛选可 1 次固定种子，finalist 3 次均值确认。
-- **BFCL v4 Path B**：离线 20 类（`QwenFCHandler`，`/v1/completions`，无 `--tool-call-parser`，`max-model-len>=32K`）：报告每类 raw accuracy，不冒充官方 weighted Overall（Agentic 40% + Multi-Turn 30% + Live 10% + Non-Live 10% + Hallucination 10%；不含 Web Search / format sensitivity）。
+- **BFCL v4 Path B**：离线 20 类（`QwenFCHandler`，`/v1/completions`，无 `--tool-call-parser`，`max-model-len>=32K`）：报告每类 raw accuracy，不冒充官方 weighted Overall（Agentic 40% + Multi-Turn 30% + Live 10% + Non-Live 10% + Hallucination 10%；不含 Web Search / format sensitivity）；重点盯防 `multi_turn_800` 正迁移及 `parallel` / `parallel_multiple` 防退化（因训练端 `max_parallel_calls=1`）。
+- **$\tau^2$-bench（下游 OOD 泛化评测）**：在完成核心 AWM-Unseen 与 BFCL 对比后，对 finalist 增测 $\tau^2$-bench（retail / airline / telecom 多轮有状态对话），检验跨环境长程工具调用与边界澄清迁移能力。

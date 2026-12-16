@@ -48,33 +48,38 @@
 - **Drive 已有真实 Base W0 基线评测（已通过 `orca drive` 核验 `MANIFEST.sha256` 精确匹配）**：
   - 归档目录：`MyDrive/AsyncMCP-RL/baseline_eval_base_w0/2026-12-15_0050/`（`awm_unseen_250.csv` SHA256 `546c4634...` 精确匹配冻结集）。
   - **BFCL v4 Path B（Run 1，20 类离线，共 4,906 题）**：`bfcl_runs/run1/summary_scores.json`（SHA256 `a16515ac48421f986044d9c046b1ab395e9e07bb21fea6c13aa7636bc1d9ea9c`）、`false_refusal.json`（SHA256 `4b272ec83a695cd30ba030b9ad01febe845d0d339b28ff19621b9af586c89576`）。Raw accuracy（非官方 weighted Overall）：20 类总计 `66.55% (3265/4906)`；Non-Live `89.50%`、Live `78.32%`、Hallucination `82.83%`、Multi-Turn `21.75% (174/800)`、Memory `18.06% (84/465)`；可直接复用作为 Base W0 BFCL 基线。
-  - **AWM-Unseen-250（Base W0，`Avg@4`，1,000 轨迹，`n_infra_errors=0`, `dev_shm_leak=0`）**：`awm_runs/base_avg4/summary.json`（SHA256 `e8edda215d878f36b2ec89a3de05462b97f7a59a696c18155ad28871ab4a0e8b`）、`manifest.json`（SHA256 `f71ccbb9278fd30dde874d83a7b60f3fb6f89b2fda1361fe12f9953652d53226`）。Task-weighted `Avg@4 = 21.60%`（95% cluster-ratio bootstrap CI `[16.21%, 27.35%]`，每种子 `21.6% / 20.0% / 21.6% / 23.2%`）。**口径注记**：该历史基线使用 `max_turns=6` 与旧版 `eval_base_awm_unseen.py`（SHA `a6d69a4d...`）；按 `PROTOCOL.md` 公平对比硬底线，正式横向对比 `max_turns=8` 新脚本时需在 A100 上用当前脚本补跑一次 `max_turns=8` Base（约 10–15 分钟）以做严格配对 bootstrap。
+  - **AWM-Unseen-250（Base W0，`Avg@4`，1,000 轨迹，`n_infra_errors=0`, `dev_shm_leak=0`）**：`awm_runs/base_avg4/summary.json`（SHA256 `e8edda215d878f36b2ec89a3de05462b97f7a59a696c18155ad28871ab4a0e8b`）、`manifest.json`（SHA256 `f71ccbb9278fd30dde874d83a7b60f3fb6f89b2fda1361fe12f9953652d53226`）。Task-weighted `Avg@4 = 21.60%`（95% cluster-ratio bootstrap CI `[16.21%, 27.35%]`，每种子 `21.6% / 20.0% / 21.6% / 23.2%`）。**口径注记**：该历史基线使用 `max_turns=6` 与旧版 `eval_base_awm_unseen.py`（SHA `a6d69a4d...`）；按 `PROTOCOL.md` 公平对比硬底线与 `DEC-018`，正式横向对比 `max_turns=20` 新脚本时需在 A100 上用当前脚本补跑一次 `max_turns=20` Base（约 10–15 分钟）以做严格配对 bootstrap。
 
 ### 1.3 尚未验证（禁止提前宣称）
-- 完整 `pool_prod_2000` 真实 rollout screening 构建；
-- Arm 0 SFT 实际训练与 merged checkpoint（`lora_alpha==32`）验证；
-- 80-step 正式 RL 训练与核心消融（`gvpo_taca` vs `group_centered`、`turn_metric`、`b_max=0.20`、`Arm 1/2a/2b/0-RL`）及 `max_turns=8` 当前脚本口径下的配对 `AWM-Unseen-250` / `BFCL` 对比；
-- `4×RTX 4090` 或 `1×A100` 吞吐/扩展实测。
+- 完整 `pool_prod_2000` 真实 rollout screening 构建（`max_turns=20` 新口径）；
+- Arm 0 SFT 实际训练（`max_seq_len=16384`）与 merged checkpoint（`lora_alpha==32`）验证；
+- 80-step 正式 RL 训练与核心消融（`gvpo_taca` vs `group_centered`、`turn_metric`、`b_max=0.20`、`Arm 1/2a/2b/0-RL`）及 `max_turns=20` 当前脚本口径下的配对 `AWM-Unseen-250` / `BFCL` / `tau2-bench` 对比；
+- `1×A100 (40GB/80GB)` 或 `4×RTX 4090` 吞吐/长窗（`8192–16384`）实测。
 
 ---
 
-## 2. 接下来推进路线（已按 Step 0 / 1-step / 2-step / 20-step Pilot 实证更新）
+## 2. 接下来推进路线（已按 Step 0 / 1-step / 2-step / 20-step Pilot + `DEC-018` 更新）
 
-> 所有实验目录写到 `runs/<run_id>/` 并定期 `rsync` 回 Google Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/`（`README.md` 有完整挂载/拷贝命令）。
+> 所有实验目录写到 `runs/<run_id>/` 并定期 `rsync` 回 Google Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/`（完整 Drive 资产登记与挂载命令见 [README.md](README.md)）。
 
 ### 阶段 0、阶段 1 & 阶段 2（已完成 ✅）
-- Step 0 探针（P1–P4）、Colab `1×L4` 全量 4B Sync 1-step / Async 2-step 与 Stage 2 20-step `n=8` Pilot 已全部通过并归档至 Drive。
+- Step 0 探针（P1–P4）、Colab `1×L4` 全量 4B Sync 1-step / Async 2-step 与 Stage 2 20-step `n=8` Pilot 已全部通过并归档至 Drive；Drive 已有 Base W0 BFCL/AWM 基线已核验登记（`DEC-017`）。
 - **已拍板的实证工程/超参结论**：
-  - `1×L4` 显存配方：`strategy=fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65`（全量 4B + `lora.merge=true` 零 OOM）。
-  - 长度预算：维持 `max_response_length=2048`（截断率 `5.52% < 10%`）与 `max_tool_response_length=1200`。
+  - `1×L4` 显存配方：`strategy=fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65`（全量 4B + `lora.merge=true` 零 OOM）；正式训练切换 **Colab `1×A100 (40GB/80GB)`** 直击 `update_actor` offload 瓶颈。
+  - **长程多轮预算（`DEC-018`，面向 BFCL Multi-Turn & $\tau^2$-bench）**：默认配置已统一升级为 **`max_assistant_turns=20`** + **`max_response_length=8192`**（含 obs；A100 80GB 实测可放宽至 `16384` + `max_model_len=24576`，A100 40GB 可测 `12288` + `20480`），`awm_unseen.yaml` 同步 `max_turns=20 / max_response_tokens=8192`，`arm0_sft.yaml` 同步 `max_seq_len=16384`；保持 `max_tokens_per_turn=512`、`max_tool_response_length=1200` 字符与 `loss_scale_factor=512`。
   - 环境服务：维持单进程 `awm_env_server.py` + `--session-ttl-sec 600` + `SIGTERM`（`queue_wait_ms` p95 `0.021ms`，零 5xx），不做多进程分片。
   - 信用分配：**否决 GiGPO**（`nontrivial_anchor_rate=0.0%`），坚持 **GVPO-TACA** 主线（`0/8` 组恢复 `46.7%`，有效组 `4.5×`）。
   - 数据池与组过滤：未筛选 Track A `0/8` 高达 `82.9%`，正式 80-step 必须先做 screening 构建 `pool_prod_2000` 并对比 `filter_groups.metric=turn_metric`。
 
-### 阶段 3：正式实验与评测收口（按预算与 Pilot 结果自由排优先级）
-- **推荐优先消融**（信息量最高）：`Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，以及 `b_max=0.20` 单变量消融（及必要时的 `filter_groups.metric=turn_metric`）。
-- **随后按剩余预算补齐**：完整 `pool_prod_2000` 构建、Base AWM-Unseen & BFCL 基线、Arm 0 SFT（验证 merged `lora_alpha==32`）、Arm 1 (`ppo_clip`)、Arm 2a (`sfc_kl`)、Arm 0-RL（Zero-SFT）。
-- **收口**：将所有真实 `runs/<run_id>/manifest.json` 路径、SHA256、指标与结论同步到 `DECISIONS.md` 与 `HANDOFF.md`。
+### 阶段 3：Colab A100 正式实验与评测收口（按顺序连续推进）
+1. **A100 摸底与 `max_turns=20` 公平 Base 复测**：校验 A100 40GB/80GB 规格，2 步摸底最优 `max_response_length`（`8192 / 12288 / 16384`）与是否可关 `offload_policy`；顺手 ~10 分钟跑一次新版 `eval_base_awm_unseen.py`（`max_turns=20`）锁定严格配对基线（BFCL Base 直接复用 Drive Run 1 `66.55%`）。
+2. **构建 `pool_prod_2000.jsonl`（同时产出 Arm 0 SFT 轨迹）**：高并发真实 `OpenEnv@be4c714` screening（`K=4`, `max_turns=20`），过滤 `0/4` 与 `4/4` 导出零重叠 + 15–18% boundary 的 `runs/pool_prod_2000.jsonl` 并备份 Drive；Track-A verified 成功轨迹直接送入 `export_arm0_messages.py` → `build_arm0_sft_dataset.py`。
+3. **Arm 0 SFT 闭环**：跑 `train_arm0_sft.py`（`max_seq_len=16384`）产出 `runs/arm0_sft/model/merged`（核验 `lora_alpha==32`）并测 `AWM-Unseen-250` 验证相对 Base 增益。
+4. **80-step 核心消融与主矩阵**（每臂完结即备份 Drive 并测 `AWM-Unseen-250` + `BFCL` 防遗忘，重点盯 `multi_turn_800` 与 `parallel`/`parallel_multiple`）：
+   - 第一优先级：`Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`；
+   - 第二优先级：`filter_groups.metric=turn_metric` 与 `b_max=0.20` 单变量消融；
+   - 第三优先级：`Arm 1 (ppo_clip)`、`Arm 2a (sfc_kl)`、`Arm 0-RL`；
+   - Finalist 收口：80-env paired cluster ratio bootstrap、BFCL 3 次均值、以及 **$\tau^2$-bench** OOD 泛化评测。
 
 ---
 

@@ -107,7 +107,7 @@ actor_rollout_ref:
     multi_turn:
       enable: true
       format: hermes
-      max_assistant_turns: 8
+      max_assistant_turns: 20
       max_parallel_calls: 1
       max_tool_response_length: 1200
     agent:
@@ -123,8 +123,11 @@ data:
   val_batch_size: null
   # Prompt length covers the real AWM prompt distribution (baseline p50=4497,
   # max=7093); never fail-close normal tasks on an arbitrary 3840 cap.
+  # Response length (includes tool observations) aligns 8192+8192=16384 with
+  # max_model_len for 20-turn tool RL (override to 16384 + max_model_len=24576
+  # on A100 80GB).
   max_prompt_length: 8192
-  max_response_length: 2048
+  max_response_length: 8192
   shuffle: true
   dataloader_num_workers: 0
   return_raw_chat: true
