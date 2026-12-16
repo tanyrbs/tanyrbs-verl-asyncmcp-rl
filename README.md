@@ -1,6 +1,6 @@
 # AsyncMCP-RL-v2
 
-> **当前状态（2026-12-16，代码提交 `c16020d` 已推 `origin/main`）**：核心代码（M7b/M8/M9b/M10 + 最小 M11 GVPO-TACA 主控与 Day-1 安全默认 + 最小 M12 异步 `ToolEnv`/无锁 reset/agent loop 集成）已落地并通过本地 CPU/mock 联调；**尚未运行真实 GPU / OpenEnv**。下一步按 [HANDOFF.md](HANDOFF.md) 执行：**Step 0 实测探针 → GPU 1-step & 2-step async → 20–30 step pilot → 正式实验**（已移除硬性路线锁，按实测推进）。
+> **当前状态（2026-12-16，代码提交 `ddb1d12` 已推 `origin/main`）**：已完成 Colab `1×L4` 真实环境 **Step 0 探针（P1–P4）**、全量 `Qwen3-4B-Instruct-2507` **GPU Sync 1-step**（`runs/gpu_sync_1step_fsdp2`）与 **`colocate_async` 2-step**（`runs/gpu_async_2step_fsdp2`）闭环验证（采用 `fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65`，全部证据已备份至 Drive），并落地 `awm_env_server.py` 空闲会话 TTL 回收与 `SIGTERM` 清理（`ddb1d12`）。当前按 [HANDOFF.md](HANDOFF.md) 推进 **Stage 2（20-step pilot）→ 正式实验与评测**；80-step 训练、`4×4090` 多卡、Arm 0 SFT 与完整 AWM-Unseen / BFCL 评测尚未完成。
 
 多轮有状态 MCP 工具智能体 RL（`Qwen3-4B-Instruct-2507` + `verl@9cd40aa` v1 + Ray + TransferQueue + `OpenEnv@be4c714` AWM-1K）。
 
@@ -138,4 +138,4 @@ python scripts/train_verl.py --hardware autodl_4x4090 --arm arm2b_rsc --verl-dir
 ```
 把大权重/数据放在持久数据盘（如 `/root/autodl-tmp/`）；`verl/` 随项目一起 clone，不需要单独上传。
 
-> 当前口径说明：Arm 起点矩阵、实际 config 字段与预算、RL seed 覆盖规则（root seed 单源，`--override seed` 生效）、训练/评测 `r_task` 口径差异（训练 ±1/±0.5 vs AWM eval 0/1）、内置 `verl/` 的 5 文件改动与“仅静态/CPU 未验证 GPU”边界统一见 [DESIGN_v2.md](DESIGN_v2.md)。
+> 当前口径说明：Arm 起点矩阵、实际 config 字段与预算、RL seed 覆盖规则（root seed 单源，`--override seed` 生效）、训练/评测 `r_task` 口径差异（训练 ±1/±0.5 vs AWM eval 0/1）、内置 `verl/` 的 5 文件改动与当前已验证/未验证边界统一见 [DESIGN_v2.md](DESIGN_v2.md) 与 [HANDOFF.md](HANDOFF.md)。

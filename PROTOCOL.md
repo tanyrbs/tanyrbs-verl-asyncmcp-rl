@@ -12,7 +12,7 @@
 - **不做的事**：不要静态门禁/gate/Stage A/B、不要永久 `tests/` 留档、不要过期合同与多份总表、不要 env 超参链、不要平行 loss/PG 实现、不要合成假工具或伪造 verified/success 训练数据。
 
 ## 默认方案（可按 Step 0 / Pilot 实测灵活调整）
-- **模型起点与 LoRA**：默认 `Qwen3-4B-Instruct-2507`，All-Linear LoRA `r=32 / alpha=32 / merge=true`（合并导出并校验 `lora_alpha==32`）。若 `1×L4` 等显存受限环境在 `fp32` + `lora.merge=true` 下 OOM，**允许**通过 config/CLI 测试 `param_offload/optimizer_offload=true`、`gpu_memory_utilization=0.40–0.45`、`lora.merge=false` 或 `model_dtype=bf16`，并在 manifest 中如实记录。
+- **模型起点与 LoRA**：默认 `Qwen3-4B-Instruct-2507`，All-Linear LoRA `r=32 / alpha=32 / merge=true`（合并导出并校验 `lora_alpha==32`）。在 `1×L4 (23 GiB)` 等单卡显存受限环境下，**已实证**使用 `strategy=fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65` 可保留 `lora.merge=true` 与全量 4B 零 OOM 运行 Sync 1-step 与 Async 2-step（见 `DEC-015`）；多卡或特殊调试仍允许通过 config/CLI 调整并在 manifest 如实记录。
 - **实验推进与 Arm 矩阵**（不强制固定顺序或一次性跑满，按实测信息量与预算取舍）：
   - **Arm 0（SFT 起点）**：RFT/STaR 风格（base rollout 训练子集 → 官方 verifier 筛选 `r_task>0` 且 verified 元数据齐全 → 去重/拒绝幻觉工具 → Hermes/Qwen3 SFT JSONL）；**Arm 0-RL** 为从 Base W0 起步的 Zero-SFT 路径，可直接用于早期 1-step、pilot 或对比。
   - **Arm 2b（旗舰，RSC+TIS）**：verl 原生 `reinforce` + token rollout IS（threshold 2.0，不归一）+ `score_centering=true`；KL hook 注入 support-aligned reverse KL `D_KL(p^S||q) + 0.5*(-log p_theta(S))`，默认 `beta=0.01`，`fp32 logsumexp`。

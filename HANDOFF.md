@@ -1,64 +1,64 @@
 # Handoff（当前状态与实验推进手册）
 
-> 更新日期：2026-12-16｜基准分支：`master`（远端 `origin/main`）｜最近代码提交：**`c16020d`**（已 push）
+> 更新日期：2026-12-16｜基准分支：`master`（远端 `origin/main`）｜最近代码提交：**`ddb1d12`**（已 push）
 > 仓库：`https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git`（单仓库：根目录为项目代码，`verl/` 为内置固定源码，无 patch 文件）。
 > 必读：`PROTOCOL.md`（硬底线与默认方案）、`DECISIONS.md`（已生效与数据驱动决策）、`DESIGN_v2.md`（配置字段与架构详情）。`DESIGN_v1.md` 与 `SFT_RL_DESIGN_v1.md` 为冻结历史快照。
 
 ---
 
-## 1. 当前已完成状态（全部仅 CPU / Mock 验证）
+## 1. 当前已完成状态（含 Colab 1×L4 真实 GPU / OpenEnv 实证）
 
-**“最小 3 提交”已落地并推送至 `origin/main`**（叠加此前已合并的 M1–M6、M7a、M9a）：
+### 1.1 代码里程碑（全部已推 `origin/main`）
 
 | 提交 | 模块 | 核心内容 |
 | :--- | :--- | :--- |
 | `b12a1b6` | M9b | 严格 verified-only Arm0 SFT 桥接与 pool/merge/export 校验 |
 | `f19d751` | M7b | Option A 协议错误 fail-closed、严格 tokenizer/logprob/top-k/evidence 对齐、Arm0 生产字段 |
 | `abec697` | M10 | 评测配置接线、BFCL 分数解析、配对 bootstrap、eval Option A 对齐 |
-| `4feac69` | **M8 + 最小 M12** | `boundary_gen.py`（fail-closed unseen 重叠）；`reward.py` & `eval_base_awm_unseen.py`（统一 mode-aware `classify_verify_dump`、Track B 提前、Option A 拦截、无碰撞 `turn_metric` + `turn_labels`、`env.step` 异常标 infra）；`awm_env_server.py`（`owned_shm_root`、去 `_RESET_LOCK` 显式并发 + `serialized_fallback`、复用 `last_db_hash`、原子 `/verify_and_close`、`/state_check`、`keep_session`、未捕获异常 `503 + is_infra_5xx`、`had_hallucinated_tool` 修复、`_ThreadedHTTPServer(request_queue_size=256, daemon_threads=True)`）；`env_adapter.py`（删 `_before` 扫描、惰性 `sqlite_dir`、默认端口 `18900`、`keep_session` 保护与 `before_dirs=None` 禁盲扫、503 verify JSON 保留、`server_error` 官方正则 + app `tool_not_found -> http_404`）；新建纯 stdlib `src/gate5b/tool_env.py`（`ToolEnv`/`AsyncToolEnv`、`ThreadedAsyncToolEnv(64)` 状态机 + 去重带外 `POST /close` + `aclose` 后 `aassert_clean`） |
-| `a22ff4e` | **最小 M11** | `gvpo_taca.py` 切默认主控（`b_exec_enabled=true`、`b_max=0.0`、`include_first_404=false`、Track B `b_x_z=0`、`A_term<=0` 与坏 token 永不翻正、零方差组保留、`TurnSpan` 新字段）；`register.py`（严格逐行对齐、TQ canonical `(uid,sid,idx)`、padding/partial、`_fail` 保留 `detail`、`metrics_out`）；`verl/verl/trainer/ppo/v1/trainer_base.py` 最小 4 行 `metrics_out` 透传（LF-only，`lines=2094`，`sha256` 已同步 `environment.lock`）；Day-1 安全默认配置（`param_offload/optimizer_offload=true`、`save_freq=10`、`max_actor_ckpt_to_keep=2`、`gate5b.max_tokens_per_turn=512`、`watermark_batches=1`、`arm0_rl` 去覆盖、`arm1_dapo` `rollout_is=null`）；`runner_config.py` compose 校验与 `runner_manifest.py` `advantage`/`budget_policy` |
-| `c16020d` | **最小 M12 Loop** | `awm_agent_loop.py` 接入 `ensure_async_tool_env` 全异步 `await` 与 `finally` `aclose`/`aassert_clean`；Track B 跳过 `verify()` 改走 `astate_check()`；Track A 写完整 `verify_dump`/`verifier_mode`；`turn_scores/tool_rewards=[]`；全部 7 处 `TurnSpan` 补齐字段并保留 `0`；修 `session_id=0`；`max_tokens_per_turn` 截断；真实计时、`num_preempted`（缺失 `-1`）、`version_span`/`trajectory_spans`/`env_metrics`；4 处同步阻塞卸载至 `run_in_executor` |
+| `4feac69` | M8 + 最小 M12 | `boundary_gen.py`、`reward.py`、`awm_env_server.py`（无锁并发 reset、`owned_shm_root`、原子 `/verify_and_close`、`/state_check`）、`env_adapter.py`、纯 stdlib `src/gate5b/tool_env.py` |
+| `a22ff4e` | 最小 M11 | `gvpo_taca.py` 默认主控（`b_exec_enabled=true`、`b_max=0.0`、零方差组保留）、`register.py` 严格逐行对齐与 `metrics_out`、`verl/.../trainer_base.py` 4 行 `metrics_out` 透传（已同步 `environment.lock`） |
+| `c16020d` | 最小 M12 Loop | `awm_agent_loop.py` 接入 `ensure_async_tool_env`、Track B 走 `astate_check()`、`max_tokens_per_turn=512`、真实计时/`version_span`/`env_metrics` |
+| `539f23d` | **Step 0 修复** | `gvpo_taca.py` 惰性导入 `torch`（避免 `gate5b-openenv` venv 启动报缺 `torch`）；`awm_env_server.py` 将 `openenv_dir/envs` 加入 `sys.path` |
+| `95c8be0` | **GPU 1-step 修复** | 根 `.gitignore` 锚定 `/models/` `/envs/` `/outputs/` `/checkpoints/`，补全之前被误忽略的内置上游 `verl/verl/workers/engine/{fsdp,megatron}/models/` 与 `verl/tests/{models,special_e2e/envs}/` |
+| `ddb1d12` | **Async 2-step 修复** | `scripts/awm_env_server.py` 新增 `--session-ttl-sec`（默认 `600s`）空闲孤儿会话非阻塞回收线程（`GET /health` 报 `reaped_sessions`）与 `SIGTERM` 优雅清理（退出时自动清空空 `owned_shm_root`），并在 Colab 真实 `OpenEnv@be4c714` 验证通过 |
 
-- **本地 CPU 验证已通过**（`c16020d`）：W1–W5 分模块检查、跨模块真实本地 HTTP 联调（`awm_env_server` ↔ `AWMEnvClient` ↔ `ThreadedAsyncToolEnv` ↔ `reward` ↔ `register`）、17 文件全 LF + 12 个 `.py` 编译 + `environment.lock` 哈希匹配、`data/frozen/` 零改动。
+### 1.2 Colab `1×L4` 真实 GPU / OpenEnv 已验证证据（全部已 `rsync` 备份至 Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/`）
 
-### 尚未验证（禁止提前宣称）
-- 真实 GPU 1-step / 2-step async / pilot / 80-step 训练；
-- 真实 `OpenEnv@be4c714` 行为（`AWMEnvironment._classify_tool_error` 是否剥离非 422 `http_status`、并行 reset 稳定性、WAL `compute_db_hash` 耗时、单会话 RAM）；
-- 真实 `Qwen3-4B-Instruct-2507` tokenizer（`verify_continuous_token_builder` 与 JSON 字符串 `arguments`、`role="tool"` 无 `name`）；
-- 真实 vLLM `top_k=63, topk_log_probs=64, logprobs_mode=processed_logprobs` 下的 `rank64_neginf_frac == 1.0` 与 `|q_mass - 1.0| <= 1e-3`；
-- 真实 `colocated` 显存与权重同步（`lora.merge=true` vs `false`、`model_dtype=fp32` vs `bf16`）；
-- 真实 `global_batch_info` 四键填充、Ray/TransferQueue 分布式调度、以及 `BFCL 2026.3.23` 真实评测。
+- **真实硬件与三隔离环境**：`NVIDIA L4 (23034 MiB)`、`12 CPU Xeon 2.20GHz`、`52 GiB RAM`、`/dev/shm 26 GiB`、`ulimit -n 1048576`；`gate5b-verl`（`torch 2.14.0+cu130`, `vllm 0.35.0`, `peft 0.19.1`, `transformers 5.18.0`, `ray 2.55.1`, `flash-attn 2.8.3`, `verl 0.11.0.dev0`, `TransferQueue 0.2.0` (`import transfer_queue`), `httpx 0.29.0`, `aiohttp 3.14.5`）、`gate5b-openenv`（`OpenEnv@be4c714`, `fastapi-mcp 0.4.0`）、`gate5b-bfcl`（`bfcl-eval 2026.3.23`）全部通过 `bootstrap_repro_env.py --check-env`。
+- **Step 0 探针 P1–P4 全通**（`runs/step0_probe/summary.json`，SHA256 `2e59147fc5be0b7bc9bbcb443b0e795983bbe06fe8f312912d63eb065998a9d5`）：
+  - **P1**：`AWMObservation` 无 `http_status`，但真实 `fastapi-mcp==0.4.0` 对 400/404/500/503 输出精确 `Error calling <tool>. Status code: <n>. Response: ...`，对 422 输出 `Input validation error: ...`；现有窄正则 + `classify_tool_error` 准确区分 `http_4xx/http_404/invalid_args/http_500_app/infra_5xx`，**确认无需在 `awm_env_server.py` 加实例级 HTTP hook**。
+  - **P2**：`gate5b-verl` 已有 `httpx==0.29.0` 与 `aiohttp==3.14.5`，`ulimit -n=1048576`，`/dev/shm=26 GiB`。
+  - **P3**：1/4/8/16 并发 `/reset` **29/29（100%）** 通过，`explicit_concurrent=29, serialized_fallback=0`，无串目录；耗时：1-conc 冷 `4.70s`、4-conc 热 wall `2.30s`（均 `2.28s`）、8-conc wall `3.30s`（均 `2.61s`）、16-conc wall `4.71s`（均 `4.34s`）；RAM 基座 `~810 MiB` + 每活跃子进程 `~90–93 MiB`（16 并发共 `2326.64 MiB`）；`compute_db_hash` 正常 `2.26ms` / WAL `2.51ms`；全生命周期零目录残留。
+  - **P4**：真实 `/content/hf_models/Qwen3-4B-Instruct-2507` tokenizer 通过 `verify_continuous_token_builder(mode="strict")`（12/12 `match`）、通过 `awm_agent_loop.py` 全部 4 种消息形态（`exact_match=true, removed_prefix_token_count=0`）、通过 `train_arm0_sft._encode_row(assistant_only_loss=True)`（201 tokens / 28 labels）。
+- **GPU Sync 1-step 全通**（`runs/gpu_sync_1step_fsdp2`；`manifest.json` SHA256 `79872bef14c2a999b47a068d5c945278b5302a9748fd269f6c9f708cb5f0b887`、`verl_run.log` `15522e6872e9efee432c7c980ca370018024cf008c7f85d1e4575135a9cb19d1`、`adv_hook.jsonl` `87c36b0e0421b4760bbf838df6affa60086f50a61a1c8c52bf366e51e89c5170`、`actor_metrics.jsonl` `d6a3643b1a0567595fae4667313f9bad5c1f40b4df8c318bca75257d0941f52d`、`trajectories.jsonl` `2a0656bd6df0ab00f1e71d740ba0284041f6b40232f56e3586db1304fbdbb68c`）：
+  - **全量 `Qwen3-4B-Instruct-2507` on `1×L4`**（`arm0_rl`, `strategy=fsdp2 + offload_policy=true + model_dtype=bf16 + lora.merge=true + gpu_memory_utilization=0.65`, `batch_size=4, mini_batch=4, n=4, filter_groups.enable=false`）：`rc=0`，`timing_s/step=235.2s`（含首次 TileLang JIT），峰值 VRAM FSDP2 `6.36/7.01 GB`、vLLM `13.44 GB`，零 OOM；16/16 `topk_check` `rank64_neginf_frac=1.0, q_mass=1.000000, unaligned=0`；`rsc_tis` `sc_support_aligned=1.0, sc_support_unknown=0.0, fallback=false, l_norm=512.0, grad_norm=0.03442`；原生 TIS `rollout_is_mean=1.00096, rollout_is_eff_sample_size=0.99755`；`adv_hook` `alignment_checked=True, hard_turn_tok_ratio=0.2843, zero_var_groups=3/4`（2 组含 `hard` 信号）；`budget_truncation=0/16`、`infra_leak_count=0`、`/dev/shm` 零残留。
+- **GPU Async 2-step 全通**（`runs/gpu_async_2step_fsdp2`；`manifest.json` SHA256 `b66057daa041a3e682e2e2f978c185f6d5dbf1873d208b26bd53e61a3b8790ff`、`verl_run.log` `d8afbd943b68c94ff473787bf197a96699ddffc362b5619d46b76b0026f3738f`、`adv_hook.jsonl` `e20672da881a2c8f3c233c7eff3ae264c3fb91545e4c36f9ff0700b300f4db62`、`actor_metrics.jsonl` `cb967a892726d623f288510a01dea704ebbd15dca53349e0e243689e5397aca4`、`trajectories.jsonl` `e8404fc16ac4534cf5fe1e2db294558c940607e1f73f7a61a6b41cf97eb50a5c`）：
+  - `trainer_mode=colocate_async, watermark_batches=1, steps=2`（同 FSDP2 配方）：`rc=0`，Step 1 `162.5s`（`gen=29.0s, update_actor=120.1s, update_weights=13.1s`）、Step 2 `169.3s`（`gen=46.7s, update_actor=109.5s, update_weights=13.0s`），峰值 VRAM FSDP2 `6.48/7.18 GB`、vLLM `15.80 GB`，零 OOM/零死锁；34/34 `topk_check` `rank64_neginf=1.0, q_mass=1.000000, max_unaligned=0, infra_leak_count=0, budget_truncation=0/34`、`env_metrics` 34/34 完整（`max_queue_wait_ms=0.633ms`）；实测跨版本轨迹：Step 2 共 6 条 `version_span=1`、`trajectory_spans/mean=1.25, max=2`、`trajectory_staleness_worst/max=1`、`critic/score/max=1.0`（Track A 真实 verifier 通过）、`rollout_is_eff_sample_size=0.99799`、`sc_support_aligned=1.0`。
+  - **关键发现（已修 `ddb1d12`）**：`colocate_async` 退出时 Ray 强杀在途 `AgentLoopWorkerTQ` 遗留 14 个孤儿会话，现已通过 `--session-ttl-sec` + `SIGTERM` 清理闭环。
+  - **Linux 冻结 CSV 换行注记**：Git 检出 `data/frozen/*.csv` 为 LF，而 `EXPECTED_SHA256.txt` 对应原始 CRLF 字节（Drive `artifacts/awm_*.csv` 保留原字节）；Linux/Colab 侧请拷贝 Drive `artifacts/awm_*.csv` 至 `/content/frozen_csv/` 并显式传 `--train-csv`/`--unseen-csv`，不触碰 `data/frozen/`。
+
+### 1.3 尚未验证（禁止提前宣称）
+- Stage 2 20–30 step pilot 统计收口（`budget_truncation`、`0/8` 零方差组占比、GiGPO 状态锚点率、长时并发稳态）；
+- 80-step 正式训练与 `4×RTX 4090` 多卡扩展；
+- Arm 0 SFT 实际训练与 merged checkpoint（`lora_alpha==32`）验证；
+- 完整 `pool_prod_2000` 筛选构建；
+- 真实 `AWM-Unseen-250` 与 `BFCL 2026.3.23` 完整评测。
 
 ---
 
-## 2. 接下来推进路线（数据驱动，无强路线锁）
+## 2. 接下来推进路线（已按 Step 0 / 1-step / 2-step 实证更新）
 
 > 所有实验目录写到 `runs/<run_id>/` 并定期 `rsync` 回 Google Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/`（`README.md` 有完整挂载/拷贝命令）。
 
-### 阶段 0：Colab Step 0 实测探针（最优先，先拿事实再改代码）
-1. 拉取最新代码 `git clone/pull origin main`，校验 `python scripts/bootstrap_repro_env.py --ensure-verl-readonly`。
-2. 挂载 Drive，按 `README.md` 将模型权重（`Qwen3-4B-Instruct-2507`）与 `awm_data` 拷到 `/content/` 本地盘；确认三隔离 venv（或用 `bootstrap_repro_env.py --print-install-commands` 安装）与 `OpenEnv@be4c714`。
-3. **4 项必测探针**（用 `/tmp/` 一次性脚本，不入库，结果记录到 `runs/step0_probe/summary.json`）：
-   - **P1（OpenEnv F3 状态码）**：打印 `AWMEnvironment._classify_tool_error` 与底层 MCP/HTTP 调用，实测触发 404/400/500/422 时是否剥离 `http_status`（及 `error` 是否匹配 `Error calling <tool>. Status code: <n>.`）。若确实剥离且不匹配窄正则，仅在 `scripts/awm_env_server.py` 进程内加 ~20 行实例级钩子记录 `last_http_status`（校验 `OpenEnv@be4c714` 属性，不改磁盘 `OpenEnv`，不做自由文本正则）。
-   - **P2（venv 异步 HTTP 与系统限制）**：检查 `gate5b-verl` venv 是否已有 `httpx`/`aiohttp`；记录 `ulimit -n`、`/dev/shm` 可用空间、GPU 型号/显存、CPU 核数、RAM。
-   - **P3（OpenEnv 并发与性能）**：启动真实 `awm_env_server.py --port 18900`，实测 1 / 4 / 8 / 16 并发 `/reset`（确认 `GET /health` 中 `reset_modes.explicit_concurrent` 增加且无串目录/无残留）、单次 reset 耗时、单会话常驻 RAM、`compute_db_hash` 耗时（含 WAL 模式）、`/state_check`、`/call_tool`、`/verify`、`/done(keep_session=False)`、`/close`。
-   - **P4（真实 Qwen3 tokenizer）**：加载 `/content/hf_models/Qwen3-4B-Instruct-2507` tokenizer，实测 `verify_continuous_token_builder`（`awm_agent_loop.py` 当前传 JSON 字符串 `arguments` 且 `role="tool"` 省略 `name`），确认通过或立即定位最小修法；顺手测 1 条 `train_arm0_sft` 样本的 offset 契约（如准备跑 Arm 0）。
+### 阶段 0 & 阶段 1（已完成 ✅）
+- Step 0 探针（P1–P4）与 Colab `1×L4` 全量 4B Sync 1-step / Async 2-step 闭环已全部通过。
+- **`1×L4` 实证显存配方**（替代旧文档 FSDP1 `fp32` + `util=0.40–0.45` 假设）：单卡 FSDP1（`NO_SHARD`）无法卸载权重，**必须切 `strategy=fsdp2` + `offload_policy=true` + `model_dtype=bf16` + `gpu_memory_utilization=0.65`**（`lora.merge=true` 正常可用，无需退回 1.7B 或禁用 LoRA merge）。
 
-### 阶段 1：最小数据准备 + GPU 1-step & 2-step 异步闭环
-1. **数据准备**：默认 `runs/pool_prod_2000.jsonl`、`runs/awm_unseen_250.jsonl` 与 `runs/arm0_sft/model/merged` 未入库。可先用 `build_prod_pool_2000.py` 生成最小真实 JSONL（如 16–32 条正常 + boundary 混合）供 1-step 闭环；模型起点先用 Base W0（`--arm arm0_rl` 或 `--model-path /content/hf_models/Qwen3-4B-Instruct-2507`），不阻塞在 Arm 0 SFT 上。
-2. **显式导出环境**：`export GATE5B_AWM_SERVER_URL=http://127.0.0.1:18900`（端口已统一为 `18900`，仍建议显式导出）。
-3. **Sync 1-step 闭环**：`trainer.v1.trainer_mode=sync`、`trainer.n_gpus_per_node=1`（Colab `1×L4`）、`actor_rollout_ref.actor.fsdp_config.fsdp_size=1`、`data.train_batch_size=4`、`actor_rollout_ref.actor.ppo_mini_batch_size=4`、`actor_rollout_ref.rollout.n=4`、`actor_rollout_ref.rollout.gpu_memory_utilization=0.40`（或 `0.45`）、`--steps 1`。
-   - 若 `1×L4` 在 `fp32` + `lora.merge=true` 权重同步 OOM，依次测试 `model_dtype=bf16`、`lora.merge=false`（记录结果与显存峰值）。
-   - **必须验证**：① 零 OOM；② `rsc_tis` `rank64_neginf_frac == 1.0` 且 `|q_mass - 1.0| <= 1e-3`；③ `adv/*` 指标进入 trainer 日志与 `adv_hook.jsonl`（`alignment_checked=true`、`turn_diag` 完整、`obs==0`）；④ `actor/rollout_is_eff_sample_size` 等原生 TIS 指标正常；⑤ `infra_leak_count == 0`、`shm` 退出后零残留；⑥ 若初期 `filter_groups.enable=true` 因全失败组无限空转（V1 忽略 `max_num_gen_batches`），可在 1-step 临时关掉或换成混合难度的真实子集，并记录。
-4. **Async 2-step 闭环**：切 `trainer.v1.trainer_mode=colocate_async`、`trainer.v1.colocate_async.watermark_batches=1`、`--steps 2`。
-   - **必须验证**：`num_preempted`（`>=0` 或 `-1` sentinel）、`version_span` / `trajectory_spans`、真实 `generate_sequences` / `tool_calls` 耗时、`env_metrics` 正常落盘，无死锁/惊群活锁。
-5. 若 Step 0 / 1-step 暴露真实代码问题，做**最小精准提交**（改 `verl/` 须同步 `environment.lock` SHA256），push 回 `origin/main`。
-
-### 阶段 2：20–30 step Pilot（用真实数据决定后续工程）
-在 `1×L4`（小 batch）或 `4×4090` 跑 20–30 step，**强制收集以下 4 组指标再拍板**：
-1. **`budget_truncation` 率**（注意训练 `max_response_length=2048` 含 obs，eval `2048` 仅计 assistant）：若截断率偏高（如 `> 10%`），直接升 `max_response_length=4096`（`8192+4096=12288 <= 16384`），保持 `loss_scale_factor=512`，监控 `actor/grad_norm`；**不要**盲缩 `max_tool_response_length` 低于 1200 字符。
-2. **Server 并发瓶颈**：监控 `GET /health`、reset 耗时、CPU/GIL 占用、`env_metrics.queue_wait_ms`。若单进程在目标并发下打满，再补 ~30 行多进程 `N=4..8` 独立端口分片（各自独占 `shm_root/w_<i>`，`/reset` 轮询，同 `session_id` 粘性）+ 极简 TTL reaper；若 `httpx` 已在 venv 且线程池成为瓶颈再评估异步 HTTP 客户端。
-3. **`0/8` 零方差全失败组占比（及其中含 `hard` 轮比例）**：若 `0/8` 占比高且含 `hard` 差异，开启 `--override algorithm.filter_groups.metric=turn_metric` 做对照。
+### 阶段 2：20-step Pilot（当前推进中，用真实数据决定后续工程）
+在 `1×L4`（`batch_size=2, mini_batch=2, rollout.n=8`, 16 trajs/step, 40 个完整 8-rollout 组，未筛选混合池 `filter_groups.enable=false`）或 `4×4090` 跑 20–30 step，**强制收集以下 4 组指标再拍板**：
+1. **`budget_truncation` 率**（训练 `max_response_length=2048` 含 obs；1-step/2-step 暂为 `0/50`，待 20-step 320 轨迹统计）：若 `> 10%`，直接升 `max_response_length=4096`（`8192+4096=12288 <= 16384`），保持 `loss_scale_factor=512`，监控 `actor/grad_norm`；**不要**盲缩 `max_tool_response_length` 低于 1200 字符。
+2. **Server 并发瓶颈**：监控 `GET /health`（含 `active_sessions`/`reaped_sessions`）、reset 耗时、CPU/GIL、`env_metrics.queue_wait_ms`（2-step 实测 `max=0.633ms`）。若单进程在目标并发下打满，再补多进程 `N=4..8` 独立端口分片；否则保持单进程 + TTL reaper。
+3. **`0/8` 零方差全失败组占比（及其中含 `hard` 轮比例）**：1-step/2-step 未筛选子集零方差组偏高（3/4 与 4/4），pilot 统计 40 个 `n=8` 组占比后，决定筛选池阈值及是否切 `--override algorithm.filter_groups.metric=turn_metric` 对照。
 4. **GiGPO 状态锚点率（20 行离线脚本）**：基于 pilot 日志的 `(prompt_id, db_hash_before)`（排除 `init_db_hash`、不含 `turn_idx`）统计 `nontrivial_anchor_rate`（同锚点 `>=2` 轨迹且 `var(R|s)>0`）。若 `< 15%`，归档为负结论，不实现 GiGPO 主线。
 - 同时监控：`r_task`（Track A/B 分开）、`tool_calls/traj`、`response_len`、拒答率、`adv/hard_turn_tok_ratio`、`adv/exec_recovered_turn_ratio`、`adv/mean_group_A_token`、`adv/net_group_adv_mass`、`actor/rollout_is_eff_sample_size`、`actor/kl*`、`infra_5xx` 率。
 
@@ -69,9 +69,9 @@
 
 ---
 
-## 3. 有意延后的周边项（1-step 通过前不写）
+## 3. 有意延后的周边项（按 Pilot 数据决定是否落地）
 - `scripts/eval_fault_boundary.py` 精简正式版（8–10 场景、含 `real_openenv`、写 `manifest.json`）
 - `scripts/eval_base_awm_unseen.py` 接入 `ToolEnv` 与训练/评测 obs 预算统一
-- server 直方图版 `GET /metrics`、`/cancel`、`request_id`、后台 TTL reaper
-- `verl/verl/trainer/ppo/score_centering.py` 改动与重复 `tis_ess`（先复用原生 `actor/rollout_is_eff_sample_size` / `ratio_fraction_high/low`）
+- server 直方图版 `GET /metrics`、`/cancel`、`request_id`（轻量 TTL reaper + `SIGTERM` 已因 2-step 实证提前落地于 `ddb1d12`）
+- `verl/verl/trainer/ppo/score_centering.py` 改动与重复 `tis_ess`（已实证复用原生 `actor/rollout_is_eff_sample_size` 正常）
 - 多进程 N 端口 server 启动器、M3 `gate5b -> asyncmcp_rl` 重命名、`DESIGN_v3.md`

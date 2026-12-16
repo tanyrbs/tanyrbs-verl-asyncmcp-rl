@@ -1,6 +1,6 @@
 # VERL / RL 算法设计与工程实现 v2（当前口径）
 
-> 版本：**v2**（2026-12-16 同步，基准提交 `c16020d`）
+> 版本：**v2**（2026-12-16 同步，基准提交 `ddb1d12`）
 > 状态：**当前基线设计 / 配置参考**；[DESIGN_v1.md](DESIGN_v1.md) 与 [SFT_RL_DESIGN_v1.md](SFT_RL_DESIGN_v1.md) 保留为历史快照，不再作为当前事实依据。
 > **路线与约束说明**：硬底线以 [PROTOCOL.md](PROTOCOL.md) 与 [AGENTS.md](AGENTS.md) 为准，当前进度与执行步骤以 [HANDOFF.md](HANDOFF.md) 为准，已生效与数据驱动决策以 [DECISIONS.md](DECISIONS.md) 为准；超参以 `configs/` 与 `runs/<run_id>/manifest.json` 为准。本文中的 Arm 顺序、硬件配置与预算均为**默认参考，不构成硬性路线锁**，可按 Step 0 / pilot 实测灵活调整。
 > 代码/verl 拉取、模型/数据存储与 Drive 同步见 [README.md](README.md)。
@@ -30,7 +30,7 @@
 
 ### 1.3 实际 config 字段与预算
 
-- **模型 / LoRA**：Base `Qwen/Qwen3-4B-Instruct-2507`；`trust_remote_code=true`；All-Linear LoRA `lora_rank=32 / lora_alpha=32`，`lora.type=lora / merge=true / resync_base=false / dropout=0.0`；`use_remove_padding=true`、`use_fused_kernels=true`、`model_dtype=fp32`、`use_orig_params=false`、`param_offload=true`、`optimizer_offload=true`（`a22ff4e` 新增 Day-1 防 OOM 默认）；`1×L4` 可按实测调整 `gpu_memory_utilization`、`lora.merge` 与 `model_dtype`。
+- **模型 / LoRA**：Base `Qwen/Qwen3-4B-Instruct-2507`；`trust_remote_code=true`；All-Linear LoRA `lora_rank=32 / lora_alpha=32`，`lora.type=lora / merge=true / resync_base=false / dropout=0.0`；`use_remove_padding=true`、`use_fused_kernels=true`、`model_dtype=fp32`、`use_orig_params=false`、`param_offload=true`、`optimizer_offload=true`（`a22ff4e` 新增默认）。**`1×L4 (23 GiB)` 实证**：单卡 FSDP1（`NO_SHARD`）无法释放权重，须用 `--override` 切 `strategy=fsdp2`、`fsdp_config.strategy=fsdp2`、`fsdp_config.offload_policy=true`、`model_dtype=bf16`、`gpu_memory_utilization=0.65`（全量 4B + `lora.merge=true` 已实证零 OOM，见 `DEC-015`）。
 - **优化与训练**：参考 `4×RTX 4090`、`total_training_steps=80`（`--steps` 随时覆盖）；`lr=1.0e-5`（AdamW、Warmup 5、cosine、`min_lr_ratio=0.5`、weight_decay 0.01、grad_clip 1.0）；`train_batch_size=16`、`ppo_mini_batch_size=16`、`rollout.n=8`；`fsdp_size=4`、`use_dynamic_bsz=true`、`ppo_max_token_len_per_gpu=16384`；`save_freq=10`、`max_actor_ckpt_to_keep=2`（`a22ff4e`）。
 - **Rollout**：`name=vllm`、`mode=async`、`temperature=1.0`、`top_k=63`、`top_p=1.0`、`topk_log_probs=64`、`max_logprobs=64`、`logprobs_mode=processed_logprobs`、`gpu_memory_utilization=0.55`（`1×L4` 建议 `0.40–0.45`）；`max_model_len=16384`、`max_num_batched_tokens=16384`；`val_kwargs`: greedy (`temperature=0, top_k=-1, n=1`)。
 - **上下文 / turn 预算**：`data.max_prompt_length=8192`（派生 prompt cap `7936`，超限先做两级 schema 压缩，仍超限 fail-closed）、`data.max_response_length=2048`（**含 observation token**；若 pilot 截断率高可直接升至 `4096`）、`gate5b.max_tokens_per_turn=512`（`a22ff4e`/`c16020d`）、`max_assistant_turns=8`、`max_parallel_calls=1`、`max_tool_response_length=1200`（M7b 已收口为 `rollout.multi_turn` 单源）。
@@ -78,7 +78,7 @@ verl 源码（baseline `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4` + 以下 
 | `verl/trainer/ppo/v1/agent_loop_tq.py` | `GATE5B_ENABLE_PLUGIN=1` 时，`_compute_score` 后检查 `reward_extra_info`：`infra_5xx` 或缺失 `r_task` 即 raise，使 session/prompt 进入失败路径（`failure_keys`），不进入 finished；并同步前序 outputs 的 `reward_score/reward_extra_info`。 |
 | `verl/trainer/ppo/v1/trainer_base.py` | `GATE5B_ENABLE_PLUGIN=1` 时导入 `gate5b.register`；`_compute_advantage` 调用 `v1_advantage_hook(..., metrics_out=hook_metrics)`，将 `advantages/returns` 写回并把 `adv/*` 合并进 `metrics`（`a22ff4e` 新增 4 行，LF-only 2094 行）；无 hook 时走 verl 原生路径。 |
 
-**验证边界**：内置 `verl/` 源自真实干净 `verl@9cd40aa` checkout（已通过 5 文件 preimage SHA256 + `git apply --check` 并应用 patch 的源码快照）；`environment.lock` 的 `verl_file_hashes` 记录 patched 5 文件 hash。当前**仍未跑真实 GPU 1-step/80-step，未跑真实 OpenEnv/vLLM 评测**；`GATE5B_ENABLE_PLUGIN` 仍由 runner runtime_env 注入。拉取命令见 [README.md](README.md)「拉取与环境准备」。
+**验证边界**：内置 `verl/` 源自真实干净 `verl@9cd40aa` checkout（`95c8be0` 已恢复此前被根 `.gitignore` 忽略的上游 `models/` 与 `envs/` 目录，`environment.lock` 5 文件哈希精确匹配）。当前已在 Colab `1×L4` 实证通过 **Step 0（P1–P4）+ 全量 4B Sync 1-step (`runs/gpu_sync_1step_fsdp2`) + Async 2-step (`runs/gpu_async_2step_fsdp2`)**（`rsc_tis` support 对齐、`gvpo_taca` 优势回传、跨版本轨迹、真实 `OpenEnv@be4c714` 与 `Qwen3` tokenizer）；**20–30 step pilot 收口、80-step 正式训练、`4×4090` 多卡、Arm 0 SFT 训练及 AWM-Unseen / BFCL 真实评测仍未完成**。拉取命令见 [README.md](README.md)「拉取与环境准备」。
 
 ---
 
@@ -104,7 +104,7 @@ verl 源码（baseline `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4` + 以下 
 
 ## 5. 诚实边界、当前状态与后续队列
 
-- **当前已完成（均已 push 至 `origin/main`，代码提交 `c16020d`）**：M1–M6、M7a、M7b（`f19d751`）、M8 + 最小 M12 env/server/adapter/`tool_env.py`（`4feac69`）、M9a、M9b（`b12a1b6`）、M10（`abec697`）、最小 M11 TACA 主控/hook/Day-1 configs（`a22ff4e`）、最小 M12 `awm_agent_loop.py` 集成（`c16020d`）。详细验收与提交摘要见 [HANDOFF.md](HANDOFF.md)。
-- **验证边界**：以上均为**本地 CPU / 假环境 / 跨模块本地 HTTP 联调验证**（`environment.lock` 5 文件哈希与内置 `verl/` 精确匹配，`data/frozen/` 零改动）。**仍未跑真实 GPU 1-step / 2-step async / pilot / 80-step，未跑真实 `OpenEnv@be4c714` / `Qwen3` tokenizer / vLLM / BFCL**；任何 CPU mock 都不能当作 GPU 结论。
-- **下一步与延后项**：统一按 [HANDOFF.md](HANDOFF.md) §2 执行（**Step 0 实测探针 → GPU 1-step & 2-step async → 20–30 step pilot → 正式实验**）。`eval_fault_boundary.py`、`eval` 接入 `ToolEnv`、直方图 `/metrics`、`/cancel`、`request_id`、TTL reaper、`score_centering.py` 改动、多进程 N 端口 server、M3 改名与 GiGPO 均延后至实测后再决策。
+- **当前已完成（均已 push 至 `origin/main`，代码提交 `ddb1d12`）**：M1–M12 核心代码 + Step 0/GPU/Async 最小三修复（`539f23d` / `95c8be0` / `ddb1d12`），并在 Colab `1×L4` 通过 Step 0 探针（P1–P4）、全量 `Qwen3-4B-Instruct-2507` Sync 1-step 与 `colocate_async` 2-step 闭环（全部证据路径与 SHA256 见 [HANDOFF.md](HANDOFF.md) §1.2）。
+- **验证边界**：`environment.lock` 5 文件哈希与内置 `verl/` 精确匹配，`data/frozen/` 零改动。**仍未验证项**：Stage 2 20-step pilot 统计收口、80-step 正式训练、`4×RTX 4090` 多卡、Arm 0 SFT 训练、完整 `pool_prod_2000` 构建及真实 AWM-Unseen / BFCL 评测；任何未实测项绝不提前宣称。
+- **下一步与延后项**：统一按 [HANDOFF.md](HANDOFF.md) §2 执行（当前推进 20-step pilot 收集 4 组关键指标，再进入正式实验）。`awm_env_server.py` 轻量 TTL reaper + `SIGTERM` 清理已因 2-step 实证提前落地（`ddb1d12`）；`eval_fault_boundary.py`、`eval` 接入 `ToolEnv`、直方图 `/metrics`、`/cancel`、`request_id`、`score_centering.py` 改动、多进程 N 端口 server、M3 改名与 GiGPO 均由 pilot 数据决定。
 - **文档迭代**：后续可在 [HANDOFF.md](HANDOFF.md)、[DECISIONS.md](DECISIONS.md) 与本文件直接同步增量，不强制另建 `DESIGN_v3.md`；`DESIGN_v1.md` / `SFT_RL_DESIGN_v1.md` 继续保持只读快照。
