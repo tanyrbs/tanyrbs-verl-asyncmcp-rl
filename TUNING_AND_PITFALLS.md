@@ -102,6 +102,8 @@
 
 - **Tier 1 Arm C 对照（`c_hard=0.0`, 20 step）**：`kept_groups=80/80` 但 `zero_var_groups_with_signal=0/74`，`rows_with_zero_var_signal=0/20`，仅 mixed 组 `rows_adv_nonzero=5/20`、严格零优势 `15/20`（75%），`adv_nonzero_frac=0.0905`、grad_norm median `0.0006`。与 A（with_signal 54/75、adv_nonzero 20/20、non_frac 0.4018、grad median 0.0135）和 B（严格零优势 20/20、grad median 0.0008）一致：C 在零方差组上塌缩至 B 水平。另记录 C 的 1 次 per-prompt 错误（`evicted_samples=1`, 证据 1 条 `infra_5xx`）被修复版 watchdog 豁免并继续完成 20 步（验证 `c7b6968` 生效）。
 
+- **Tier 1 Arm D 对照（`b_exec_enabled=false`, 20 step）与 turn-label 统计**：`zero_var_groups=76`、`with_signal=52`、`adv_nonzero>0=20/20`、`adv_nonzero_frac=0.3332`、grad median `0.0136`；`turn_diag` 显示 exec 轮 `positive_frac=0.0067`、max `+1.0`、min `-1.0`（A：`positive_frac=0`、max `0`、min `-1.2`），hard 轮仍 100% 非零 mean `-0.25`（A `-0.2568`），直接验证 exec 重加权消融。D 的 2 条 `infra_5xx` 来自 tool call 30s 超时（fail-closed 过滤，非 reset 异常、`evicted=0`）；C 的 1 条为 per-prompt reset 错误（`evicted=1`）。
+
 ### 2. 训练/评测共享轨迹容器对齐与诚实 `+1 token/turn` 偏差（`d93cd33`, `DEC-018`）
 - **根因**：早期 `eval_base_awm_unseen.py` 仅累计 assistant completion tokens，而训练 `awm_agent_loop.py` 的 `max_response_length` 是 `assistant + tool observation` 共享容器。
 - **修复与实测诚实边界**：评测改为共享容器（越界按 `observation_over_budget` 回滚并拆出 `assistant_budget_exhausted` / `observation_over_budget` / `max_turns_reached` / `protocol_error` 四类统计）。用真实 `Qwen3-4B-Instruct-2507` tokenizer 逐轮对比训练 `ContinuousTokenBuilder` 与评测重渲染计数：初始 prompt 精确相等（`261 == 261`），此后每工具轮评测因 `<tool_call>` JSON `sort_keys=True` 重渲染边界分词比训练**偏严 `+1 token/turn`**（2–20 轮累计偏严 +2～+20 tokens）。属工程同口径但非 bit-exact，文档诚实保留该边界。
