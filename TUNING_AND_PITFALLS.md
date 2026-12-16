@@ -106,10 +106,17 @@
   - Track A verified 成功轨迹已采集 **`567` 条**（投影 3,000 候选约 **`~1,700` 条**供 Arm 0 SFT，含 `mixed` 与 `all_pass` 全部官方 verifier 通过轨迹）。
 - **科学性权衡（参考 STaR/RFT、DAPO Dynamic Sampling、Dr.GRPO/GVPO）**：
   - 若永久只保留 `mixed (1..3/4)`、彻底扔掉全部 `0/4` 组，会产生两个结构性缺陷：① **STaR/Arm 0 SFT 之后能力提升**，大量 Base `0/4` 题会变成 RL 可解前沿（DAPO Dynamic Sampling 正是在线过滤而非离线永久丢弃前沿难题）；② **GVPO-TACA 的核心机制证据**（Pilot 中在 `0/8` 零方差组恢复 `14/30 = 46.7%` 含 `hard` 轮梯度，使有效学习组从 `4/40` 增至 `18/40`，注意这是**机制梯度恢复信号，不是最终指标提升 4.5×**）恰恰作用于 `0/8` 失败组；全扔 `0/4` 会削弱 `Arm 2b (gvpo_taca)` vs `Arm 2b (group_centered)` 与 `filter_groups.metric=turn_metric` 的对照检验力。
-- **最终拍板（诚实命名、零静默放宽、同一批 3,000 outcomes 零额外 GPU 成本）**：
-  1. 保留 `pool_builder.py` 默认 `selection_policy="mixed_only"` fail-closed 契约不变，并修正其元数据 `MAX_MODEL_LEN=24576`；
-  2. 产出 **`runs/pool_mixed_pure/`**（约 `~270` 题，100% `0<pass<4` + 16.5% 三子类均衡 + 零 unseen 重叠），证明纯 mixed 闭环可建且不虚报 2000；
-  3. 产出预登记正式 80-step RL 训练池 **`runs/pool_frontier_640/`**（`640` 题 = `batch_size=8 × 80 steps` 精确 1.0 epoch；**`0% all_pass (4/4)`、`0% dropped_5xx`**、`16.5%` 三子类均衡 boundary，包含全部 `~226` 条 `mixed` normal（~42%）+ 确定性抽样的 `0/4` 非 infra frontier normal（~58%）），同时完整留存 3,000 候选全量 `all_candidate_outcomes.jsonl` 与 `MANIFEST.sha256`。
+- **最终拍板（诚实命名、零静默放宽、对齐外部成熟研究、同一批 3,000 outcomes 零额外 GPU 成本）**：
+  1. **对齐 AWM 多样性与重工具覆盖（`DEC-021`）**：AWM 原论文（arXiv:2602.10090v2）在 526 env / 3,315 tasks 上训练，环境多样性 10→100→526 单调提升泛化且约 27% 任务始终未解出；静态 270 题小池在 80-step 下会高频重复且易丢弃 `bucket_heavy`（`>42 tools`）难题。因此在 `pool_builder.py` 修正 `MAX_MODEL_LEN=24576`、保留默认 `selection_policy="mixed_only"` fail-closed 契约不变的同时，将 `mixed_plus_frontier` 补齐逻辑升级为 **`bucket_heavy` 保比例 + 跨 scenario 轮询最大化环境多样性**：
+     - 产出诚实命名的 **`runs/pool_mixed_pure/pool_mixed_<N>.jsonl`**（100% `0<pass<4` 最大可行规模，绝不冒充 2000）；
+     - 产出预登记正式 80-step RL 池 **`runs/pool_frontier_1280/pool_frontier_1280.jsonl`**（`1,280` 题 = `batch_size=16 × 80 steps` 精确 1.0 epoch，`0% all_pass`、`0% dropped_5xx`、`16.5%` 三子类均衡 boundary，包含全部 `~235` 条 `mixed` normal + 多样性抽样的 `0/4` 非 infra frontier normal），并完整留存 3,000 候选全量 `all_candidate_outcomes.jsonl` 与 `MANIFEST.sha256`。
+  2. **解开 GVPO-TACA 与 `filter_groups` 冲突（`DEC-023`）**：参考 DAPO Dynamic Sampling（arXiv:2503.14476）与 Online Difficulty Filtering（EACL 2026），若主对比同时开启 `filter_groups.enable=true, metric=r_task`，`0/8` 全失败组会在进 `compute_advantage` 前被整组丢弃，导致 GVPO-TACA 在零方差组的 `hard` 轮恢复机制完全没有触发机会。因此明确分层：
+     - **第一优先级主对比（方案 A，旗舰立意）**：在 `pool_frontier_1280` 上设 **`algorithm.filter_groups.enable=false`** 对比 `Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，同时保留完整 `0/8` 零方差组恢复与 mixed 组内轮级重加权，且两臂无补采开销、wall-clock 公平；
+     - **第二优先级消融（方案 B，DAPO 对齐）**：显式对照 `filter_groups.enable=true, metric=turn_metric`（保留含 hard 信号的 `0/8` 组、过滤纯死组与饱和 `8/8` 组）与 `metric=r_task`（纯 DAPO 终局过滤，TACA 仅作用于 mixed 组内重加权）；每步记录 `all_pass` / `0-pass` 组占比监控静态池老化（若 `all_pass` 迅速飙升则参考 SWE 长程 RL arXiv:2508.03501 在阶段间用新模型刷新难度分层）。
+  3. **Arm 0 SFT 过程质量与每题去主导精选（`DEC-022`）**：参考 WebSailor RFT（arXiv:2507.02592）、TopoCurate（arXiv:2603.01714）、TQS（EMNLP 2026 Findings）与 WebSTAR（ACL 2026），实测原始 verified 成功轨迹约 70–75% 被简单 `4/4` 全对任务主导。在不引入 LLM judge 且不放松严格 verifier/schema/声明工具/零 unseen 检查的前提下，已在 `src/gate5b/arm0_sft.py` 与 `scripts/build_arm0_sft_dataset.py` 落地：
+     - 关联 screening `outcomes.jsonl` 限制 **`all_pass (4/4)` 每题最多 `1` 条、`mixed (1..3/4)` 每题最多 `2` 条**；
+     - 确定性结构质量排序：同题内优先保留 `mixed` 中的错误恢复轨迹（`had_error_recovery`）、更少重复完全相同工具调用、高效轮次，并按 `--max-dup-tool-calls 2` 剔除明显重复循环；
+     - 传入 `--tokenizer-path` 显式按 `<=24576` tokens 预过滤，在 `arm0_sft_meta.json` 全量记录每题重数、env/task/bucket 覆盖率、mixed/all_pass 比例、错误恢复条数与拒绝原因分类；SFT 完成后同步监控 Track B 合规拒答是否退化。
 
 ---
 

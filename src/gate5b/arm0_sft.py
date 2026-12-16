@@ -278,6 +278,76 @@ def validate_trajectory_sample(
     }
 
 
+def _structural_quality(sample: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministic structural trajectory quality metrics (no LLM judge)."""
+    messages = sample.get("messages") or []
+    tool_calls: list[tuple[str, str]] = []
+    n_assistant_turns = 0
+    had_tool_error = False
+    for m in messages:
+        role = str(m.get("role", ""))
+        if role == "assistant":
+            n_assistant_turns += 1
+            for call in m.get("tool_calls") or []:
+                fn = call.get("function") if isinstance(call.get("function"), Mapping) else {}
+                name = str(fn.get("name", "") or "")
+                args_s = str(fn.get("arguments", "") or "")
+                tool_calls.append((name, args_s))
+        elif role == "tool":
+            low = str(m.get("content", "") or "").lower()
+            if any(tok in low for tok in ('"error"', "error calling", "status code: 4", "status code: 5", "validation error", "not found")):
+                had_tool_error = True
+    seen_calls: set[tuple[str, str]] = set()
+    dup_calls = 0
+    max_consec_dup = 0
+    cur_consec = 0
+    prev_call: tuple[str, str] | None = None
+    for call in tool_calls:
+        if call in seen_calls:
+            dup_calls += 1
+        seen_calls.add(call)
+        if call == prev_call:
+            cur_consec += 1
+            max_consec_dup = max(max_consec_dup, cur_consec)
+        else:
+            cur_consec = 0
+        prev_call = call
+    # Recovery means a tool returned an error, yet the trajectory still passed official verify.
+    return {
+        "n_assistant_turns": n_assistant_turns,
+        "n_tool_calls": len(tool_calls),
+        "unique_tool_calls": len(seen_calls),
+        "dup_tool_calls": dup_calls,
+        "max_consec_dup_tool_calls": max_consec_dup,
+        "had_error_recovery": bool(had_tool_error and len(tool_calls) >= 2),
+    }
+
+
+def _load_outcomes_class_map(outcomes_path: str | Path | None) -> dict[tuple[str, int], dict[str, Any]]:
+    if outcomes_path is None:
+        return {}
+    p = Path(outcomes_path)
+    if not p.is_file():
+        raise Arm0SftError(f"outcomes_path missing: {p}")
+    mapping: dict[tuple[str, int], dict[str, Any]] = {}
+    for ln in p.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        row = json.loads(ln)
+        if str(row.get("boundary_mode", "normal")) != "normal":
+            continue
+        sc = str(row.get("scenario", "") or "")
+        tidx = _strict_int(row.get("task_idx"))
+        if not sc or tidx is None:
+            continue
+        mapping[(sc, tidx)] = {
+            "candidate_class": str(row.get("candidate_class") or row.get("normalized_class") or ""),
+            "pass_count": row.get("pass_count"),
+            "bucket": str(row.get("bucket") or ""),
+        }
+    return mapping
+
+
 def _dedup_key(sample: Mapping[str, Any]) -> str:
     payload = {
         "scenario": sample["scenario"],
@@ -299,6 +369,12 @@ def build_arm0_sft_dataset(
     seed: int | None = None,
     verify_frozen_sha: bool = True,
     require_exact_counts: bool = True,
+    outcomes_path: str | Path | None = None,
+    max_per_task_all_pass: int | None = None,
+    max_per_task_mixed: int | None = None,
+    max_dup_tool_calls: int | None = None,
+    tokenizer_path: str | Path | None = None,
+    max_seq_len: int | None = None,
 ) -> dict[str, Any]:
     cfg = load_arm0_config(config_path)
     validate_arm0_config(cfg)
@@ -313,6 +389,14 @@ def build_arm0_sft_dataset(
         (str(r.get("scenario")), int(r.get("task_idx"))): r for r in clean_rows
     }
     clean_pairs = set(clean_source_rows)
+    outcomes_map = _load_outcomes_class_map(outcomes_path)
+
+    tokenizer = None
+    seq_limit = int(max_seq_len if max_seq_len is not None else (cfg.get("max_seq_len") or 24576))
+    if tokenizer_path is not None:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_path), local_files_only=True)
 
     traj_path = Path(trajectories_path)
     if not traj_path.exists():
@@ -332,10 +416,16 @@ def build_arm0_sft_dataset(
     if not raw_samples:
         raise Arm0SftError("trajectories file is empty")
 
-    kept: list[dict[str, Any]] = []
+    validated: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    rejection_counts: dict[str, int] = {}
     dedup_seen: set[str] = set()
     duplicates = 0
+
+    def _reject(idx: int, reason_cat: str, detail: str) -> None:
+        rejection_counts[reason_cat] = rejection_counts.get(reason_cat, 0) + 1
+        rejected.append({"index": idx, "category": reason_cat, "reason": detail})
+
     for i, raw in enumerate(raw_samples):
         try:
             sample = validate_trajectory_sample(
@@ -347,19 +437,151 @@ def build_arm0_sft_dataset(
                 clean_source_rows=clean_source_rows,
             )
         except Arm0SftError as exc:
-            rejected.append({"index": i, "reason": str(exc)})
+            _reject(i, "validation_error", str(exc))
             continue
         key = _dedup_key(sample)
         if key in dedup_seen:
             duplicates += 1
-            rejected.append({"index": i, "reason": "duplicate canonical trajectory"})
+            _reject(i, "duplicate_canonical", "duplicate canonical trajectory")
             continue
         dedup_seen.add(key)
-        kept.append(sample)
+
+        qual = _structural_quality(sample)
+        if max_dup_tool_calls is not None and qual["dup_tool_calls"] > int(max_dup_tool_calls):
+            _reject(
+                i,
+                "excessive_dup_tool_calls",
+                f"dup_tool_calls={qual['dup_tool_calls']} > max_dup_tool_calls={max_dup_tool_calls}",
+            )
+            continue
+        seq_tokens: int | None = None
+        if tokenizer is not None:
+            rendered = tokenizer.apply_chat_template(
+                sample["messages"],
+                tools=sample["tools"],
+                tokenize=False,
+                add_generation_prompt=False,
+            )
+            seq_tokens = len(tokenizer.encode(rendered, add_special_tokens=False))
+            if seq_tokens > seq_limit:
+                _reject(i, "seq_len_over_cap", f"seq_tokens={seq_tokens} > max_seq_len={seq_limit}")
+                continue
+
+        pair = (sample["scenario"], int(sample["task_idx"]))
+        src_row = clean_source_rows.get(pair, {})
+        num_tools = int(src_row.get("num_tools") or sample["tools_schema_count"] or 0)
+        bucket = "bucket_std" if num_tools <= 42 else "bucket_heavy"
+        out_info = outcomes_map.get(pair, {})
+        sample["quality"] = qual
+        sample["seq_tokens"] = seq_tokens
+        sample["bucket"] = out_info.get("bucket") or bucket
+        sample["candidate_class"] = out_info.get("candidate_class") or "unknown"
+        sample["pass_count"] = out_info.get("pass_count")
+        sample["_input_index"] = i
+        sample["_dedup_key"] = key
+        validated.append(sample)
+
+    # Group by (scenario, task_idx) for per-task multiplicity cap & structural ranking
+    by_task: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for s in validated:
+        by_task.setdefault((s["scenario"], int(s["task_idx"])), []).append(s)
+
+    kept: list[dict[str, Any]] = []
+    for pair in sorted(by_task.keys()):
+        group = by_task[pair]
+        c_cls = group[0]["candidate_class"]
+        if c_cls == "all_pass":
+            cap = max_per_task_all_pass
+        elif c_cls == "mixed":
+            cap = max_per_task_mixed
+        else:
+            # Fallback when outcomes_path not provided: infer from group multiplicity
+            cap = max_per_task_all_pass if (len(group) >= 4 and max_per_task_all_pass is not None) else max_per_task_mixed
+        # Rank within task: prefer error recovery (for mixed), fewer duplicate calls, cleaner turn count
+        ranked = sorted(
+            group,
+            key=lambda s: (
+                0 if (s["candidate_class"] == "mixed" and s["quality"]["had_error_recovery"]) else 1,
+                int(s["quality"]["dup_tool_calls"]),
+                int(s["quality"]["max_consec_dup_tool_calls"]),
+                int(s["quality"]["n_assistant_turns"]),
+                str(s["_dedup_key"]),
+            ),
+        )
+        if cap is not None and int(cap) > 0 and len(ranked) > int(cap):
+            for dropped in ranked[int(cap) :]:
+                _reject(
+                    int(dropped["_input_index"]),
+                    f"per_task_cap_{c_cls}",
+                    f"exceeded per-task cap={cap} for ({pair[0]}, {pair[1]}, class={c_cls})",
+                )
+            ranked = ranked[: int(cap)]
+        kept.extend(ranked)
+
     if not kept:
         raise Arm0SftError(
             f"no verified successful trajectories passed filters (input={len(raw_samples)}, rejected={len(rejected)})"
         )
+
+    # Curation diagnostics
+    task_mult: dict[str, int] = {}
+    class_counts: dict[str, int] = {}
+    bucket_counts: dict[str, int] = {"bucket_std": 0, "bucket_heavy": 0}
+    turns_list: list[int] = []
+    tools_list: list[int] = []
+    dup_list: list[int] = []
+    recovery_count = 0
+    seq_tok_list: list[int] = []
+    for s in kept:
+        tk = f"{s['scenario']}|{s['task_idx']}"
+        task_mult[tk] = task_mult.get(tk, 0) + 1
+        cc = str(s["candidate_class"])
+        class_counts[cc] = class_counts.get(cc, 0) + 1
+        bk = str(s["bucket"])
+        bucket_counts[bk] = bucket_counts.get(bk, 0) + 1
+        q = s["quality"]
+        turns_list.append(int(q["n_assistant_turns"]))
+        tools_list.append(int(q["n_tool_calls"]))
+        dup_list.append(int(q["dup_tool_calls"]))
+        if q["had_error_recovery"]:
+            recovery_count += 1
+        if s["seq_tokens"] is not None:
+            seq_tok_list.append(int(s["seq_tokens"]))
+
+    def _stat_summary(vals: list[int]) -> dict[str, Any]:
+        if not vals:
+            return {"count": 0}
+        sv = sorted(vals)
+        n = len(sv)
+        return {
+            "count": n,
+            "mean": round(sum(sv) / n, 2),
+            "p50": sv[int(0.50 * (n - 1))],
+            "p90": sv[int(0.90 * (n - 1))],
+            "max": sv[-1],
+        }
+
+    curation_stats = {
+        "outcomes_path": str(outcomes_path) if outcomes_path is not None else None,
+        "max_per_task_all_pass": max_per_task_all_pass,
+        "max_per_task_mixed": max_per_task_mixed,
+        "max_dup_tool_calls": max_dup_tool_calls,
+        "max_seq_len_filter": seq_limit if tokenizer is not None else None,
+        "unique_tasks": len(task_mult),
+        "unique_envs": len({s["scenario"] for s in kept}),
+        "per_task_multiplicity_hist": {
+            str(m): sum(1 for v in task_mult.values() if v == m)
+            for m in sorted(set(task_mult.values()))
+        },
+        "candidate_class_counts": class_counts,
+        "bucket_counts": bucket_counts,
+        "error_recovery_trajectories": recovery_count,
+        "turns_stats": _stat_summary(turns_list),
+        "tool_calls_stats": _stat_summary(tools_list),
+        "dup_tool_calls_stats": _stat_summary(dup_list),
+        "seq_tokens_stats": _stat_summary(seq_tok_list),
+        "rejection_counts_by_category": rejection_counts,
+    }
 
     all_check_rows = [
         {
@@ -413,7 +635,8 @@ def build_arm0_sft_dataset(
         "duplicates_dropped": duplicates,
         "rejected_count": len(rejected),
         "rejected_reasons_sample": rejected[:20],
-        "pipeline": "base rollouts -> official verifier r_task>0 & verified metadata -> dedup & declared-tool filter -> SFT JSONL",
+        "curation_stats": curation_stats,
+        "pipeline": "base rollouts -> official verifier r_task>0 & verified metadata -> structural quality & per-task multiplicity curation -> dedup & declared-tool filter -> SFT JSONL",
         "zero_unseen_overlap_verified": True,
         "unseen_overlap_audit": ov,
         "dataset_path": str(train_jsonl),
@@ -442,6 +665,7 @@ def build_arm0_sft_dataset(
         "total_samples": len(kept),
         "duplicates_dropped": duplicates,
         "rejected_count": len(rejected),
+        "curation_stats": curation_stats,
         "zero_unseen_overlap_verified": True,
         "manifest_verify": verification,
     }

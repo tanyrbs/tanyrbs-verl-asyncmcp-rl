@@ -35,6 +35,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--train-csv", type=Path, default=TRAIN_CSV_PATH)
     ap.add_argument("--unseen-csv", type=Path, default=UNSEEN_CSV_PATH)
     ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--outcomes-jsonl", type=Path, default=None, help="Optional screening outcomes.jsonl for mixed vs all_pass per-task capping")
+    ap.add_argument("--max-per-task-all-pass", type=int, default=None, help="Max trajectories per all_pass (4/4) task (e.g. 1)")
+    ap.add_argument("--max-per-task-mixed", type=int, default=None, help="Max trajectories per mixed (1..3/4) task (e.g. 2)")
+    ap.add_argument("--max-dup-tool-calls", type=int, default=None, help="Filter trajectories with >N identical repeated tool calls (e.g. 2)")
+    ap.add_argument("--tokenizer-path", type=Path, default=None, help="Optional local tokenizer path to pre-filter rendered tokens <= max_seq_len")
+    ap.add_argument("--max-seq-len", type=int, default=None, help="Override max_seq_len token filter (default from arm0_sft.yaml)")
     ap.add_argument("--no-verify-frozen-sha", action="store_true")
     return ap.parse_args(argv)
 
@@ -50,6 +56,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             unseen_csv=args.unseen_csv,
             seed=args.seed,
             verify_frozen_sha=not bool(args.no_verify_frozen_sha),
+            outcomes_path=args.outcomes_jsonl,
+            max_per_task_all_pass=args.max_per_task_all_pass,
+            max_per_task_mixed=args.max_per_task_mixed,
+            max_dup_tool_calls=args.max_dup_tool_calls,
+            tokenizer_path=args.tokenizer_path,
+            max_seq_len=args.max_seq_len,
         )
     except Exception as exc:  # noqa: BLE001
         print(

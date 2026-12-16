@@ -700,6 +700,65 @@ def _select_mixed(
     return ranked[:target]
 
 
+def _select_diverse_frontier(
+    rows: Sequence[Mapping[str, Any]],
+    target: int,
+    *,
+    seed: int,
+    label: str,
+    max_std: int = STD_MAX_NUM_TOOLS,
+) -> list[Mapping[str, Any]]:
+    """Select frontier (0/4) rows preserving bucket_heavy ratio and maximizing unique scenario diversity."""
+    if len(rows) < target:
+        raise PoolBuildError(
+            f"insufficient frontier outcomes for {label}: have {len(rows)}, need {target}"
+        )
+    if target <= 0:
+        return []
+
+    def _order_round_robin_env(bucket_rows: Sequence[Mapping[str, Any]], sub_seed: int) -> list[Mapping[str, Any]]:
+        by_sc: dict[str, list[Mapping[str, Any]]] = {}
+        for r in bucket_rows:
+            by_sc.setdefault(str(r.get("scenario", "")), []).append(r)
+        sc_keys = sorted(
+            by_sc.keys(),
+            key=lambda sc: (hashlib.sha256(f"{sub_seed}:sc:{sc}".encode("utf-8")).hexdigest(), sc),
+        )
+        for sc in sc_keys:
+            by_sc[sc].sort(
+                key=lambda r: (
+                    hashlib.sha256(f"{sub_seed}:{r['prompt_id']}".encode("utf-8")).hexdigest(),
+                    str(r["prompt_id"]),
+                )
+            )
+        ordered: list[Mapping[str, Any]] = []
+        depth = 0
+        while len(ordered) < len(bucket_rows):
+            progressed = False
+            for sc in sc_keys:
+                if depth < len(by_sc[sc]):
+                    ordered.append(by_sc[sc][depth])
+                    progressed = True
+            if not progressed:
+                break
+            depth += 1
+        return ordered
+
+    std_rows = [r for r in rows if int(r.get("num_tools") or 0) <= max_std]
+    heavy_rows = [r for r in rows if int(r.get("num_tools") or 0) > max_std]
+    heavy_target = int(round(target * len(heavy_rows) / max(1, len(rows))))
+    if heavy_rows and target >= 2:
+        heavy_target = min(len(heavy_rows), max(1, heavy_target))
+    else:
+        heavy_target = min(len(heavy_rows), heavy_target)
+    std_target = min(len(std_rows), target - heavy_target)
+    if std_target + heavy_target < target:
+        heavy_target = min(len(heavy_rows), target - std_target)
+    picked_std = _order_round_robin_env(std_rows, seed)[:std_target]
+    picked_heavy = _order_round_robin_env(heavy_rows, seed + 31)[:heavy_target]
+    return list(picked_std) + list(picked_heavy)
+
+
 def _select_mixed_or_frontier(
     mixed_rows: Sequence[Mapping[str, Any]],
     all_fail_rows: Sequence[Mapping[str, Any]],
@@ -722,7 +781,7 @@ def _select_mixed_or_frontier(
             f"mixed={len(mixed_rows)}, all_fail={len(all_fail_rows)}, need={target}"
         )
     ranked_mixed = _select_mixed(mixed_rows, len(mixed_rows), seed=seed, label=label)
-    ranked_frontier = _select_mixed(
+    ranked_frontier = _select_diverse_frontier(
         all_fail_rows, need_frontier, seed=seed + 17, label=f"{label}_frontier"
     )
     return list(ranked_mixed) + list(ranked_frontier)
