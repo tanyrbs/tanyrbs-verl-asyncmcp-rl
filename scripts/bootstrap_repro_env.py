@@ -346,15 +346,33 @@ def render_install_commands(lock: Mapping[str, Any]) -> str:
         lines.append(
             f'"$VERL_VENV/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cu130 "torch=={torch_ver}"'
         )
+    flash_ver = other_verl.pop("flash-attn", None)
     if other_verl:
         pins = " ".join(f'"{name}=={ver}"' for name, ver in other_verl.items())
         lines.append(f'"$VERL_VENV/bin/python" -m pip install {pins}')
+    # Runtime deps required by verl v1 (TaskRunnerV1/TransferQueue/TileLang) when
+    # installing verl with --no-deps so locked torch/vllm/transformers are untouched.
+    lines.append(
+        '"$VERL_VENV/bin/python" -m pip install '
+        '"TransferQueue==0.2.0" "tensordict==0.14.3" "httpx==0.29.0" "aiohttp==3.14.5" '
+        'torchdata einops pyzmq codetiming hydra-core omegaconf pyyaml pandas pyarrow '
+        'datasets accelerate sentencepiece protobuf scipy dill pybind11 pylatexenc '
+        'wandb tensorboard tilelang'
+    )
+    if flash_ver:
+        # Verified prebuilt cu130+torch2.14+cp312 wheel (avoids nvcc source build / 404 tags).
+        lines.append(
+            '"$VERL_VENV/bin/python" -m pip install --no-deps '
+            '"https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/'
+            'v0.10.0/flash_attn-2.8.3%2Bcu130torch2.14-cp312-cp312-linux_x86_64.whl"'
+        )
     if verl_editable_ver:
         lines.append(
             f"# locked editable package (installed from pinned git checkout): verl=={verl_editable_ver}"
         )
     lines += [
         '"$VERL_VENV/bin/python" -m pip install --no-deps -e "$VERL_DIR"',
+        '"$VERL_VENV/bin/python" -m pip install --no-deps -e "$PWD"',
         "",
         f"# --- [profile: openenv] python=={openenv['python']} ---",
         'OPENENV_VENV="$WORK_ROOT/gate5b-openenv"',
@@ -364,8 +382,14 @@ def render_install_commands(lock: Mapping[str, Any]) -> str:
     if openenv["packages"]:
         pins = " ".join(f'"{name}=={ver}"' for name, ver in openenv["packages"].items())
         lines.append(f'"$OPENENV_VENV/bin/python" -m pip install {pins}')
+    # Runtime deps required by OpenEnv@be4c714 (llm_client->openai, websockets)
+    # and eval_base_awm_unseen.py (transformers AutoTokenizer + jinja2 chat template).
     lines += [
+        '"$OPENENV_VENV/bin/python" -m pip install '
+        '"transformers==5.18.0" jinja2 openai websockets requests aiohttp '
+        'fastapi uvicorn pydantic httpx pyyaml',
         '"$OPENENV_VENV/bin/python" -m pip install --no-deps -e "$OPENENV_DIR"',
+        '"$OPENENV_VENV/bin/python" -m pip install --no-deps -e "$PWD"',
         "",
         f"# --- [profile: bfcl] python=={bfcl['python']} ---",
         'BFCL_VENV="$WORK_ROOT/gate5b-bfcl"',
@@ -377,9 +401,11 @@ def render_install_commands(lock: Mapping[str, Any]) -> str:
         lines.append(f'"$BFCL_VENV/bin/python" -m pip install {pins}')
     lines += [
         "",
-        "# --- verify each isolated venv against environment.lock ---",
+        "# --- verify each isolated venv against environment.lock + live imports ---",
         '"$VERL_VENV/bin/python" scripts/bootstrap_repro_env.py --check-env --profile verl',
+        '"$VERL_VENV/bin/python" -c "import torch, vllm, flash_attn, torchdata, transfer_queue, verl, gate5b; print(\'VERL_IMPORTS_OK\')"',
         '"$OPENENV_VENV/bin/python" scripts/bootstrap_repro_env.py --check-env --profile openenv',
+        '"$OPENENV_VENV/bin/python" -c "import sys, jinja2, openai, transformers; sys.path[:0]=[\'$OPENENV_DIR/src\',\'$OPENENV_DIR/envs\']; from agent_world_model_env.server.awm_environment import AWMEnvironment; print(\'OPENENV_IMPORTS_OK\')"',
         '"$BFCL_VENV/bin/python" scripts/bootstrap_repro_env.py --check-env --profile bfcl',
     ]
     return "\n".join(lines) + "\n"

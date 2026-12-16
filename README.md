@@ -1,6 +1,6 @@
 # AsyncMCP-RL-v2
 
-> **当前状态（2026-12-16，代码提交 `ddb1d12` 已推 `origin/main`）**：已完成 Colab `1×L4` 真实环境 **Step 0 探针（P1–P4）**、全量 `Qwen3-4B-Instruct-2507` **GPU Sync 1-step**（`runs/gpu_sync_1step_fsdp2`）、**`colocate_async` 2-step**（`runs/gpu_async_2step_fsdp2`）与 **Stage 2 20-step `n=8` Pilot**（`runs/pilot_20step_n8_fsdp2`）闭环验证（采用 `fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65`，全部证据已备份至 Drive），并依据 Pilot 数据完成 4 项工程拍板（维持 `2048`、单进程 + TTL reaper、保留 GVPO-TACA、归档 GiGPO 负结论）。下一步按 [HANDOFF.md](HANDOFF.md) 推进 **Stage 3（筛选池构建、正式 80-step 训练与 AWM-Unseen / BFCL 评测）**；80-step 训练、`4×4090` 多卡、Arm 0 SFT 与完整评测尚未完成。
+> **当前状态（2026-12-16，已同步 `origin/main`）**：已完成 Colab `1×L4` 真实环境 **Step 0 探针（P1–P4）**、全量 `Qwen3-4B-Instruct-2507` **Sync 1-step / `colocate_async` 2-step / Stage 2 20-step `n=8` Pilot**，并已在 **Colab `A100-SXM4-40GB`** 实证通过 **`max_turns=20` + `max_response_length=16384` + `max_model_len=24576` + `fsdp2 bf16 offload_policy=false`** 2-step `colocate_async` 闭环（`runs/a100_probe_16k_nooffload`，稳态 `51.2s/step`，峰值 VRAM 仅 `16.73 / 40 GiB`，全部证据已备份 Drive）。已拍板单进程 server + TTL reaper、保留 GVPO-TACA、归档 GiGPO 负结论，并已将 A100 排查出的三 venv 缺失运行时依赖与 `flash_attn` `v0.10.0` wheel 固化进 `scripts/bootstrap_repro_env.py`。下一步按 [HANDOFF.md](HANDOFF.md) §2 阶段 3 在 A100 40GB 推进：**锁定 `16384/24576` Base 复测 → 高并发 screening 构建 `pool_prod_2000` → Arm 0 SFT → 80-step 核心消融与 `AWM-Unseen` / `BFCL` / $\tau^2$-bench 评测**。
 
 多轮有状态 MCP 工具智能体 RL（`Qwen3-4B-Instruct-2507` + `verl@9cd40aa` v1 + Ray + TransferQueue + `OpenEnv@be4c714` AWM-1K）。
 
@@ -49,8 +49,9 @@ python scripts/bootstrap_repro_env.py --ensure-openenv-readonly "$HOME/OpenEnv-p
 
 ```bash
 python scripts/bootstrap_repro_env.py --print-install-commands > /tmp/install_env.sh
-bash /tmp/install_env.sh       # $WORK_ROOT 默认 $HOME/.venvs；生成 gate5b-verl / gate5b-openenv / gate5b-bfcl
-# 在各 venv 内校验：
+bash /tmp/install_env.sh       # $WORK_ROOT 默认 $HOME/.venvs；生成 gate5b-verl / gate5b-openenv / gate5b-bfcl，
+                               # 已内置全部 --no-deps 缺失运行时依赖（torchdata/jinja2/openai/transformers/v0.10.0 flash_attn 等）与 live import 强校验
+# 如需单独复检各 venv：
 "$HOME/.venvs/gate5b-verl/bin/python" scripts/bootstrap_repro_env.py --check-env --profile verl
 ```
 Windows 本地只做 CPU/静态检查；训练与真实评测在 Linux（Colab / AutoDL）执行。
@@ -106,11 +107,13 @@ MyDrive/AsyncMCP-RL/
 │   ├── bfcl_runs/run1/                      # BFCL v4 Path B Run 1 20类 raw=66.55%（summary_scores.json SHA a16515ac...；false_refusal.json SHA 4b272ec8...）
 │   ├── local_evidence_extra/                # multi_turn long_context / miss_func / miss_param 压缩结果与得分
 │   └── artifacts/ & logs/                   # awm_unseen_250.csv (546c4634...)、bfcl_run1.sh、历史 eval 脚本与日志
-├── runs/                              # Colab 1×L4 实证实验归档（v2 主线）
+├── runs/                              # Colab 1×L4 / A100 实证实验归档（v2 主线）
 │   ├── step0_probe/                         # Step 0 探针 P1–P4（summary.json SHA 2e59147f...）
-│   ├── gpu_sync_1step_fsdp2/                # 全量 4B Sync 1-step（manifest.json SHA 79872bef...）
-│   ├── gpu_async_2step_fsdp2/               # 全量 4B colocate_async 2-step（manifest.json SHA b66057da...）
-│   └── pilot_20step_n8_fsdp2/               # Stage 2 20-step n=8 Pilot（pilot_summary.json SHA 20954d1c...）
+│   ├── gpu_sync_1step_fsdp2/                # 1×L4 全量 4B Sync 1-step（manifest.json SHA 79872bef...）
+│   ├── gpu_async_2step_fsdp2/               # 1×L4 全量 4B colocate_async 2-step（manifest.json SHA b66057da...）
+│   ├── pilot_20step_n8_fsdp2/               # 1×L4 Stage 2 20-step n=8 Pilot（pilot_summary.json SHA 20954d1c...）
+│   ├── base_awm_unseen_20t/                 # A100 Base AWM-Unseen-250 过渡 8192/16384 口径（Avg@4=18.20%，summary.json SHA de9a9d10...）
+│   └── a100_probe_16k_nooffload/            # A100 40GB 16384/24576 + offload_policy=false 2-step 实证（manifest.json SHA c52a4dcc...）
 ├── audit_logs/                        # 历史 BFCL / vLLM 审计日志
 ├── repos/                             # OpenEnv.tar.gz、verl_src.tar.gz（历史快照；新流程优先 GitHub）
 └── colab_validation/ envs/ local_to_colab/ scripts/ wheelhouse/   # 历史 Colab 辅助目录
@@ -122,7 +125,9 @@ MyDrive/AsyncMCP-RL/
 | **Base W0 AWM-Unseen-250 (历史 6-turn)** | `baseline_eval_base_w0/2026-12-15_0050/awm_runs/base_avg4/summary.json` (`e8edda215d878f36b2ec89a3de05462b97f7a59a696c18155ad28871ab4a0e8b`)；`manifest.json` (`f71ccbb9278fd30dde874d83a7b60f3fb6f89b2fda1361fe12f9953652d53226`) | `Avg@4=21.60%` `[16.21%, 27.35%]`、`infra=0`；历史 `max_turns=6` 口径，横向对比新 `max_turns=20` 臂前在 A100 补跑新版 Base |
 | **Step 0 探针 (P1–P4)** | `runs/step0_probe/summary.json` (`2e59147fc5be0b7bc9bbcb443b0e795983bbe06fe8f312912d63eb065998a9d5`) | 真实 `OpenEnv@be4c714` + `Qwen3-4B-Instruct-2507` tokenizer 全通 |
 | **GPU Sync 1-step & Async 2-step** | `runs/gpu_sync_1step_fsdp2/manifest.json` (`79872bef...`)；`runs/gpu_async_2step_fsdp2/manifest.json` (`b66057da...`) | `1×L4` 全量 4B FSDP2 `bf16 + offload_policy=true` 闭环零 OOM |
-| **Stage 2 20-step `n=8` Pilot** | `runs/pilot_20step_n8_fsdp2/pilot_summary.json` (`20954d1cbf7a50052d5bdd800138ab2954683dd4f49ab1c5eac7a5c32960bba8`) | 40 组 / 326 轨迹，GVPO-TACA 有效组 `4.5×`，GiGPO 锚点率 `0.0%` 归档 |
+| **Stage 2 20-step `n=8` Pilot** | `runs/pilot_20step_n8_fsdp2/pilot_summary.json` (`20954d1cbf7a50052d5bdd800138ab2954683dd4f49ab1c5eac7a5c32960bba8`) | `1×L4` 40 组 / 326 轨迹，GVPO-TACA 有效组 `4.5×`，GiGPO 锚点率 `0.0%` 归档 |
+| **A100 Base AWM-Unseen (过渡 8192)** | `runs/base_awm_unseen_20t/summary.json` (`de9a9d10aaa1dfae0c2693eb5a455988a8c153da06491af066d017d8d06c0158`)；`manifest.json` (`463824e706ff616ba664fff6ff64a58e24adb8ff09945b86d344c06e3cf70527`) | `Avg@4=18.20%` `[13.91%, 22.61%]`（`435s`，Option A `protocol_error=17.6%`，`max_turns=20`）；锁定 `16384/24576` 后需补跑最终配对基线 |
+| **A100 40GB `16384/24576` 2-step 实证** | `runs/a100_probe_16k_nooffload/manifest.json` (`c52a4dcc55ae1063c873028cdab6fbb4488c2b135eeb5ceaa45e27146a6251d9`)；`verl_run.log` (`1e729bb4583a04f58c04ae80b0a18ff6c245c225d45f259180f0d519457783db`) | `fsdp2 bf16 offload_policy=false` 零 OOM，稳态 `51.2s/step`，峰值 VRAM `15.87/16.73 GB`（`<42%`），`sc_support_aligned=1.0` |
 
 ### Colab：挂载、下载、上传
 ```python

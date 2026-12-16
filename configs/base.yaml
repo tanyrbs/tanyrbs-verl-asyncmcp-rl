@@ -17,7 +17,7 @@ actor_rollout_ref:
     use_dynamic_bsz: true
     ppo_micro_batch_size: null
     ppo_micro_batch_size_per_gpu: null
-    ppo_max_token_len_per_gpu: 16384
+    ppo_max_token_len_per_gpu: 24576
     use_rollout_log_probs: true
     loss_agg_mode: seq-mean-token-sum-norm
     # verl native loss normalizer: seq-mean-token-sum-norm divides per-sequence
@@ -93,8 +93,8 @@ actor_rollout_ref:
     data_parallel_size: 1
     pipeline_model_parallel_size: 1
     gpu_memory_utilization: 0.55
-    max_model_len: 16384
-    max_num_batched_tokens: 16384
+    max_model_len: 24576
+    max_num_batched_tokens: 24576
     engine_kwargs:
       vllm:
         max_logprobs: 64
@@ -123,11 +123,11 @@ data:
   val_batch_size: null
   # Prompt length covers the real AWM prompt distribution (baseline p50=4497,
   # max=7093); never fail-close normal tasks on an arbitrary 3840 cap.
-  # Response length (includes tool observations) aligns 8192+8192=16384 with
-  # max_model_len for 20-turn tool RL (override to 16384 + max_model_len=24576
-  # on A100 80GB).
+  # Shared trajectory container (assistant + tool observations) is 16384 with
+  # max_model_len=24576 (8192 + 16384), verified zero-OOM on A100-SXM4-40GB
+  # (fsdp2 bf16, offload_policy=false, peak 15.5/16.6 GB).
   max_prompt_length: 8192
-  max_response_length: 8192
+  max_response_length: 16384
   shuffle: true
   dataloader_num_workers: 0
   return_raw_chat: true

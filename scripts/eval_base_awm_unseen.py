@@ -3,9 +3,9 @@
 
 Protocol comes from configs/eval/awm_unseen.yaml (CLI flags override):
 80 envs / 250 tasks, fixed T=0.6, 4 frozen seeds (2026-2029), turn/response
-budgets strictly aligned with training (max_turns=20 upper bound, per-turn
-max_tokens=512, shared trajectory container max_response_tokens=8192 counting
-BOTH assistant completions and tool observations, max_context=16384).
+budgets aligned with training (max_turns=20 upper bound, per-turn max_tokens=512,
+shared trajectory container max_response_tokens=16384 counting BOTH assistant
+completions and tool observations, max_context=24576).
 Headline is task-weighted Avg@4 = sum(r_task)/sum(rows) with an 80-env
 cluster ratio bootstrap (B=10,000); env-equal-weighted mean is diagnostic only.
 The eval r_task scale remains binary 0/1 (complete -> 1.0, otherwise 0.0;
@@ -104,8 +104,8 @@ DEFAULT_CONFIG = {
     "max_turns": 20,
     "max_tokens": 512,
     "max_parallel_calls": 1,
-    "max_response_tokens": 8192,
-    "max_context": 16384,
+    "max_response_tokens": 16384,
+    "max_context": 24576,
     "concurrency": 24,
     "bootstrap": dict(DEFAULT_BOOTSTRAP),
 }

@@ -1,6 +1,6 @@
 # Handoff（当前状态与实验推进手册）
 
-> 更新日期：2026-12-16｜基准分支：`master`（远端 `origin/main`）｜最近代码提交：**`ddb1d12`**（已 push）
+> 更新日期：2026-12-16｜基准分支：`master`（远端 `origin/main`）｜核心配置锁定：**`max_turns=20 / max_tokens_per_turn=512 / max_response_length=16384 / max_model_len=24576`**（已在 Colab `A100-SXM4-40GB` 实证零 OOM，见 §1.2）
 > 仓库：`https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git`（单仓库：根目录为项目代码，`verl/` 为内置固定源码，无 patch 文件）。
 > 必读：`PROTOCOL.md`（硬底线与默认方案）、`DECISIONS.md`（已生效与数据驱动决策）、`DESIGN_v2.md`（配置字段与架构详情）。`DESIGN_v1.md` 与 `SFT_RL_DESIGN_v1.md` 为冻结历史快照。
 
@@ -21,8 +21,10 @@
 | `539f23d` | **Step 0 修复** | `gvpo_taca.py` 惰性导入 `torch`（避免 `gate5b-openenv` venv 启动报缺 `torch`）；`awm_env_server.py` 将 `openenv_dir/envs` 加入 `sys.path` |
 | `95c8be0` | **GPU 1-step 修复** | 根 `.gitignore` 锚定 `/models/` `/envs/` `/outputs/` `/checkpoints/`，补全之前被误忽略的内置上游 `verl/verl/workers/engine/{fsdp,megatron}/models/` 与 `verl/tests/{models,special_e2e/envs}/` |
 | `ddb1d12` | **Async 2-step 修复** | `scripts/awm_env_server.py` 新增 `--session-ttl-sec`（默认 `600s`）空闲孤儿会话非阻塞回收线程（`GET /health` 报 `reaped_sessions`）与 `SIGTERM` 优雅清理（退出时自动清空空 `owned_shm_root`），并在 Colab 真实 `OpenEnv@be4c714` 验证通过 |
+| `d93cd33` | **评测口径与诊断** | `scripts/eval_base_awm_unseen.py` 改为共享 `assistant+obs` 轨迹容器（越界 `observation_over_budget` 回滚），按 `assistant_budget_exhausted` / `observation_over_budget` / `max_turns_reached` / `protocol_error` 拆分统计；`awm_agent_loop.py` 补 `max_turns_reached`、`runner_manifest.py` 写入 `response_budget_scope` |
+| **本批次** | **A100 16k 锁定 + 依赖修复** | 经 Colab `A100-SXM4-40GB` 实证 `16384/24576 + offload_policy=false` 稳定零 OOM（峰值仅 `16.73/40 GiB`，稳态 `51.2s/step`），同步升级 `configs/base.yaml`、`configs/eval/awm_unseen.yaml`、`scripts/eval_base_awm_unseen.py`、`configs/arms/arm0_sft.yaml` 至 **`16384/24576`**；修复 `scripts/bootstrap_repro_env.py` 缺失的运行时依赖（`torchdata`/`jinja2`/`openai`/`transformers`/预编译 `v0.10.0` `flash_attn` wheel + live import 校验），并清理全部文档过期口径 |
 
-### 1.2 Colab `1×L4` 真实 GPU / OpenEnv 已验证证据（全部已 `rsync` 备份至 Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/`）
+### 1.2 Colab `1×L4` & `1×A100-SXM4-40GB` 真实 GPU / OpenEnv 已验证证据（全部已 `rsync` 备份至 Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/`）
 
 - **真实硬件与三隔离环境**：`NVIDIA L4 (23034 MiB)`、`12 CPU Xeon 2.20GHz`、`52 GiB RAM`、`/dev/shm 26 GiB`、`ulimit -n 1048576`；`gate5b-verl`（`torch 2.14.0+cu130`, `vllm 0.35.0`, `peft 0.19.1`, `transformers 5.18.0`, `ray 2.55.1`, `flash-attn 2.8.3`, `verl 0.11.0.dev0`, `TransferQueue 0.2.0` (`import transfer_queue`), `httpx 0.29.0`, `aiohttp 3.14.5`）、`gate5b-openenv`（`OpenEnv@be4c714`, `fastapi-mcp 0.4.0`）、`gate5b-bfcl`（`bfcl-eval 2026.3.23`）全部通过 `bootstrap_repro_env.py --check-env`。
 - **Step 0 探针 P1–P4 全通**（`runs/step0_probe/summary.json`，SHA256 `2e59147fc5be0b7bc9bbcb443b0e795983bbe06fe8f312912d63eb065998a9d5`）：
@@ -40,10 +42,26 @@
   - 证据 SHA256：`pilot_summary.json` `20954d1cbf7a50052d5bdd800138ab2954683dd4f49ab1c5eac7a5c32960bba8`、`manifest.json` `0ed28e20f1b9a1c55f8b47c8362843c7143eb6f8c0bb31b6ec793a23243d0ce7`、`verl_run.log` `b4dc912b4088e5af3310f52c85964eafa2d7df2ca54813aabcc2bf4ffceaf12e`、`adv_hook.jsonl` `a16df353db3c7bd3151058d0b8d3625ea8cf471e14e080e6ed3906a38c8136c6`、`actor_metrics.jsonl` `df62188c155024d81181eeb235cbb84e362d60a18523bb892605a2fb2e0e4f1c`、`trajectories.jsonl` `18dc7c51cc111dfe5cf57af78c9d7689a0186dae8d26e0553cba2aaedaac2dfb`。
   - 配置：全量 `Qwen3-4B-Instruct-2507` on `1×L4`（`arm0_rl`, `colocate_async`, `watermark_batches=1`, `fsdp2 + bf16 + offload_policy=true + util=0.65`, `batch_size=2, mini_batch=2, rollout.n=8`, `filter_groups.enable=false`, `steps=20`, 128 题真实未筛选混合池 `sha256=a80acdf5...`）；`rc=0`，总耗时 `52m28s`（均 `156.9s/step`，`gen=31.5s, update_actor=111.8s, update_weights=12.1s`），326/326 `topk_check` `rank64_neginf=1.0, q_mass=1.000000, max_unaligned=0`，`sc_support_aligned>=0.99999994, sc_support_unknown=0.0, fallback=false`，`rollout_is_eff_sample_size` 均 `0.9972`，`kl` 均 `0.00197`，`grad_norm` 均 `0.0242`（最大 `0.1270`），`infra_5xx=0/326 (0.0%)`，跨版本异步轨迹 `version_span=0/1/2` 分别为 `219/95/12`（`trajectory_spans/mean=1.3719`）。
   - **4 项拍板指标实测结论**：
-    1. **`budget_truncation` 率**：总计 **`5.52%`（18/326）**（Track A `5.63%` 16/284，Track B `4.76%` 2/42），`response_len` 均 `778.5` / p50 `529` / p90 `1786` / max `2048`，`tool_calls/traj` 均 `2.50` → `< 10%`，**维持 `max_response_length=2048` 与 `max_tool_response_length=1200`**。
+    1. **`budget_truncation` 率（历史 `1×L4` `max_turns=8 / max_response_length=2048` 口径）**：总计 `5.52%`（18/326；Track A `5.63%` 16/284，Track B `4.76%` 2/42），`response_len` 均 `778.5` / p50 `529` / p90 `1786` / max `2048`，`tool_calls/traj` 均 `2.50`。随后面向长程多轮任务（AWM 20 轮 / BFCL v4 / $\tau^2$-bench）升级至 `DEC-018`（`max_turns=20` + `16384/24576` 容器，已在下方 A100 40GB 实证通过），保持 `max_tool_response_length=1200` 字符与 `loss_scale_factor=512` 不缩减。
     2. **Server 并发**：`explicit_concurrent=336, serialized_fallback=0, infra_5xx=0%`，`env_metrics.queue_wait_ms_max` p50 `0.008ms` / p95 `0.021ms` / max `7.236ms`，`tool_calls` 均 `0.565s/traj` 对比 `generate_sequences` `123.54s/traj` → 单进程 + TTL reaper 远未饱和，**不做多进程 N 端口分片或异步 httpx 改写**。
     3. **`0/8` 零方差组与 GVPO-TACA 恢复率**（40 个 `n=8` 训练组，Track A 35 / Track B 5）：`0/8` 全失败 **`75.0%`（30/40）**（Track A `29/35`, Track B `1/5`），`8/8` 全通过 `15.0%`（6/40），混合 `var>0` 仅 `10.0%`（4/40）；Track A 通过率 `15.36%`（43/280），Track B 合规拒答率 `47.50%`（19/40）。**在 30 个 `0/8` 全失败组中，`14/30（46.67%）` 含 `hard` 轮并由 GVPO-TACA 恢复出非零梯度**（有效学习组从纯 Dr.GRPO 的 `4/40` 增至 `18/40` = **`4.5×`**；`8/8` 全通过组 `0/6` 含 `hard` 轮）；`adv/hard_turn_tok_ratio` 均 `0.1065`、`adv/exec_recovered_turn_ratio` 均 `0.0762`、`adv/mean_group_A_token` 均 `+0.0073`、`adv/net_group_adv_mass` 均 `-81.33`。→ **证实正式训练应启用真实筛选池（`pool_prod_2000`）并优先做 `gvpo_taca` vs `group_centered` 及 `filter_groups.metric=turn_metric` 对照**。
     4. **离线 GiGPO 状态锚点率**：在 326 轨迹（162 条改库轨迹、165 次非初始工具调用、134 个独立 `(prompt_id, db_hash_before)` 锚点，排除 `init_db_hash`、不含 `turn_idx`）上，被 `>=2` 轨迹重访的锚点数为 **`0/134`（`nontrivial_anchor_rate = 0.0% << 15%`）** → **正式归档为负结论，不实现 GiGPO 主线**。
+
+- **Colab `A100-SXM4-40GB` 实证（`40960 MiB` VRAM, `12 CPU`, `83 GiB RAM`, `/dev/shm 41 GiB`，均已备份 Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/`）**：
+  - **A100 `16384/24576 + offload_policy=false` 2-step `colocate_async` 摸底全通（`runs/a100_probe_16k_nooffload`）**：
+    - 证据 SHA256：`manifest.json` `c52a4dcc55ae1063c873028cdab6fbb4488c2b135eeb5ceaa45e27146a6251d9`、`verl_run.log` `1e729bb4583a04f58c04ae80b0a18ff6c245c225d45f259180f0d519457783db`、`adv_hook.jsonl` `1e08275944871eac5627922f1f7d758b80125c9fd75f5f65f1b4959efd759736`、`actor_metrics.jsonl` `916d48e594fccab14e582748345b22240d895619a7c11162c9dfa26d787df266`、`trajectories.jsonl` `bda9bf826ea5a42a1471948b879260a717ae447744755c9a7d676583371f360f`。
+    - 配置：全量 `Qwen3-4B-Instruct-2507` + `lora.merge=true`，`colocate_async`, `watermark_batches=1`, `strategy=fsdp2 + fsdp_config.strategy=fsdp2 + model_dtype=bf16 + offload_policy=false + gpu_memory_utilization=0.55`, **`max_prompt_length=8192, max_response_length=16384, max_model_len=24576, ppo_max_token_len_per_gpu=24576, max_assistant_turns=20`**, `batch_size=4, mini_batch=4, rollout.n=4, steps=2`。
+    - 实测结果：`rc=0`、**零 OOM**；Step 1（含首次 TileLang JIT）`139.23s`（`gen=22.39s, update_actor=102.43s, update_weights=13.90s`），峰值 VRAM `15.52 GB alloc / 16.63 GB reserved`；**Step 2（稳态）`51.22s/step`**（较 L4 的 `156.9s` 提速 **3.1×**，`gen=10.45s, update_actor=27.61s` 提速 **4.1×**, `update_weights=12.96s`），峰值 VRAM 仅 **`15.87 GB alloc / 16.73 GB reserved`**（`<42%` of 40 GB，留有 ~23 GiB 富余）、CPU RAM `28.75 / 83 GiB`、`sc_support_aligned=1.0`、`rollout_is_eff_sample_size=0.99847`。→ **正式锁定 `16384/24576` 为默认训练与评测预算，A100 40GB 永久关闭 `offload_policy`**。
+  - **Base `AWM-Unseen-250`（`runs/base_awm_unseen_20t`，`d93cd33` `8192/16384` 过渡口径，待用锁定 `16384/24576` 重跑一次配对基线）**：
+    - 证据 SHA256：`summary.json` `de9a9d10aaa1dfae0c2693eb5a455988a8c153da06491af066d017d8d06c0158`、`manifest.json` `463824e706ff616ba664fff6ff64a58e24adb8ff09945b86d344c06e3cf70527`。
+    - 独立 vLLM（`max_model_len=16384, gpu_memory_utilization=0.88, concurrency=32`）1,000 轨迹总耗时仅 **`435.0s`（7.25 分钟，prefix cache 命中率 `94.9%`，KV cache 峰值仅 `9.2%`）**，`dev_shm_leak=0`。
+    - 得分：`Avg@4 = 18.20%`（95% CI `[13.91%, 22.61%]`，`n_infra_errors=1/1000`）；在 M7b/M10 Option A 严格协议检查下，`protocol_error_count=176 (17.6%)`（解释了与历史 6-turn 旧脚本 `21.60%` 的差异）。截断拆分：`assistant_budget_exhausted=0`、`observation_over_budget=0`、`max_turns_reached=2/1000 (0.2%)`；182 条成功轨迹 response tokens p90 `2203` / p95 `2910` / max `6467`、turns p90 `8` / p95 `11` / **max `20`**（证实 `max_turns=20` 真实挽救长程成功任务）。
+  - **真实 Qwen3 tokenizer 评测/训练计数偏差实测（诚实口径）**：对比 `verl.utils.tokenizer.continuous_token.ContinuousTokenBuilder` 与 `eval_base_awm_unseen.py`（rendered prompt delta + `completion_tokens`）：`INIT` 精确一致（`261 == 261`），此后每工具轮 eval 计数比训练多 **`+1 token/turn`**（2–20 轮累计偏严 +2～+20 tokens，源于重渲染 `<tool_call>` JSON `sort_keys=True` 边界分词差异），因此评测容器与训练容器**工程同口径但非 bit-exact**（评测略偏严，文档不夸大为 strict aligned）。
+- **Colab 启动依赖踩坑记录（已全部固化进 `scripts/bootstrap_repro_env.py`，避免新环境再犯）**：
+  1. `gate5b-openenv` 缺 `openai` / `websockets`（`OpenEnv@be4c714` `--no-deps` 安装漏拉 `llm_client` 依赖）→ 已固化至 `render_install_commands()`；
+  2. `gate5b-openenv` 缺 `transformers==5.18.0` 与 `jinja2`（导致 `eval_base_awm_unseen.py` 的 `apply_chat_template` 报 `requires jinja2` 且 1000 条全成 infra 错）→ 已固化并加 live import 校验；
+  3. `gate5b-verl` 缺 `torchdata` / `einops` / `pyzmq` / `codetiming` / `wandb` / `tensorboard` / `tilelang`（`verl` `--no-deps` 安装漏拉 `TaskRunnerV1` 运行时依赖）→ 已全部补齐至 `render_install_commands()`；
+  4. `gate5b-verl` `flash_attn` 预编译轮子 tag 变更（旧脚本 `v0.7.12` 404 且无 `set -e` 静默跳过）→ 已锁定实测可用的 `v0.10.0` URL（`flash_attn-2.8.3+cu130torch2.14-cp312-cp312-linux_x86_64.whl`）并加 `import flash_attn` 强校验。
 
 - **Drive 已有真实 Base W0 基线评测（已通过 `orca drive` 核验 `MANIFEST.sha256` 精确匹配）**：
   - 归档目录：`MyDrive/AsyncMCP-RL/baseline_eval_base_w0/2026-12-15_0050/`（`awm_unseen_250.csv` SHA256 `546c4634...` 精确匹配冻结集）。
@@ -51,10 +69,11 @@
   - **AWM-Unseen-250（Base W0，`Avg@4`，1,000 轨迹，`n_infra_errors=0`, `dev_shm_leak=0`）**：`awm_runs/base_avg4/summary.json`（SHA256 `e8edda215d878f36b2ec89a3de05462b97f7a59a696c18155ad28871ab4a0e8b`）、`manifest.json`（SHA256 `f71ccbb9278fd30dde874d83a7b60f3fb6f89b2fda1361fe12f9953652d53226`）。Task-weighted `Avg@4 = 21.60%`（95% cluster-ratio bootstrap CI `[16.21%, 27.35%]`，每种子 `21.6% / 20.0% / 21.6% / 23.2%`）。**口径注记**：该历史基线使用 `max_turns=6` 与旧版 `eval_base_awm_unseen.py`（SHA `a6d69a4d...`）；按 `PROTOCOL.md` 公平对比硬底线与 `DEC-018`，正式横向对比 `max_turns=20` 新脚本时需在 A100 上用当前脚本补跑一次 `max_turns=20` Base（约 10–15 分钟）以做严格配对 bootstrap。
 
 ### 1.3 尚未验证（禁止提前宣称）
-- 完整 `pool_prod_2000` 真实 rollout screening 构建（`max_turns=20` 新口径）；
-- Arm 0 SFT 实际训练（`max_seq_len=16384`）与 merged checkpoint（`lora_alpha==32`）验证；
-- 80-step 正式 RL 训练与核心消融（`gvpo_taca` vs `group_centered`、`turn_metric`、`b_max=0.20`、`Arm 1/2a/2b/0-RL`）及 `max_turns=20` 当前脚本口径下的配对 `AWM-Unseen-250` / `BFCL` / `tau2-bench` 对比；
-- `1×A100 (40GB/80GB)` 或 `4×RTX 4090` 吞吐/长窗（`8192–16384`）实测。
+- 最终锁定 `16384/24576` 口径下的 Base `AWM-Unseen-250` 复测（独立 vLLM `--max-model-len 24576`，A100 约 7 分钟，用于与后续各训练臂做严格配对 bootstrap）；
+- 完整 `pool_prod_2000` 真实 rollout screening 构建（`16384/24576` 新口径）；
+- Arm 0 SFT 实际训练（`max_seq_len=24576`）与 merged checkpoint（`lora_alpha==32`）验证；
+- 80-step 正式 RL 训练与核心消融（`gvpo_taca` vs `group_centered`、`turn_metric`、`b_max=0.20`、`Arm 1/2a/2b/0-RL`）及配对 `AWM-Unseen-250` / `BFCL` / $\tau^2$-bench 对比；
+- `4×RTX 4090` 多卡吞吐实测。
 
 ---
 
@@ -65,21 +84,31 @@
 ### 阶段 0、阶段 1 & 阶段 2（已完成 ✅）
 - Step 0 探针（P1–P4）、Colab `1×L4` 全量 4B Sync 1-step / Async 2-step 与 Stage 2 20-step `n=8` Pilot 已全部通过并归档至 Drive；Drive 已有 Base W0 BFCL/AWM 基线已核验登记（`DEC-017`）。
 - **已拍板的实证工程/超参结论**：
-  - `1×L4` 显存配方：`strategy=fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65`（全量 4B + `lora.merge=true` 零 OOM）；正式训练切换 **Colab `1×A100 (40GB/80GB)`** 直击 `update_actor` offload 瓶颈。
-  - **长程多轮预算与三分离原则（`DEC-018`）**：① `max_assistant_turns=20` 是上限不是均值；② 训练 `data.max_response_length=8192` 与评测 `max_response_tokens=8192` 已严格对齐为**共享轨迹容器（`assistant + tool observation`）**（双方 `manifest.json` 写明 `response_budget_scope=shared_assistant_plus_observation`），按 `assistant_budget_exhausted`、`observation_over_budget`、`max_turns_reached` 与成功轨迹分位拆分统计——若 token 截断超 `~5–10%` 或 `observation_over_budget` 明显，直接将总容器升至 `12288 / 16384` 而绝不缩 `max_tool_response_length=1200` 字符；③ 下游 `BFCL v4` 与 `tau2-bench` 各自使用官方 step/context 预算，不混用。`arm0_sft.yaml` 同步 `max_seq_len=16384`。
+  - **A100 40GB 最大化效率配方（已实证）**：`strategy=fsdp2 + fsdp_config.strategy=fsdp2 + model_dtype=bf16 + offload_policy=false + lora.merge=true + gpu_memory_utilization=0.55–0.60`，`max_prompt_length=8192 / max_response_length=16384 / max_model_len=24576 / ppo_max_token_len_per_gpu=24576`。因 actor 峰值仅 `16.73 / 40 GiB` 且 `update_weights`（`~13s`）为每步固定开销，正式 80-step 推荐提升有效批大小至 **`train_batch_size=4, ppo_mini_batch_size=4, rollout.n=8`**（32 轨迹/步，预计 ~80–95s/步，80 步约 **1.8–2.1 小时/臂**）或摸底 **`batch_size=8, mini_batch=8, rollout.n=8`**（64 轨迹/步），配 `watermark_batches=1.25–1.5` 吃满 A100 40GB 算力；`1×L4 (23 GiB)` 仅作备选，需开启 `offload_policy=true`。
+  - **长程多轮预算与三分离原则（`DEC-018`，已实证锁定）**：① `max_assistant_turns=20` 是上限不是均值；② 训练 `data.max_response_length=16384`（`max_model_len=24576`）与评测 `max_response_tokens=16384`（`max_context=24576`）采用统一共享轨迹容器（`assistant + tool observation`，`manifest.json` 写明 `response_budget_scope=shared_assistant_plus_observation`，单轮 `max_tokens_per_turn=512`，实测 eval 计数比训练偏严 `+1 tok/turn`），按 `assistant_budget_exhausted`、`observation_over_budget`、`max_turns_reached` 与成功轨迹分位拆分统计，保持 `max_tool_response_length=1200` 字符与 `loss_scale_factor=512`；③ 下游 `BFCL v4` 与 $\tau^2$-bench 各自使用官方 step/context 预算，不混用。`arm0_sft.yaml` 同步 `max_seq_len=24576`。
   - 环境服务：维持单进程 `awm_env_server.py` + `--session-ttl-sec 600` + `SIGTERM`（`queue_wait_ms` p95 `0.021ms`，零 5xx），不做多进程分片。
   - 信用分配：**否决 GiGPO**（`nontrivial_anchor_rate=0.0%`），坚持 **GVPO-TACA** 主线（`0/8` 组恢复 `46.7%`，有效组 `4.5×`）。
   - 数据池与组过滤：未筛选 Track A `0/8` 高达 `82.9%`，正式 80-step 必须先做 screening 构建 `pool_prod_2000` 并对比 `filter_groups.metric=turn_metric`。
 
-### 阶段 3：Colab A100 正式实验与评测收口（按顺序连续推进）
-1. **A100 摸底与 `max_turns=20` 公平 Base 复测**：校验 A100 40GB/80GB 规格，2 步摸底最优 `max_response_length`（`8192 / 12288 / 16384`）与是否可关 `offload_policy`；顺手 ~10 分钟跑一次新版 `eval_base_awm_unseen.py`（`max_turns=20`）锁定严格配对基线（BFCL Base 直接复用 Drive Run 1 `66.55%`）。
-2. **构建 `pool_prod_2000.jsonl`（同时产出 Arm 0 SFT 轨迹）**：高并发真实 `OpenEnv@be4c714` screening（`K=4`, `max_turns=20`），过滤 `0/4` 与 `4/4` 导出零重叠 + 15–18% boundary 的 `runs/pool_prod_2000.jsonl` 并备份 Drive；Track-A verified 成功轨迹直接送入 `export_arm0_messages.py` → `build_arm0_sft_dataset.py`。
-3. **Arm 0 SFT 闭环**：跑 `train_arm0_sft.py`（`max_seq_len=16384`）产出 `runs/arm0_sft/model/merged`（核验 `lora_alpha==32`）并测 `AWM-Unseen-250` 验证相对 Base 增益。
-4. **80-step 核心消融与主矩阵**（每臂完结即备份 Drive 并测 `AWM-Unseen-250` + `BFCL` 防遗忘，重点盯 `multi_turn_800` 与 `parallel`/`parallel_multiple`）：
-   - 第一优先级：`Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`；
-   - 第二优先级：`filter_groups.metric=turn_metric` 与 `b_max=0.20` 单变量消融；
-   - 第三优先级：`Arm 1 (ppo_clip)`、`Arm 2a (sfc_kl)`、`Arm 0-RL`；
-   - Finalist 收口：80-env paired cluster ratio bootstrap、BFCL 3 次均值、以及 **$\tau^2$-bench** OOD 泛化评测。
+### 阶段 3：Colab `A100-SXM4-40GB` 高效执行清单（按顺序连续推进）
+> **运行纪律**：启动任意训练或评测后，**严禁提前长休眠**——必须实时盯到 vLLM / FSDP2 完整拉起且观测到真实数据流动（`AWM_HEALTH` reset 增长、轨迹产出、GPU 利用率上升）后，才允许进入低频巡检；每步产物完成后立即 `rsync` 回 Drive。
+
+1. **同步代码 + 锁定口径 Base `AWM-Unseen-250` 复测（~7 分钟）**：
+   - 在 Colab 执行 `git -C /content/AsyncMCP-RL-v2 fetch origin main && git -C /content/AsyncMCP-RL-v2 reset --hard origin/main`；
+   - 启动独立 vLLM（`--max-model-len 24576 --gpu-memory-utilization 0.88 --dtype bfloat16 --enable-prefix-caching`），以 `--concurrency 32` 跑 `eval_base_awm_unseen.py --config configs/eval/awm_unseen.yaml`（`16384/24576` 最终口径）产出 `runs/base_awm_unseen_20t_16k` 并备份 Drive（BFCL Base 直接复用 Drive Run 1 `66.55%`）。
+2. **高并发 Screening 构建 `pool_prod_2000.jsonl` + 提取 Arm 0 SFT 轨迹（复用同一独立 vLLM，推高 `--concurrency 48`）**：
+   - 因 A100 40GB 在 `concurrency=32` 下 KV cache 仅占 `9.2%`、prefix cache 命中 `94.9%`，可在 12 CPU / 83 GiB RAM 上将 screening 并发推至 **`48`**（监控 `awm_env_server` RAM `~810 MiB + 93 MiB × active` ≈ `5.3 GiB` 极安全）；
+   - 按 `build_prod_pool_2000.py` + `merge_pool_outcomes.py` 跑真实 `OpenEnv@be4c714` screening（`K=4`, `max_turns=20`, `16384/24576`），过滤 `0/4` 与 `4/4` 导出零重叠 + 15–18% boundary 的 `runs/pool_prod_2000.jsonl` 并备份 Drive；
+   - 同时将筛出的 Track-A verified 成功轨迹经 `export_arm0_messages.py` → `build_arm0_sft_dataset.py` 生成 `runs/arm0_sft/arm0_sft_train.jsonl`。
+3. **Arm 0 SFT 闭环（~15–25 分钟）**：
+   - 在 A100 40GB 上运行 `train_arm0_sft.py --config configs/arms/arm0_sft.yaml`（`max_seq_len=24576`, `bf16` + gradient checkpointing）产出 `runs/arm0_sft/model/merged`（核验 `gate5b_merge_meta.json` `lora_alpha==32`）；
+   - 备份 Drive 并用独立 vLLM（`24576`）测一次 `AWM-Unseen-250`（~7 分钟），确认 Arm 0 SFT 相对锁定 Base 的净增益。
+4. **80-step 核心 RL 消融与主矩阵（最大化 A100 40GB 吞吐）**：
+   - 先用 `batch_size=4, mini_batch=4, rollout.n=8, offload_policy=false, gpu_memory_utilization=0.60, watermark_batches=1.25` 跑 2 步吞吐探针（顺手测 `batch_size=8, mini_batch=8, rollout.n=8` 是否不 OOM 且吞吐更高），选最优批大小锁入正式 80-step；每 10 步存 checkpoint（`save_freq=10`）并同步 Drive；
+   - **第一优先级（核心算法证明）**：`Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`（在 `pool_prod_2000` 上验证轮级信用分配净增益）；
+   - **第二优先级（关键消融）**：`filter_groups.metric=turn_metric` 与 `b_max=0.20` 单变量消融；
+   - **第三优先级（主矩阵对比）**：`Arm 1 (ppo_clip)`、`Arm 2a (sfc_kl)`、`Arm 0-RL`；
+   - **Finalist 收口评测**：每臂完结即跑 `AWM-Unseen-250`（`16384/24576`，80-env paired cluster ratio bootstrap）+ `BFCL v4 Path B`（重点盯 `multi_turn_800` 正迁移与 `parallel`/`parallel_multiple` 防退化，finalist 3 次均值）+ **$\tau^2$-bench** OOD 泛化评测。
 
 ---
 
