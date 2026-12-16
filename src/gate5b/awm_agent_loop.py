@@ -488,14 +488,21 @@ class AWMMCPAgentLoop(_Base):
                 "gate5b fail-closed: tokenizer.apply_chat_template is missing or not callable"
             )
         data_cfg = _cfg_get(self.config, "data", None)
-        template_kwargs = _cfg_get(data_cfg, "apply_chat_template_kwargs", None) \
-            if data_cfg is not None else None
-        if template_kwargs is None:
-            template_kwargs = {}
-        if not isinstance(template_kwargs, dict):
+        template_kwargs_raw = (
+            _cfg_get(data_cfg, "apply_chat_template_kwargs", None)
+            if data_cfg is not None
+            else None
+        )
+        if template_kwargs_raw is None:
+            template_kwargs: dict[str, Any] = {}
+        elif isinstance(template_kwargs_raw, dict):
+            template_kwargs = dict(template_kwargs_raw)
+        elif hasattr(template_kwargs_raw, "items"):
+            template_kwargs = {str(k): v for k, v in template_kwargs_raw.items()}
+        else:
             raise RuntimeError(
                 "gate5b fail-closed: data.apply_chat_template_kwargs must be a mapping, "
-                f"got {type(template_kwargs).__name__}"
+                f"got {type(template_kwargs_raw).__name__}"
             )
         try:
             rendered = act(
