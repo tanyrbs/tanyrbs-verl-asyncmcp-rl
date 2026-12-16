@@ -374,7 +374,7 @@ def _explicit_session_dir(env: Any) -> Path | None:
 
 class AWMServerState:
     def __init__(self, *, openenv_dir: Path, awm_data_dir: Path, shm_root: Path) -> None:
-        for extra in (openenv_dir / "src", openenv_dir):
+        for extra in (openenv_dir / "envs", openenv_dir / "src", openenv_dir):
             if extra.is_dir() and str(extra) not in sys.path:
                 sys.path.insert(0, str(extra))
         from agent_world_model_env.server.awm_environment import AWMEnvironment  # type: ignore

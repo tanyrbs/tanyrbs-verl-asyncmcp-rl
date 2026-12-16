@@ -30,9 +30,23 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
+if TYPE_CHECKING:
+    import torch
+
+try:
+    import torch as _torch
+except ModuleNotFoundError as exc:  # pragma: no cover - openenv isolated venv lacks torch
+    if exc.name != "torch":
+        raise
+    _torch = None
+
+
+def _require_torch():
+    if _torch is None:
+        raise ModuleNotFoundError("torch is required for GVPO-TACA advantage computation", name="torch")
+    return _torch
 
 from .p0_contracts import ERROR_CLASSIFIER_VERSION
 
@@ -304,6 +318,7 @@ def compute_group_centered_advantages(
     groups (zero terminal variance) are dropped, matching filter_groups.metric
     = "r_task".  Infra-5xx trajectories are excluded.
     """
+    torch = _require_torch()
     by_prompt: dict[str, list[TrajectoryRecord]] = {}
     num_5xx = 0
     deduped = 0
@@ -390,6 +405,7 @@ def compute_gvpo_taca_advantages(
 
     Returns ``(kept_trajs, adv_tensors, metrics)``.
     """
+    torch = _require_torch()
     for _name, _val in (("b_exec", b_exec), ("c_hard", c_hard), ("b_max", b_max), ("a_clip", a_clip)):
         if not math.isfinite(float(_val)):
             raise ValueError(f"invalid GVPO-TACA parameter: {_name}={_val}")
@@ -698,6 +714,7 @@ def gate5b_adv_est(
     explicit ``allow_generic_fallback=True`` opt-in used by isolated unit
     tests.  Production registration must never silently degrade to it.
     """
+    torch = _require_torch()
     if response_mask is None:
         response_mask = torch.ones_like(token_level_rewards, dtype=torch.bool)
     else:
