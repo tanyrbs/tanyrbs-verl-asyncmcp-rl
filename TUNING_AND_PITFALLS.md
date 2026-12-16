@@ -137,6 +137,13 @@
 - **`Qwen3-30B-A3B-Thinking-2507` 模板与防污染设计**：官方 `chat_template` 在 `add_generation_prompt=True` 时于 prompt 末尾自动注入 `<|im_start|>assistant\n<think>\n`，因此模型输出直接从思考内容起笔并以 `</think>\n` 结束。为防止 thinking 污染 SFT 或误触发 `parse_hermes_tool_calls`，独立脚本 `scripts/run_teacher_thinking_rollouts.py` 实现 fail-closed 剥离：① `finish_reason=="length"` 或缺失/重复 `</think>` 直接拒绝整条轨迹（零硬截断）；② 仅剥离后的纯 `visible_text` 进入工具解析与 `messages`，thinking 永不写回历史；③ 用真实 `Qwen3-4B-Instruct-2507` tokenizer 逐轮校验 visible assistant `≤512` 与总容器 `≤16384/24576`。
 - **切教师前务必先 `SIGTERM` 清理 `awm_env_server.py`**：中途暂停旧采集会残留活跃会话，发 `SIGTERM` 后服务端自动关停全部会话并删空 `owned_shm_root`（已实测 `ZERO_GATE5B_SHM`）。
 
+### 8. Qwen3-1.7B × `1×L4` 验证排错：`apply_chat_template_kwargs` 的 OmegaConf `DictConfig`
+
+- **阶段 sync 2-step 实测（`141f415`，`runs/qwen17_rl_sync_2step_v2`，2026-12-16）**：L4 22GB + Qwen3-1.7B Base，`fsdp2 + bf16 + offload_policy/param/optimizer_offload=true, util=0.65`，`data.apply_chat_template_kwargs={"enable_thinking": false}`，`bs=2, mini=2, n=8, steps=2`，`rc=0`，wall `399.9s`；Step1 `149.04s`（首次 TileLang JIT），Step2 `63.60s`（gen `12.32s`, update_actor `37.78s`, update_weights `4.41s`），actor peak `6.10 GiB` / 总 GPU 峰值约 `8.3 GiB`；32 条轨迹（24 normal + 8 boundary）、`infra=0`、AWM `explicit_concurrent=32 / fallback=0`；`adv_hook` 两步均 `gvpo_taca` invoked、`total/kept/zero_var_groups=2/2/2`、`zero_var_groups_with_signal=1→2`、`hard_turn_count=8→16`、`adv_nonzero_frac=0.3757→1.0`；`actor_metrics` 全部 `sc_support_aligned=1.0, q_mass_mean=1.0, fallback=false`；32/32 轨迹 `topk_check` 通过（`rank64_neginf_frac=1.0, dup_slot_rows=0, unaligned=0`）。
+- **本阶段踩坑 1（已修 `141f415`）**：命令行 `--override data.apply_chat_template_kwargs={"enable_thinking": false}` 进入 worker 后为 OmegaConf `DictConfig`；`awm_agent_loop._render_once` 原先用 `isinstance(template_kwargs, dict)` 校验并 fail-closed，导致首次 sync 2-step 全部 rollout worker 抛 `RuntimeError: ... must be a mapping, got DictConfig`（失败现场归档 Drive `runs/qwen17_rl_sync_2step_failed_template/`）。修复为 dict / `.items()` mapping 均转为普通 dict 后传入 `apply_chat_template`；并同步 `eval_base_awm_unseen.py` 支持 `apply_chat_template_kwargs`（默认 `{}`，CLI 可用 yaml inline map 覆盖）。
+- **本阶段踩坑 2（已知口径）**：`trajectories.jsonl` 对 Track B 的 `r_task` 是 agent loop 落盘时的 `None`/初始 `0.0`（因为 Track B 不调用 Track A verifier，reward 后在 `reward_extra_info.gate5b_traj` 才更新）；训练侧 `adv_hook` 中 boundary 的 `r_task=-1.0`、hard adv=-0.25 已确认 reward 路径正确，评估证据时不要直接读 trajectories 顶层 `r_task` 当最终 Track B reward。
+- **排错/下一步**：继续 `colocate_async` 2-step 验证异步跨版本指标，再跑 80-step；操作记录持续追加到本文件与 `HANDOFF.md`。
+
 ---
 
 ## 六、当前真实状态与尚未验证边界（截至 2026-12-16）

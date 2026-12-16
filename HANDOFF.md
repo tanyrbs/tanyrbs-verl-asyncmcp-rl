@@ -41,6 +41,18 @@
      - `Arm 2b (group_centered)` + 完结即跑锁定配对 `AWM-Unseen-250`；
    - 跑完这 2 个核心臂与配对评测即停下更新 `HANDOFF.md` 交接下一窗口（节点 D：方案 B DAPO 消融须显式传 `--override algorithm.filter_groups.enable=true --override algorithm.filter_groups.metric=turn_metric` vs `r_task`，及 `b_max=0.20` / `c_hard=0` / `b_exec_enabled=false`；节点 E：`Arm 1` / `Arm 2a` / `Arm 0-RL` + `BFCL v4 Path B` & Finalist $\tau^2$-bench）。
 
+### Qwen3-1.7B × L4 验证阶段记录（2026-12-16，实时）
+
+- **硬件/环境**：NVIDIA L4 `22.03 GiB`（23034 MiB）、52 GiB RAM、`/dev/shm 26G`；`/content/AsyncMCP-RL-v2`（`origin/main`，当前 `141f415`）；三隔离 venv 已建在 `/content/.venvs/{gate5b-verl,gate5b-openenv}`；Drive 已挂载；模型 `/content/hf_models/Qwen3-1.7B`；OpenEnv `/content/OpenEnv`（`be4c714`）；`/content/awm_data`；主池/对照池已复制 `/content/runs/...`；实时 AWM server `awm_env_server.py`（`127.0.0.1:18900`，`--session-ttl-sec 600`）。
+- **Qwen3-1.7B 模板**：`apply_chat_template` 需传 `enable_thinking=false` 走非思考模式；通过 `data.apply_chat_template_kwargs={"enable_thinking": false}`（YAML/CLI）传入，`awm_agent_loop._render_once` 与 `eval_base_awm_unseen.py` 已透传；`eval` 配置新增 `apply_chat_template_kwargs: {}`。
+- **阶段 S-1（sync 2-step，Base Qwen3-1.7B）已完成**：`runs/qwen17_rl_sync_2step_v2/`（本地 `/content/runs/` 与 Drive 同步），`git_head=141f415`，`rc=0`，wall `399.9s`；Step 1 `149.04s`（含首次 TileLang JIT），Step 2 `63.60s`（gen `12.32s`, update_actor `37.78s`, update_weights `4.41s`），actor peak allocated `6.10 GiB`（总 GPU 观测峰值约 `8.3 GiB / 22 GiB`）。
+  - 32 条真实 OpenEnv 轨迹（24 normal + 8 boundary `state_deficient`），`infra_5xx=0`、AWM `explicit_concurrent=32, serialized_fallback=0, reaped_sessions=0`；24 normal 轨迹为 `too_many_tool_calls` 协议失败（未微调 1.7B 的预期基线行为）；`r_task` 经 reward 后 adv_hook 确认全为 `-1.0`（boundary 也由 `compute_score` 正确判 `-1.0`）。
+  - `adv_hook`: `gvpo_taca` invoked，`alignment_checked=true`；两步均 `total_groups=2, kept_groups=2, zero_var_groups=2`；`zero_var_groups_with_signal=1`（step1）/`2`（step2），`hard_turn_count=8/16`，`adv_nonzero_frac=0.3757/1.0`，确认零方差组 hard 轮产生 `-c_hard` 梯度（`net_group_adv_mass=-123.75/-321.125`）。
+  - `actor_metrics`: `loss_mode=rsc_tis, fallback=false, sc_support_aligned=1.0, sc_support_unknown=0.0, q_mass_mean=1.0, l_norm=512`；32/32 轨迹 `topk_check`：`rank64_neginf_frac=1.0, dup_slot_rows=0, q_mass≈0.9999996~1.0000006, sc_support_aligned=1.0, unaligned_token_count=0`；`rollout_is_eff_sample_size≈0.999`。
+  - 归档：Drive `runs/qwen17_rl_sync_2step_v2/`（含 `validation_summary.json`、`_runtime_evidence/`、`manifest.json`、`verl_run.log`）。
+- **排错记录（已修复）**：首次 sync 2-step 启动（`runs/qwen17_rl_sync_2step/`，已归档 Drive `runs/qwen17_rl_sync_2step_failed_template/`）在 rollout worker 报 `gate5b fail-closed: data.apply_chat_template_kwargs must be a mapping, got DictConfig`——CLI override 经 OmegaConf 变为 `DictConfig`，`_render_once` 的 `isinstance(dict)` 检查误拒；修复 `141f415` 接受任意 `.items()` mapping 并转普通 dict 后重跑通过。
+- **下一步**：同机/同参数 `colocate_async` 2-step（仍从 Base Qwen3-1.7B，`batch=2, mini=2, n=8`，`data.apply_chat_template_kwargs={"enable_thinking": false}`）核对 `version_span/trajectory_spans/staleness`、跨版本 support/topk；通过后启动 80-step（`watch_run.py` 每 10 步 rsync Drive）。
+
 ---
 
 ## 1. 当前已完成状态（含 Colab 1×L4 真实 GPU / OpenEnv 实证）
