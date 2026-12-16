@@ -1,10 +1,10 @@
 # Heavy data, model weights, and local environments
-data/raw/
-hf_cache/
-models/
+/data/raw/
+/hf_cache/
+/models/
 .venv/
-envs/
-OpenEnv/
+/envs/
+/OpenEnv/
 
 # Logs, caches, and outputs
 *.log
@@ -17,8 +17,8 @@ __pycache__/
 .DS_Store
 Thumbs.db
 wandb/
-outputs/
-checkpoints/
+/outputs/
+/checkpoints/
 bfcl_res*/
 bfcl_score*/
 runs/*/checkpoints/
