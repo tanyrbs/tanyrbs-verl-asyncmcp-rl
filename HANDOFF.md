@@ -45,11 +45,16 @@
     3. **`0/8` 零方差组与 GVPO-TACA 恢复率**（40 个 `n=8` 训练组，Track A 35 / Track B 5）：`0/8` 全失败 **`75.0%`（30/40）**（Track A `29/35`, Track B `1/5`），`8/8` 全通过 `15.0%`（6/40），混合 `var>0` 仅 `10.0%`（4/40）；Track A 通过率 `15.36%`（43/280），Track B 合规拒答率 `47.50%`（19/40）。**在 30 个 `0/8` 全失败组中，`14/30（46.67%）` 含 `hard` 轮并由 GVPO-TACA 恢复出非零梯度**（有效学习组从纯 Dr.GRPO 的 `4/40` 增至 `18/40` = **`4.5×`**；`8/8` 全通过组 `0/6` 含 `hard` 轮）；`adv/hard_turn_tok_ratio` 均 `0.1065`、`adv/exec_recovered_turn_ratio` 均 `0.0762`、`adv/mean_group_A_token` 均 `+0.0073`、`adv/net_group_adv_mass` 均 `-81.33`。→ **证实正式训练应启用真实筛选池（`pool_prod_2000`）并优先做 `gvpo_taca` vs `group_centered` 及 `filter_groups.metric=turn_metric` 对照**。
     4. **离线 GiGPO 状态锚点率**：在 326 轨迹（162 条改库轨迹、165 次非初始工具调用、134 个独立 `(prompt_id, db_hash_before)` 锚点，排除 `init_db_hash`、不含 `turn_idx`）上，被 `>=2` 轨迹重访的锚点数为 **`0/134`（`nontrivial_anchor_rate = 0.0% << 15%`）** → **正式归档为负结论，不实现 GiGPO 主线**。
 
+- **Drive 已有真实 Base W0 基线评测（已通过 `orca drive` 核验 `MANIFEST.sha256` 精确匹配）**：
+  - 归档目录：`MyDrive/AsyncMCP-RL/baseline_eval_base_w0/2026-12-15_0050/`（`awm_unseen_250.csv` SHA256 `546c4634...` 精确匹配冻结集）。
+  - **BFCL v4 Path B（Run 1，20 类离线，共 4,906 题）**：`bfcl_runs/run1/summary_scores.json`（SHA256 `a16515ac48421f986044d9c046b1ab395e9e07bb21fea6c13aa7636bc1d9ea9c`）、`false_refusal.json`（SHA256 `4b272ec83a695cd30ba030b9ad01febe845d0d339b28ff19621b9af586c89576`）。Raw accuracy（非官方 weighted Overall）：20 类总计 `66.55% (3265/4906)`；Non-Live `89.50%`、Live `78.32%`、Hallucination `82.83%`、Multi-Turn `21.75% (174/800)`、Memory `18.06% (84/465)`；可直接复用作为 Base W0 BFCL 基线。
+  - **AWM-Unseen-250（Base W0，`Avg@4`，1,000 轨迹，`n_infra_errors=0`, `dev_shm_leak=0`）**：`awm_runs/base_avg4/summary.json`（SHA256 `e8edda215d878f36b2ec89a3de05462b97f7a59a696c18155ad28871ab4a0e8b`）、`manifest.json`（SHA256 `f71ccbb9278fd30dde874d83a7b60f3fb6f89b2fda1361fe12f9953652d53226`）。Task-weighted `Avg@4 = 21.60%`（95% cluster-ratio bootstrap CI `[16.21%, 27.35%]`，每种子 `21.6% / 20.0% / 21.6% / 23.2%`）。**口径注记**：该历史基线使用 `max_turns=6` 与旧版 `eval_base_awm_unseen.py`（SHA `a6d69a4d...`）；按 `PROTOCOL.md` 公平对比硬底线，正式横向对比 `max_turns=8` 新脚本时需在 A100 上用当前脚本补跑一次 `max_turns=8` Base（约 10–15 分钟）以做严格配对 bootstrap。
+
 ### 1.3 尚未验证（禁止提前宣称）
-- 80-step 正式训练与 `4×RTX 4090` 多卡扩展；
+- 完整 `pool_prod_2000` 真实 rollout screening 构建；
 - Arm 0 SFT 实际训练与 merged checkpoint（`lora_alpha==32`）验证；
-- 完整 `pool_prod_2000` 筛选构建；
-- 真实 `AWM-Unseen-250` 与 `BFCL 2026.3.23` 完整评测。
+- 80-step 正式 RL 训练与核心消融（`gvpo_taca` vs `group_centered`、`turn_metric`、`b_max=0.20`、`Arm 1/2a/2b/0-RL`）及 `max_turns=8` 当前脚本口径下的配对 `AWM-Unseen-250` / `BFCL` 对比；
+- `4×RTX 4090` 或 `1×A100` 吞吐/扩展实测。
 
 ---
 
