@@ -8,6 +8,7 @@
 - 当前设计 / 实验矩阵 / 真实配置与验证边界：[DESIGN_v2.md](DESIGN_v2.md)
 - 待拍板事项：[DECISIONS.md](DECISIONS.md)
 - 结构说明 / 交接：[STRUCTURE.md](STRUCTURE.md)、[HANDOFF.md](HANDOFF.md)
+- 工程提速、调优经验与踩坑实录（独立文档）：[TUNING_AND_PITFALLS.md](TUNING_AND_PITFALLS.md)
 - 历史快照（冻结，不改写旧结论）：[DESIGN_v1.md](DESIGN_v1.md)、[SFT_RL_DESIGN_v1.md](SFT_RL_DESIGN_v1.md)
 
 ## 目录

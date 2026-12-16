@@ -64,6 +64,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--boundary-share", type=float, default=DEFAULT_BOUNDARY_SHARE)
     ap.add_argument("--screening-multiplier", type=float, default=DEFAULT_SCREENING_MULTIPLIER)
     ap.add_argument("--max-num-tools-std", type=int, default=STD_MAX_NUM_TOOLS)
+    ap.add_argument(
+        "--selection-policy",
+        choices=("mixed_only", "mixed_plus_frontier"),
+        default="mixed_only",
+        help="Pool selection rule: strict mixed_only (default) or pre-registered mixed_plus_frontier (0% all_pass, 0% dropped_5xx)",
+    )
+    ap.add_argument("--pool-name", default=None, help="Explicit output pool basename (defaults to honest size/policy name)")
     ap.add_argument("--no-verify-frozen-sha", action="store_true")
     return ap.parse_args(argv)
 
@@ -107,6 +114,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 boundary_share=args.boundary_share,
                 max_num_tools_std=args.max_num_tools_std,
                 verify_frozen_sha=verify,
+                selection_policy=args.selection_policy,
+                pool_name=args.pool_name,
             )
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)

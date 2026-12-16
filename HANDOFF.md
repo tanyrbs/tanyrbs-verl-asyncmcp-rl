@@ -2,7 +2,7 @@
 
 > 更新日期：2026-12-16｜基准分支：`master`（远端 `origin/main`）｜核心配置锁定：**`max_turns=20 / max_tokens_per_turn=512 / max_response_length=16384 / max_model_len=24576`**（已在 Colab `A100-SXM4-40GB` 实证零 OOM，见 §1.2）
 > 仓库：`https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git`（单仓库：根目录为项目代码，`verl/` 为内置固定源码，无 patch 文件）。
-> 必读：`PROTOCOL.md`（硬底线与默认方案）、`DECISIONS.md`（已生效与数据驱动决策）、`DESIGN_v2.md`（配置字段与架构详情）。`DESIGN_v1.md` 与 `SFT_RL_DESIGN_v1.md` 为冻结历史快照。
+> 必读：`PROTOCOL.md`（硬底线与默认方案）、`DECISIONS.md`（已生效与数据驱动决策）、`DESIGN_v2.md`（配置字段与架构详情）、[`TUNING_AND_PITFALLS.md`](TUNING_AND_PITFALLS.md)（独立工程提速、调优经验与踩坑实录）。`DESIGN_v1.md` 与 `SFT_RL_DESIGN_v1.md` 为冻结历史快照。
 
 ---
 
@@ -87,7 +87,8 @@
 ### 阶段 0、阶段 1 & 阶段 2（已完成 ✅）
 - Step 0 探针（P1–P4）、Colab `1×L4` 全量 4B Sync 1-step / Async 2-step 与 Stage 2 20-step `n=8` Pilot 已全部通过并归档至 Drive；Drive 已有 Base W0 BFCL/AWM 基线已核验登记（`DEC-017`）。
 - **已拍板的实证工程/超参结论**：
-  - **A100 40GB 最大化效率配方（已实证）**：`strategy=fsdp2 + fsdp_config.strategy=fsdp2 + model_dtype=bf16 + offload_policy=false + lora.merge=true + gpu_memory_utilization=0.55–0.60`，`max_prompt_length=8192 / max_response_length=16384 / max_model_len=24576 / ppo_max_token_len_per_gpu=24576`。因 actor 峰值仅 `16.73 / 40 GiB` 且 `update_weights`（`~13s`）为每步固定开销，正式 80-step 推荐提升有效批大小至 **`train_batch_size=4, ppo_mini_batch_size=4, rollout.n=8`**（32 轨迹/步，预计 ~80–95s/步，80 步约 **1.8–2.1 小时/臂**）或摸底 **`batch_size=8, mini_batch=8, rollout.n=8`**（64 轨迹/步），配 `watermark_batches=1.25–1.5` 吃满 A100 40GB 算力；`1×L4 (23 GiB)` 仅作备选，需开启 `offload_policy=true`。
+  - **硬件分层与证据边界（`DEC-015`）**：`1×A100-SXM4-40GB` 已实证 `16384/24576 + fsdp2 bf16 offload_policy=false` 2-step 零 OOM（峰值 `16.73/40 GiB`，稳态 `51.2s/step`）；当前主力 **`1×A100-SXM4-80GB`** 已实证独立 vLLM `util=0.90` 锁定 Base 评测（`concurrency=48`, `406.8s`, KV 峰值 `16.4%`）与高并发 Screening（`concurrency=96, in_flight=48`, GPU 100%, `2.3–2.4 traj/s`, KV `40–54%`）；80GB 正式 RL 吞吐须经实际 2-step 探针（`batch_size=4/8/16, rollout.n=8, watermark_batches=1.25–1.5, offload_policy=false` + 跨版本异步 `version_span`/staleness 与 RSC/TIS 支持集对齐核验）实测锁入，不以 40GB 数字冒充 80GB，也不以单卡冒充 `4×RTX 4090` 多卡扩展性；`1×L4 (23 GiB)` 仅作备选（需 `offload_policy=true`）。
+  - **Screening 产量与双池方案（`DEC-020` / `DEC-021`）**：已对 `base_awm_unseen_20t_16k` 完成 `protocol_error` 全量分解（`93.85%` 为 `too_many_tool_calls > 1`，512 截断仅 `0.80%`，保持锁定基线 `17.40%` 不变）；`1,000/3,000` 候选实测 Track A `mixed=9.01%` 证实 `2000` 纯 mixed 池数学不可达，完成后将由同一批 3,000 outcomes 产出 `runs/pool_mixed_pure/`（约 `~270` 题，100% `0<pass<4`）与预登记 80-step RL 池 **`runs/pool_frontier_640/`**（`640` 题，0% `all_pass`、0% `dropped_5xx`、16.5% 三子类均衡 boundary，兼顾 Arm 0 SFT 前沿课程与 GVPO-TACA `0/8` hard 轮恢复对照）。
   - **长程多轮预算与三分离原则（`DEC-018`，已实证锁定）**：① `max_assistant_turns=20` 是上限不是均值；② 训练 `data.max_response_length=16384`（`max_model_len=24576`）与评测 `max_response_tokens=16384`（`max_context=24576`）采用统一共享轨迹容器（`assistant + tool observation`，`manifest.json` 写明 `response_budget_scope=shared_assistant_plus_observation`，单轮 `max_tokens_per_turn=512`，实测 eval 计数比训练偏严 `+1 tok/turn`），按 `assistant_budget_exhausted`、`observation_over_budget`、`max_turns_reached` 与成功轨迹分位拆分统计，保持 `max_tool_response_length=1200` 字符与 `loss_scale_factor=512`；③ 下游 `BFCL v4` 与 $\tau^2$-bench 各自使用官方 step/context 预算，不混用。`arm0_sft.yaml` 同步 `max_seq_len=24576`。
   - 环境服务：维持单进程 `awm_env_server.py` + `--session-ttl-sec 600` + `SIGTERM`（`queue_wait_ms` p95 `0.021ms`，零 5xx），不做多进程分片。
   - 信用分配：**否决 GiGPO**（`nontrivial_anchor_rate=0.0%`），坚持 **GVPO-TACA** 主线（`0/8` 组恢复 `46.7%`，有效组 `4.5×`）。

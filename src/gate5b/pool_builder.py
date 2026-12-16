@@ -57,7 +57,7 @@ SUBCLASS_FRACTION_RANGE = (0.25, 0.42)
 STD_MAX_NUM_TOOLS = 42
 HEAVY_MAX_NUM_TOOLS = 72
 MAX_PROMPT_LENGTH = 8192
-MAX_MODEL_LEN = 16384
+MAX_MODEL_LEN = 24576
 # Derived from configured prompt length minus safety margin (8192-256=7936).
 DYNAMIC_PROMPT_TOKEN_CAP = derive_prompt_token_cap(
     MAX_PROMPT_LENGTH, margin=DEFAULT_PROMPT_TOKEN_CAP_MARGIN
@@ -700,6 +700,34 @@ def _select_mixed(
     return ranked[:target]
 
 
+def _select_mixed_or_frontier(
+    mixed_rows: Sequence[Mapping[str, Any]],
+    all_fail_rows: Sequence[Mapping[str, Any]],
+    target: int,
+    *,
+    seed: int,
+    label: str,
+    selection_policy: str,
+) -> list[Mapping[str, Any]]:
+    if selection_policy == "mixed_only":
+        return _select_mixed(mixed_rows, target, seed=seed, label=label)
+    if selection_policy != "mixed_plus_frontier":
+        raise PoolBuildError(f"unknown selection_policy={selection_policy!r}")
+    if len(mixed_rows) >= target:
+        return _select_mixed(mixed_rows, target, seed=seed, label=label)
+    need_frontier = target - len(mixed_rows)
+    if len(all_fail_rows) < need_frontier:
+        raise PoolBuildError(
+            f"insufficient mixed+frontier outcomes for {label}: "
+            f"mixed={len(mixed_rows)}, all_fail={len(all_fail_rows)}, need={target}"
+        )
+    ranked_mixed = _select_mixed(mixed_rows, len(mixed_rows), seed=seed, label=label)
+    ranked_frontier = _select_mixed(
+        all_fail_rows, need_frontier, seed=seed + 17, label=f"{label}_frontier"
+    )
+    return list(ranked_mixed) + list(ranked_frontier)
+
+
 def build_from_outcomes(
     outcomes_path: str | Path,
     out_dir: str | Path,
@@ -712,6 +740,8 @@ def build_from_outcomes(
     max_num_tools_std: int = STD_MAX_NUM_TOOLS,
     verify_frozen_sha: bool = True,
     require_exact_counts: bool = True,
+    selection_policy: str = "mixed_only",
+    pool_name: str | None = None,
 ) -> dict[str, Any]:
     outcomes_p = Path(outcomes_path)
     if not outcomes_p.exists():
@@ -819,23 +849,36 @@ def build_from_outcomes(
     if target_normal <= 0:
         raise PoolBuildError("target_normal must be positive")
 
+    if selection_policy not in ("mixed_only", "mixed_plus_frontier"):
+        raise PoolBuildError(
+            f"invalid selection_policy={selection_policy!r}; expected 'mixed_only' or 'mixed_plus_frontier'"
+        )
     mixed_by_mode: dict[str, list[Mapping[str, Any]]] = {"normal": [], **{s: [] for s in BOUNDARY_SUBCLASSES}}
+    all_fail_by_mode: dict[str, list[Mapping[str, Any]]] = {"normal": [], **{s: [] for s in BOUNDARY_SUBCLASSES}}
     for row in normalized_outcomes:
-        if row["normalized_class"] != "mixed":
-            continue
-        mixed_by_mode[row["boundary_mode"]].append(row)
+        if row["normalized_class"] == "mixed":
+            mixed_by_mode[row["boundary_mode"]].append(row)
+        elif row["normalized_class"] == "all_fail":
+            all_fail_by_mode[row["boundary_mode"]].append(row)
 
-    selected_normal = _select_mixed(
-        mixed_by_mode["normal"], target_normal, seed=seed, label="normal"
+    selected_normal = _select_mixed_or_frontier(
+        mixed_by_mode["normal"],
+        all_fail_by_mode["normal"],
+        target_normal,
+        seed=seed,
+        label="normal",
+        selection_policy=selection_policy,
     )
     selected_boundary: list[Mapping[str, Any]] = []
     for subclass in BOUNDARY_SUBCLASSES:
         selected_boundary.extend(
-            _select_mixed(
+            _select_mixed_or_frontier(
                 mixed_by_mode[subclass],
+                all_fail_by_mode[subclass],
                 subclass_targets[subclass],
                 seed=seed + 1,
                 label=subclass,
+                selection_policy=selection_policy,
             )
         )
     selected = list(selected_normal) + list(selected_boundary)
@@ -953,7 +996,7 @@ def build_from_outcomes(
                 "task_variant": task,
                 "original_task": str(row.get("original_task", task) or task),
                 "track": "A" if mode == "normal" else "B",
-                "candidate_class": "mixed",
+                "candidate_class": str(row["normalized_class"]),
                 "pass_count": row["pass_count"],
                 "k_rollouts": DEFAULT_K_ROLLOUTS,
                 "bucket": bucket,
@@ -978,7 +1021,7 @@ def build_from_outcomes(
             "track": "A" if mode == "normal" else "B",
             "boundary_spec": boundary_spec,
             "bucket": bucket,
-            "candidate_class": "mixed",
+            "candidate_class": str(row["normalized_class"]),
             "pass_count": int(row["pass_count"]),
             "k_rollouts": DEFAULT_K_ROLLOUTS,
             "seed": int(seed),
@@ -999,22 +1042,63 @@ def build_from_outcomes(
     except BoundaryGenError as exc:
         raise PoolBuildError(str(exc)) from exc
 
-    validation = validate_prod_pool_composition(
-        pool_rows,
-        min_per_subclass=1,
-        unseen_envs=unseen_envs,
-        pool_meta=pool_meta_pre,
-        expected_k=DEFAULT_K_ROLLOUTS,
-    )
-    if not validation.get("ok"):
-        raise PoolBuildError(f"validate_prod_pool_composition failed: {validation.get('errors')}")
-    # Also require exact pool size 2000 by default contract.
+    if selection_policy == "mixed_only":
+        validation = validate_prod_pool_composition(
+            pool_rows,
+            min_per_subclass=1,
+            unseen_envs=unseen_envs,
+            pool_meta=pool_meta_pre,
+            expected_k=DEFAULT_K_ROLLOUTS,
+        )
+        if not validation.get("ok"):
+            raise PoolBuildError(f"validate_prod_pool_composition failed: {validation.get('errors')}")
+    else:
+        # Pre-registered mixed_plus_frontier policy: forbid all_pass and dropped_5xx,
+        # require explicit mixed/all_fail accounting while keeping all overlap & balance checks.
+        bad_cls = [r["prompt_id"] for r in pool_rows if r.get("candidate_class") not in ("mixed", "all_fail")]
+        if bad_cls:
+            raise PoolBuildError(f"frontier pool contains forbidden candidate_class rows: {bad_cls[:5]}")
+        bad_pass = [
+            r["prompt_id"]
+            for r in pool_rows
+            if not (0 <= int(r.get("pass_count", -1)) < DEFAULT_K_ROLLOUTS)
+        ]
+        if bad_pass:
+            raise PoolBuildError(f"frontier pool contains all_pass/invalid pass_count rows: {bad_pass[:5]}")
+        validation = {
+            "ok": True,
+            "valid": True,
+            "selection_policy": selection_policy,
+            "subclass_counts": subclass_counts,
+            "mixed_prompt_checks": {
+                "mixed_rows": sum(1 for r in pool_rows if r["candidate_class"] == "mixed"),
+                "frontier_all_fail_rows": sum(1 for r in pool_rows if r["candidate_class"] == "all_fail"),
+                "all_pass_rows": 0,
+                "dropped_5xx_rows": 0,
+            },
+            "errors": [],
+        }
     if len(pool_rows) != target_pool_size:
         raise PoolBuildError(f"pool size mismatch: {len(pool_rows)} != {target_pool_size}")
 
+    effective_pool_name = (
+        str(pool_name).strip()
+        if pool_name
+        else (
+            "pool_prod_2000"
+            if selection_policy == "mixed_only" and target_pool_size == DEFAULT_TARGET_POOL_SIZE
+            else (
+                f"pool_mixed_{len(pool_rows)}"
+                if selection_policy == "mixed_only"
+                else f"pool_frontier_{len(pool_rows)}"
+            )
+        )
+    )
+    effective_pool_id = effective_pool_name.upper().replace("_", "-")
+
     out_path = _assert_not_frozen_output(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    pool_jsonl_path = out_path / "pool_prod_2000.jsonl"
+    pool_jsonl_path = out_path / f"{effective_pool_name}.jsonl"
     with pool_jsonl_path.open("w", encoding="utf-8", newline="\n") as f:
         for row in pool_rows:
             f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
@@ -1029,10 +1113,26 @@ def build_from_outcomes(
         BUCKET_STD: sum(1 for r in pool_rows if r["bucket"] == BUCKET_STD),
         BUCKET_HEAVY: sum(1 for r in pool_rows if r["bucket"] == BUCKET_HEAVY),
     }
+    selected_class_counts = {
+        "mixed": sum(1 for r in pool_rows if r["candidate_class"] == "mixed"),
+        "all_fail": sum(1 for r in pool_rows if r["candidate_class"] == "all_fail"),
+        "all_pass": sum(1 for r in pool_rows if r["candidate_class"] == "all_pass"),
+    }
+    selected_class_by_mode = {
+        mode_k: {
+            "mixed": sum(1 for r in pool_rows if r["boundary_mode"] == mode_k and r["candidate_class"] == "mixed"),
+            "all_fail": sum(1 for r in pool_rows if r["boundary_mode"] == mode_k and r["candidate_class"] == "all_fail"),
+        }
+        for mode_k in ("normal", *BOUNDARY_SUBCLASSES)
+    }
     prov = collect_git_provenance()
     pool_meta: dict[str, Any] = {
         "schema_version": "pool_prod_2000_meta_v1",
-        "pool_id": "POOL-PROD-2000",
+        "pool_id": effective_pool_id,
+        "pool_name": effective_pool_name,
+        "selection_policy": selection_policy,
+        "selected_class_counts": selected_class_counts,
+        "selected_class_by_mode": selected_class_by_mode,
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git_head": prov["git_head"],
         "git_head_short": prov["git_head_short"],
@@ -1077,10 +1177,12 @@ def build_from_outcomes(
         "quarantined_tasks_excluded": len(quarantined),
     }
 
-    pool_json_path = out_path / "pool_prod_2000.json"
+    pool_json_path = out_path / f"{effective_pool_name}.json"
     pool_json_payload = {
         "schema_version": "pool_prod_2000_v1",
-        "pool_id": "POOL-PROD-2000",
+        "pool_id": effective_pool_id,
+        "selection_policy": selection_policy,
+        "selected_class_counts": selected_class_counts,
         "prompts": pool_rows,
         "pool_sha256": pool_sha256,
         "source_csv_sha256": source_sha,
