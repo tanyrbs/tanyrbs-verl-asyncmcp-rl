@@ -51,7 +51,10 @@
   - `actor_metrics`: `loss_mode=rsc_tis, fallback=false, sc_support_aligned=1.0, sc_support_unknown=0.0, q_mass_mean=1.0, l_norm=512`；32/32 轨迹 `topk_check`：`rank64_neginf_frac=1.0, dup_slot_rows=0, q_mass≈0.9999996~1.0000006, sc_support_aligned=1.0, unaligned_token_count=0`；`rollout_is_eff_sample_size≈0.999`。
   - 归档：Drive `runs/qwen17_rl_sync_2step_v2/`（含 `validation_summary.json`、`_runtime_evidence/`、`manifest.json`、`verl_run.log`）。
 - **排错记录（已修复）**：首次 sync 2-step 启动（`runs/qwen17_rl_sync_2step/`，已归档 Drive `runs/qwen17_rl_sync_2step_failed_template/`）在 rollout worker 报 `gate5b fail-closed: data.apply_chat_template_kwargs must be a mapping, got DictConfig`——CLI override 经 OmegaConf 变为 `DictConfig`，`_render_once` 的 `isinstance(dict)` 检查误拒；修复 `141f415` 接受任意 `.items()` mapping 并转普通 dict 后重跑通过。
-- **下一步**：同机/同参数 `colocate_async` 2-step（仍从 Base Qwen3-1.7B，`batch=2, mini=2, n=8`，`data.apply_chat_template_kwargs={"enable_thinking": false}`）核对 `version_span/trajectory_spans/staleness`、跨版本 support/topk；通过后启动 80-step（`watch_run.py` 每 10 步 rsync Drive）。
+- **阶段 A-1（`colocate_async` 2-step，Base Qwen3-1.7B）已完成**：`runs/qwen17_rl_async_2step_v1/`（Drive 同步），`git_head=b2bba96`，`rc=0`，wall `318.4s`；Step1 `78.58s`（gen `18.44s`, update_actor `54.84s`, update_weights `4.16s`），Step2 `63.48s`（gen `8.36s`, update_actor `38.10s`, update_weights `5.09s`, save `11.76s`），actor peak `6.10 GiB`。
+  - 32 条轨迹（24 normal + 8 boundary `state_deficient`），`infra=0`、AWM `explicit_concurrent=80, serialized_fallback=0`；`adv_hook` 2 个：`gvpo_taca` invoked、`zero_var_groups=2`、`zero_var_groups_with_signal=1→2`、`hard_turn_count=8→16`、`hard_turn_tok_ratio=0.3705→1.0`、`net_group_adv_mass=-123.75→-321.75`；actor `sc_support_aligned≈1.0`、`sc_support_unknown=0`、`fallback=false`、`q_mass=1.0`；32/32 轨迹 `topk_check` 通过。
+  - 异步指标诚实记录：`version_span=0`、`trajectory_spans=1`、`trajectory_staleness=0`（2-step 很短，未观察到跨版本 stale 轨迹；需 80-step 验证跨版本 span/staleness）；进程退出后 AWM `active_sessions=16`（async 预取在途会话，依赖 `--session-ttl-sec 600` 或服务端 SIGTERM 清理）。checkpoint 默认保存到仓库 `runs/gate5b_colab_l4/checkpoints/global_step_2`（80-step 将用 `--override trainer.default_local_dir=...` 隔离）。
+- **下一步：80-step 主验证（Base Qwen3-1.7B，`arm0_rl` 默认 `gvpo_taca, b_max=0.0, filter_groups.enable=false`）**：使用 `watch_run.py --sync-every-steps 10`，`save_freq=10` 每 10 步 checkpoint 同步 Drive；完成后再更新本记录与最终汇报。
 
 ---
 
