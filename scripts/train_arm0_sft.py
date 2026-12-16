@@ -413,13 +413,6 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     ta_kwargs: dict[str, Any] = {
         "output_dir": str(out_dir / "checkpoints"),
         "num_train_epochs": float(cfg["num_train_epochs"]),
-        "max_seq_len": int(cfg["max_seq_len"]),
-        "per_device_train_batch_size": int(args.per_device_train_batch_size),
-        "gradient_accumulation_steps": int(args.gradient_accumulation_steps),
-        "effective_batch_size": int(args.per_device_train_batch_size) * int(args.gradient_accumulation_steps),
-        "learning_rate": float(args.learning_rate),
-        "bf16": bool(args.bf16),
-        "warmup": warmup_param_used,
         "seed": int(cfg["seed"]),
         "data_seed": int(cfg["seed"]),
         "per_device_train_batch_size": int(args.per_device_train_batch_size),
