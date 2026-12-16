@@ -728,16 +728,20 @@ def _compute_turn_metric_and_labels(
     *,
     include_first_404: bool = False,
 ) -> tuple[float, dict[str, str]]:
-    """Collision-free M11 summary: r_task*1000 in high bits + hard/exec turn bitmask.
+    """Collision-free M11 summary: small r_task class code in high bits + 40-bit hard/exec mask.
 
-    Bitmask encodes hard turns into bits 0..19 (``1 << min(ti, 19)``) and exec
-    turns into bits 20..31 (``1 << (20 + (ti % 12))``), keeping ``bitmask <
-    (1 << 32)``; ``r_task*1000`` occupies the high bits above bit 31. Total
-    width is 42 < 53 bits of exact IEEE-754 float64 integer precision, so
-    distinct ``(r_task, hard_turn_set, exec_turn_set)`` pairs cannot collide.
-    Classification stays single-sourced in ``gvpo_taca.classify_turns``.
+    Encodes ``hard`` turns into bits ``0..19`` and ``exec`` turns into bits
+    ``20..39`` (``mask40 = hard_mask | (exec_mask << 20)``, supporting all
+    ``max_turns=20`` turns without collision). ``r_task`` is mapped to a small
+    integer code ``r_code = int(round((float(r_task) + 1.0) * 10))`` (e.g.
+    ``-1.0 -> 0, 0.0 -> 10, 0.5 -> 15, 1.0 -> 20``) placed above bit 39 so
+    ``turn_metric = r_code * (1 << 40) + mask40 < 2.31e13``; even 8-rollout
+    sums (``< 1.85e14``) stay ~48x below IEEE-754 float64's exact integer limit
+    ``2^53 (~9.007e15)``. Classification stays single-sourced in
+    ``gvpo_taca.classify_turns``.
     """
-    base_metric = float(int(round(float(r_task) * 1000)) * (1 << 32))
+    r_code = int(round((float(r_task) + 1.0) * 10))
+    base_metric = float(r_code * (1 << 40))
     labels: dict[int, str] = {}
     if isinstance(trajectory, dict):
         try:
@@ -753,14 +757,17 @@ def _compute_turn_metric_and_labels(
     if not labels:
         return base_metric, {}
     try:
-        bitmask = 0
+        hard_mask = 0
+        exec_mask = 0
         for t, lbl in labels.items():
             ti = int(t)
+            bit = 1 << min(max(ti, 0), 19)
             if lbl == "hard":
-                bitmask |= 1 << min(max(ti, 0), 19)
+                hard_mask |= bit
             elif lbl == "exec":
-                bitmask |= 1 << (20 + (ti % 12))
-        turn_metric = float(int(round(float(r_task) * 1000)) * (1 << 32) + bitmask)
+                exec_mask |= bit
+        mask40 = hard_mask | (exec_mask << 20)
+        turn_metric = float(r_code * (1 << 40) + mask40)
         turn_labels = {str(t): str(lbl) for t, lbl in sorted(labels.items())}
         return turn_metric, turn_labels
     except Exception:  # noqa: BLE001

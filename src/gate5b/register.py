@@ -506,18 +506,18 @@ def v1_advantage_hook(
             config, "algorithm.filter_groups.metric", None
         )
         zero_var_groups_filtered_by_r_task = bool(
-            advantage_mode == "gvpo_taca"
-            and filter_groups_enable is True
+            filter_groups_enable is True
             and filter_groups_metric == "r_task"
         )
         if zero_var_groups_filtered_by_r_task and not _FILTER_GROUPS_R_TASK_WARNED:
             _FILTER_GROUPS_R_TASK_WARNED = True
             logger.warning(
-                "gate5b Scheme A guard: gate5b.advantage_mode='gvpo_taca' with "
-                "algorithm.filter_groups.enable=true and metric='r_task' filters "
-                "zero-variance (0/8 all-fail) groups before GVPO-TACA hard/exec "
-                "recovery. Proceeding (Scheme B r_task ablation); manifest records "
-                "zero_var_groups_filtered_by_r_task=true."
+                "gate5b filter_groups guard: algorithm.filter_groups.enable=true with "
+                "metric='r_task' filters zero-variance (0/8 all-fail and 8/8 all-pass) "
+                "groups before advantage computation (advantage_mode=%r). Proceeding "
+                "(Scheme B r_task ablation); manifest records "
+                "zero_var_groups_filtered_by_r_task=true.",
+                advantage_mode,
             )
 
         rollout_n_raw = _lookup_config_path(config, "actor_rollout_ref.rollout.n", None)

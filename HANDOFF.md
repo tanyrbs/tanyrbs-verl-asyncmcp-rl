@@ -35,11 +35,11 @@
 1. **第一步（节点 C-1）：A100-80GB 前置核验（80-step 前不可省略）**
    - 先用 `scripts/watch_run.py` 跑专门 `2–3 step` `arm0_rl` `colocate_async` + `sync` 对照（模型起点传锁定 `S* = runs/arm0_sft_s2/model/merged`，单卡硬件用 `--hardware colab_1x_a100_80g`（`fsdp2/bf16/offload_policy=false/util=0.55/n_gpus_per_node=1`），核验 `version_span`/`trajectory_spans`/`staleness`、跨版本 `topk_check`/`sc_support_aligned`/`fallback=false`、`d_kl`/`kl_loss`/`rollout_is_eff_sample_size`、`adv_hook` 对齐、零泄漏/死锁）；
    - 跑 80GB 2-step 吞吐探针（`batch_size=4/8/16, mini_batch=4/8/16, rollout.n=8, offload_policy=false, watermark_batches=1.25–1.5, gpu_memory_utilization=0.55–0.65`），选最稳最快配置全臂统一锁入。
-2. **第二步（节点 C-2）：80-step 核心 RL 优先级 1（方案 A；`configs/base.yaml` 已默认 `algorithm.filter_groups.enable=false`）**
+2. **第二步（节点 C-2）：80-step 核心 RL 优先级 1（方案 A；`configs/base.yaml` 已默认 `algorithm.filter_groups.enable=false`；注意 `data.val_files` 默认 `runs/awm_unseen_250.jsonl` 若本地不存在会 fail-closed，启动须显式传 `--val-files`，如 `runs/pool_mixed_pure/pool_mixed_292.jsonl` 或先物化 `runs/awm_unseen_250.jsonl`）**
    - 统一从 `S* = runs/arm0_sft_s2/model/merged` 起步，主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`，用 `scripts/watch_run.py --sync-every-steps 10` 自动每 10 步 `rsync` checkpoint 至 Drive：
      - `Arm 2b (gvpo_taca, b_max=0.0)` + 完结即跑锁定 `16384/24576` 配对 `AWM-Unseen-250`（`--paired-baseline-dir runs/base_awm_unseen_20t_16k`）；
      - `Arm 2b (group_centered)` + 完结即跑锁定配对 `AWM-Unseen-250`；
-   - 跑完这 2 个核心臂与配对评测即停下更新 `HANDOFF.md` 交接下一窗口（节点 D：方案 B DAPO `turn_metric` vs `r_task` + `b_max=0.20`；节点 E：`Arm 1` / `Arm 2a` / `Arm 0-RL` + `BFCL v4 Path B` & Finalist $\tau^2$-bench）。
+   - 跑完这 2 个核心臂与配对评测即停下更新 `HANDOFF.md` 交接下一窗口（节点 D：方案 B DAPO 消融须显式传 `--override algorithm.filter_groups.enable=true --override algorithm.filter_groups.metric=turn_metric` vs `r_task`，及 `b_max=0.20` / `c_hard=0` / `b_exec_enabled=false`；节点 E：`Arm 1` / `Arm 2a` / `Arm 0-RL` + `BFCL v4 Path B` & Finalist $\tau^2$-bench）。
 
 ---
 

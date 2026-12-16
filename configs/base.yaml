@@ -120,6 +120,9 @@ actor_rollout_ref:
 data:
   tokenizer: null
   train_files: runs/pool_frontier_1200/pool_frontier_1200.jsonl
+  # Note: compose_verl_config fail-closes if val_files does not exist on disk;
+  # pass --val-files explicitly (e.g. runs/pool_mixed_pure/pool_mixed_292.jsonl
+  # or materialized runs/awm_unseen_250.jsonl) when launching 80-step RL.
   val_files: runs/awm_unseen_250.jsonl
   train_batch_size: 16
   val_batch_size: null

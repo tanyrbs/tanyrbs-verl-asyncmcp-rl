@@ -18,18 +18,14 @@ logger = logging.getLogger(__name__)
 
 
 def _zero_var_groups_filtered_by_r_task(cfg: dict[str, Any]) -> bool:
-    gate5b_cfg = cfg.get("gate5b") if isinstance(cfg.get("gate5b"), dict) else {}
     algorithm_cfg = cfg.get("algorithm") if isinstance(cfg.get("algorithm"), dict) else {}
     filter_groups_cfg = (
         algorithm_cfg.get("filter_groups")
         if isinstance(algorithm_cfg.get("filter_groups"), dict)
         else {}
     )
-    mode_raw = gate5b_cfg.get("advantage_mode")
-    mode = str(mode_raw).strip().lower() if mode_raw is not None else "gvpo_taca"
     return bool(
-        mode == "gvpo_taca"
-        and filter_groups_cfg.get("enable") is True
+        filter_groups_cfg.get("enable") is True
         and filter_groups_cfg.get("metric") == "r_task"
     )
 
@@ -38,9 +34,9 @@ def _warn_if_zero_var_groups_filtered_by_r_task(conflict: bool) -> None:
     if not conflict:
         return
     logger.warning(
-        "gate5b Scheme A guard: gate5b.advantage_mode='gvpo_taca' with "
-        "algorithm.filter_groups.enable=true and metric='r_task' will filter "
-        "zero-variance (0/8 all-fail) groups before GVPO-TACA hard/exec recovery. "
+        "gate5b filter_groups guard: algorithm.filter_groups.enable=true with "
+        "metric='r_task' will filter zero-variance (0/8 all-fail and 8/8 all-pass) "
+        "groups before advantage computation (affects both gvpo_taca and group_centered). "
         "Proceeding (Scheme B r_task ablation); manifest records "
         "zero_var_groups_filtered_by_r_task=true."
     )
