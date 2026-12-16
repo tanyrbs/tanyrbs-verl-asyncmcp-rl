@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
+import socket
 import threading
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -322,6 +325,22 @@ class AWMHTTPError(RuntimeError):
         self.url = str(url)
         self.detail = str(detail)
         self.payload = payload if isinstance(payload, dict) else None
+
+
+def _is_transient_reset_error(exc: BaseException) -> bool:
+    """Transient transport/server failures safe to retry on /reset."""
+    if isinstance(exc, AWMHTTPError):
+        return exc.status_code in {502, 503, 504}
+    return isinstance(
+        exc,
+        (
+            ConnectionError,
+            TimeoutError,
+            socket.timeout,
+            http.client.HTTPException,
+            urllib.error.URLError,
+        ),
+    )
 
 
 class AWMEnvClient:
@@ -1140,7 +1159,18 @@ class AWMEnvClient:
             payload["task"] = str(task_text)
         if tools is not None:
             payload["tools"] = list(tools)
-        resp = self._post("/reset", payload)
+        resp: dict[str, Any] | None = None
+        for attempt in range(2):
+            try:
+                resp = self._post("/reset", payload)
+                break
+            except Exception as exc:  # noqa: BLE001
+                if attempt == 0 and _is_transient_reset_error(exc):
+                    time.sleep(0.5)
+                    continue
+                raise
+        if resp is None:
+            raise RuntimeError("AWM reset produced no response")
         if bool(resp.get("is_infra_5xx", False)):
             raise RuntimeError("AWM reset reported infra_5xx; refusing fallback scoring")
         self.reset_response = resp

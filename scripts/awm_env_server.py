@@ -24,6 +24,7 @@ Design rules (error classifier version gate5b_errcls_v1):
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import inspect
 import json
@@ -655,7 +656,7 @@ class AWMServerState:
                             after_dirs = self._snapshot_dirs()
                             fallback_inside_failure_dirs = sorted(after_dirs - before_dirs)
                             raise
-            except Exception as exc:  # noqa: BLE001
+            except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
                 cleanup_targets: list[Path] = []
                 if explicit_mode:
                     if session_dir is not None:
@@ -1515,7 +1516,7 @@ class _Handler(BaseHTTPRequestHandler):
         state: AWMServerState = self.server.state  # type: ignore[attr-defined]
         try:
             status, body = state.handle(path, payload)
-        except Exception as exc:  # noqa: BLE001
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
             status, body = 503, {
                 "error": f"server error: {type(exc).__name__}: {exc}",
                 "traceback": traceback.format_exc()[-800:],

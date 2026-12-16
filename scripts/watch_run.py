@@ -81,6 +81,14 @@ DEFAULT_FAIL_PATTERNS = (
     r"\bKilled\b|\bSIGKILL\b",
     r"(?i)CUDA error|NCCL error|ncclSystemError|CUDA failure",
 )
+# Per-prompt agent-loop failures are recoverable by design: verl logs the
+# exception, marks the prompt PROMPT_FAILURE and evicts the sample while the
+# step continues.  Keep them visible as warnings instead of killing training.
+DEFAULT_RECOVERABLE_PATTERNS = (
+    r"Error in _run_prompt for uid=",
+    r"Error in _run_prompt:",
+    r"AgentLoopWorkerTQ[^\n]*Traceback \(most recent call last\):",
+)
 LOG_STEP_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(?:global_)?step[\s:=]+(\d+)(?![0-9])")
 PROGRESS_CANDIDATES = (
     ("_runtime_evidence", "actor_metrics.jsonl"),
@@ -541,6 +549,7 @@ class Watchdog:
             re.compile(p) for p in (args.extra_fail_pattern or [])
         ]
         self.fail_patterns_raw = list(DEFAULT_FAIL_PATTERNS) + list(args.extra_fail_pattern or [])
+        self.recoverable_regexes = [re.compile(p) for p in DEFAULT_RECOVERABLE_PATTERNS]
 
         self.events_fh = self.event_log.open("a", encoding="utf-8")
         self.lock_acquired = False
@@ -783,6 +792,19 @@ class Watchdog:
                         except ValueError:
                             pass
                     if matched is None:
+                        recoverable = None
+                        for rx in self.recoverable_regexes:
+                            if rx.search(line):
+                                recoverable = rx.pattern
+                                break
+                        if recoverable is not None:
+                            self.emit(
+                                "recoverable_log_error_ignored",
+                                path=str(path),
+                                pattern=recoverable,
+                                line=line[-500:],
+                            )
+                            continue
                         for rx in self.fail_regexes:
                             if rx.search(line):
                                 matched = {
@@ -1166,12 +1188,30 @@ class Watchdog:
             return
         try:
             self.emit("terminating_child", target_pid=self.child.pid)
-            self.child.terminate()
-            try:
-                self.child.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                self.child.kill()
-                self.child.wait(timeout=5.0)
+            if os.name == "posix":
+                # The child was started with start_new_session=True, so its
+                # process group also contains train_verl.py's main_ppo child.
+                # Terminating only the wrapper would leave training orphaned.
+                pgid = os.getpgid(self.child.pid)
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    self.child.terminate()
+                try:
+                    self.child.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        self.child.kill()
+                    self.child.wait(timeout=5.0)
+            else:
+                self.child.terminate()
+                try:
+                    self.child.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    self.child.kill()
+                    self.child.wait(timeout=5.0)
         except Exception as exc:  # noqa: BLE001
             self.emit("warn_terminate_child_failed", error=f"{type(exc).__name__}: {exc}")
 
