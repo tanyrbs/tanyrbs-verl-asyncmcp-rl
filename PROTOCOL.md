@@ -13,7 +13,10 @@
 
 ## 默认方案（可按 Step 0 / Pilot 实测灵活调整）
 - **模型起点与 LoRA**：默认 `Qwen3-4B-Instruct-2507`，All-Linear LoRA `r=32 / alpha=32 / merge=true`（合并导出并校验 `lora_alpha==32`）。在 `1×L4 (23 GiB)` 等单卡显存受限环境下，**已实证**使用 `strategy=fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65` 可保留 `lora.merge=true` 与全量 4B 零 OOM 运行 Sync 1-step 与 Async 2-step（见 `DEC-015`）；多卡或特殊调试仍允许通过 config/CLI 调整并在 manifest 如实记录。
-- **长程多轮预算（已对齐 `DEC-018`）**：面向 `AWM-Unseen`、`BFCL v4 Multi-Turn`（`MAXIMUM_STEP_LIMIT=20`）与 `tau2-bench`（30 步双控）等 OOD 多轮泛化，统一默认 **`max_assistant_turns = 20`**、`data.max_prompt_length = 8192`、`data.max_response_length = 8192`（含 tool obs，适配 `max_model_len = 16384`；A100 80GB 可通过 CLI 放宽至 `max_response_length = 16384` + `max_model_len = 24576`，A100 40GB 可摸底 `12288`），保持 `max_tokens_per_turn = 512`、`max_tool_response_length = 1200` 字符与 `loss_scale_factor = 512`；训练与 `configs/eval/awm_unseen.yaml` 同步锁定一致。
+- **长程多轮预算与口径分离（`DEC-018`）**：严格区分三条边界，并在训练与评测的 `manifest.json` 显式写明 `response_budget_includes_obs: true` 与 `response_budget_scope: shared_assistant_plus_observation`：
+  1. **`max_turns = 20` 是上限不是均值**：短任务自然收敛即停，不强迫跑满；
+  2. **`max_response_length`（训练）与 `max_response_tokens`（评测）严格同口径为共享轨迹容器（`assistant + tool observation`）**：默认 `8192`（搭配单轮 `max_tokens_per_turn = 512`、`max_prompt_length = 8192`、`max_model_len = 16384`）；每次评测/训练均按原因拆分统计 `assistant_budget_exhausted`、`observation_over_budget`、`max_turns_reached` 及成功轨迹在预算上限附近的分位——若 token 截断率超过 `~5–10%` 或 `observation_over_budget` 明显，直接将总容器升至 `12288 / 16384`（同步调整 `max_model_len`），**不缩减 `max_tool_response_length`（保持 `1200` 字符）**，`loss_scale_factor` 保持 `512`；
+  3. **下游评测各自使用官方预算，不与 AWM 容器混用**：`BFCL v4` 使用其官方 `MAXIMUM_STEP_LIMIT = 20` 与 `max_model_len >= 32K`，$\tau^2$-bench 使用其官方多轮双控步数/上下文预算。
 - **实验推进与 Arm 矩阵**（不强制固定顺序或一次性跑满，按实测信息量与预算取舍）：
   - **Arm 0（SFT 起点）**：RFT/STaR 风格（base rollout 训练子集 → 官方 verifier 筛选 `r_task>0` 且 verified 元数据齐全 → 去重/拒绝幻觉工具 → Hermes/Qwen3 SFT JSONL）；**Arm 0-RL** 为从 Base W0 起步的 Zero-SFT 路径，可直接用于早期 1-step、pilot 或对比。
   - **Arm 2b（旗舰，RSC+TIS）**：verl 原生 `reinforce` + token rollout IS（threshold 2.0，不归一）+ `score_centering=true`；KL hook 注入 support-aligned reverse KL `D_KL(p^S||q) + 0.5*(-log p_theta(S))`，默认 `beta=0.01`，`fp32 logsumexp`。

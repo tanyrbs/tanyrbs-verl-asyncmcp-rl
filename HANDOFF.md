@@ -66,7 +66,7 @@
 - Step 0 探针（P1–P4）、Colab `1×L4` 全量 4B Sync 1-step / Async 2-step 与 Stage 2 20-step `n=8` Pilot 已全部通过并归档至 Drive；Drive 已有 Base W0 BFCL/AWM 基线已核验登记（`DEC-017`）。
 - **已拍板的实证工程/超参结论**：
   - `1×L4` 显存配方：`strategy=fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65`（全量 4B + `lora.merge=true` 零 OOM）；正式训练切换 **Colab `1×A100 (40GB/80GB)`** 直击 `update_actor` offload 瓶颈。
-  - **长程多轮预算（`DEC-018`，面向 BFCL Multi-Turn & $\tau^2$-bench）**：默认配置已统一升级为 **`max_assistant_turns=20`** + **`max_response_length=8192`**（含 obs；A100 80GB 实测可放宽至 `16384` + `max_model_len=24576`，A100 40GB 可测 `12288` + `20480`），`awm_unseen.yaml` 同步 `max_turns=20 / max_response_tokens=8192`，`arm0_sft.yaml` 同步 `max_seq_len=16384`；保持 `max_tokens_per_turn=512`、`max_tool_response_length=1200` 字符与 `loss_scale_factor=512`。
+  - **长程多轮预算与三分离原则（`DEC-018`）**：① `max_assistant_turns=20` 是上限不是均值；② 训练 `data.max_response_length=8192` 与评测 `max_response_tokens=8192` 已严格对齐为**共享轨迹容器（`assistant + tool observation`）**（双方 `manifest.json` 写明 `response_budget_scope=shared_assistant_plus_observation`），按 `assistant_budget_exhausted`、`observation_over_budget`、`max_turns_reached` 与成功轨迹分位拆分统计——若 token 截断超 `~5–10%` 或 `observation_over_budget` 明显，直接将总容器升至 `12288 / 16384` 而绝不缩 `max_tool_response_length=1200` 字符；③ 下游 `BFCL v4` 与 `tau2-bench` 各自使用官方 step/context 预算，不混用。`arm0_sft.yaml` 同步 `max_seq_len=16384`。
   - 环境服务：维持单进程 `awm_env_server.py` + `--session-ttl-sec 600` + `SIGTERM`（`queue_wait_ms` p95 `0.021ms`，零 5xx），不做多进程分片。
   - 信用分配：**否决 GiGPO**（`nontrivial_anchor_rate=0.0%`），坚持 **GVPO-TACA** 主线（`0/8` 组恢复 `46.7%`，有效组 `4.5×`）。
   - 数据池与组过滤：未筛选 Track A `0/8` 高达 `82.9%`，正式 80-step 必须先做 screening 构建 `pool_prod_2000` 并对比 `filter_groups.metric=turn_metric`。

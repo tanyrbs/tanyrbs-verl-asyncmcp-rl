@@ -3,7 +3,9 @@
 
 Protocol comes from configs/eval/awm_unseen.yaml (CLI flags override):
 80 envs / 250 tasks, fixed T=0.6, 4 frozen seeds (2026-2029), turn/response
-budgets aligned with training (8 assistant turns, <=2048 response tokens).
+budgets strictly aligned with training (max_turns=20 upper bound, per-turn
+max_tokens=512, shared trajectory container max_response_tokens=8192 counting
+BOTH assistant completions and tool observations, max_context=16384).
 Headline is task-weighted Avg@4 = sum(r_task)/sum(rows) with an 80-env
 cluster ratio bootstrap (B=10,000); env-equal-weighted mean is diagnostic only.
 The eval r_task scale remains binary 0/1 (complete -> 1.0, otherwise 0.0;
@@ -99,10 +101,10 @@ DEFAULT_CONFIG = {
     "temperature": 0.6,
     "top_p": 1.0,
     "top_k": 63,
-    "max_turns": 8,
+    "max_turns": 20,
     "max_tokens": 512,
     "max_parallel_calls": 1,
-    "max_response_tokens": 2048,
+    "max_response_tokens": 8192,
     "max_context": 16384,
     "concurrency": 24,
     "bootstrap": dict(DEFAULT_BOOTSTRAP),
@@ -601,6 +603,8 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
         "tool_calls_seen": 0,
         "max_parallel_calls": max_calls,
         "budget_truncated": False,
+        "budget_truncation_reason": None,
+        "max_turns_reached": False,
         "final_answer": "",
         "reward_type": None,
         "reward": None,
@@ -608,8 +612,11 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
         "is_infra_error": False,
         "error": None,
         "infra_reasons": [],
+        "init_prompt_tokens": 0,
         "prompt_tokens_max": 0,
         "output_tokens_total": 0,
+        "observation_tokens_total": 0,
+        "trajectory_response_tokens": 0,
         "output_token_source_counts": {"usage": 0, "tokenizer_fallback": 0, "char_fallback": 0},
         "wall_sec": None,
     }
@@ -628,19 +635,44 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": str(obs.task)},
         ]
+        init_prompt = tok.apply_chat_template(
+            canonicalize_qwen3_messages(messages),
+            tools=schemas,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        init_prompt_tokens = len(tok.encode(init_prompt, add_special_tokens=False))
+        rec["init_prompt_tokens"] = int(init_prompt_tokens)
+        rec["prompt_tokens_max"] = int(init_prompt_tokens)
         final_text = ""
         for turn_idx in range(args.max_turns):
-            remaining_budget = int(args.max_response_tokens) - int(rec["output_tokens_total"])
+            canonical_messages = canonicalize_qwen3_messages(messages)
+            prompt = (
+                init_prompt
+                if turn_idx == 0
+                else tok.apply_chat_template(
+                    canonical_messages, tools=schemas, tokenize=False, add_generation_prompt=True
+                )
+            )
+            n_prompt = (
+                init_prompt_tokens
+                if turn_idx == 0
+                else len(tok.encode(prompt, add_special_tokens=False))
+            )
+            rec["prompt_tokens_max"] = max(rec["prompt_tokens_max"], n_prompt)
+            used_traj_tokens = max(0, int(n_prompt) - int(init_prompt_tokens))
+            rec["trajectory_response_tokens"] = max(
+                int(rec["trajectory_response_tokens"]), used_traj_tokens
+            )
+            remaining_budget = int(args.max_response_tokens) - used_traj_tokens
             if remaining_budget <= 0:
+                rec["budget_truncated"] = True
+                rec["budget_truncation_reason"] = (
+                    rec["budget_truncation_reason"] or "observation_over_budget"
+                )
                 final_text = ""
                 break
             call_max_tokens = min(int(args.max_tokens), remaining_budget)
-            canonical_messages = canonicalize_qwen3_messages(messages)
-            prompt = tok.apply_chat_template(
-                canonical_messages, tools=schemas, tokenize=False, add_generation_prompt=True
-            )
-            n_prompt = len(tok.encode(prompt, add_special_tokens=False))
-            rec["prompt_tokens_max"] = max(rec["prompt_tokens_max"], n_prompt)
             if n_prompt + call_max_tokens > args.max_context:
                 rec["error"] = f"context_cap: prompt={n_prompt}"
                 rec["is_infra_error"] = True
@@ -672,6 +704,10 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
                     completion_tokens = len(text or "")
                     token_source = "char_fallback"
             rec["output_tokens_total"] += int(completion_tokens)
+            after_assistant_traj_tokens = used_traj_tokens + int(completion_tokens)
+            rec["trajectory_response_tokens"] = max(
+                int(rec["trajectory_response_tokens"]), after_assistant_traj_tokens
+            )
             rec["output_token_source_counts"][token_source] = (
                 rec["output_token_source_counts"].get(token_source, 0) + 1
             )
@@ -721,15 +757,22 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
                 final_text = ""
                 break
             if not calls:
+                if (
+                    after_assistant_traj_tokens >= int(args.max_response_tokens)
+                    and str(finish_reason or "").lower() == "length"
+                ):
+                    rec["turns"][-1]["budget_exhausted"] = True
+                    rec["budget_truncated"] = True
+                    rec["budget_truncation_reason"] = "assistant_budget_exhausted"
                 final_text = text or ""
                 break
             selected_calls = list(calls)  # protocol check guarantees len <= max_calls
             budget_exhausted = (
-                int(args.max_response_tokens) - int(rec["output_tokens_total"]) <= 0
+                after_assistant_traj_tokens >= int(args.max_response_tokens)
             )
             if budget_exhausted:
                 # Mirror M7a/M7b: keep assistant message/evidence but do not
-                # execute tools when response budget is already exhausted.
+                # execute tools when shared response budget is already exhausted.
                 tool_calls_payload = [
                     {
                         "id": f"call_{turn_idx}_{j}",
@@ -749,6 +792,7 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
                 rec["turns"][-1]["budget_exhausted"] = True
                 rec["turns"][-1]["n_tool_calls_executed"] = 0
                 rec["budget_truncated"] = True
+                rec["budget_truncation_reason"] = "assistant_budget_exhausted"
                 final_text = ""
                 break
             call_records = []
@@ -811,6 +855,7 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
                 "content": clean_assistant_content(text or ""),
                 "tool_calls": tool_calls_payload,
             })
+            pre_obs_msg_count = len(messages)
             for item in call_records:
                 messages.append({
                     "role": "tool",
@@ -821,7 +866,33 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
             final_text = ""
             if rec["is_infra_error"]:
                 break
+            # Enforce the exact same shared assistant+observation trajectory
+            # container as training (awm_agent_loop.py); roll back the tool
+            # observation append if it overflows max_response_tokens.
+            post_obs_prompt = tok.apply_chat_template(
+                canonicalize_qwen3_messages(messages),
+                tools=schemas,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            n_prompt_post = len(tok.encode(post_obs_prompt, add_special_tokens=False))
+            post_obs_traj_tokens = max(0, int(n_prompt_post) - int(init_prompt_tokens))
+            obs_added = max(0, post_obs_traj_tokens - after_assistant_traj_tokens)
+            if post_obs_traj_tokens > int(args.max_response_tokens):
+                del messages[pre_obs_msg_count:]
+                rec["turns"][-1]["observation_over_budget"] = True
+                rec["turns"][-1]["dropped_observation_tokens"] = int(obs_added)
+                rec["budget_truncated"] = True
+                rec["budget_truncation_reason"] = "observation_over_budget"
+                break
+            rec["observation_tokens_total"] += int(obs_added)
+            rec["trajectory_response_tokens"] = max(
+                int(rec["trajectory_response_tokens"]), post_obs_traj_tokens
+            )
+            rec["prompt_tokens_max"] = max(rec["prompt_tokens_max"], n_prompt_post)
             if turn_idx == args.max_turns - 1:
+                rec["max_turns_reached"] = True
+                rec["budget_truncation_reason"] = "max_turns_reached"
                 break
 
         rec["n_turns"] = len(rec["turns"])
@@ -1133,6 +1204,8 @@ def main():
         "max_tokens": args.max_tokens,
         "max_parallel_calls": args.max_parallel_calls,
         "max_response_tokens": args.max_response_tokens,
+        "response_budget_includes_obs": True,
+        "response_budget_scope": "shared_assistant_plus_observation",
         "max_context": args.max_context,
         "max_model_len_external_contract": MAX_MODEL_LEN_EXTERNAL_NOTE,
         "concurrency": args.concurrency,
@@ -1218,8 +1291,69 @@ def main():
     avg_valid = (sum(r["r_task"] for r in valid_rows) / len(valid_rows)) if valid_rows else None
     protocol_error_count = sum(1 for r in results if r.get("protocol_errors"))
     budget_truncation_count = sum(1 for r in results if r.get("budget_truncated"))
+    asst_budget_count = sum(
+        1 for r in results if r.get("budget_truncation_reason") == "assistant_budget_exhausted"
+    )
+    obs_over_budget_count = sum(
+        1 for r in results if r.get("budget_truncation_reason") == "observation_over_budget"
+    )
+    max_turns_reached_count = sum(1 for r in results if r.get("max_turns_reached"))
+
+    def _dist_stats(vals):
+        if not vals:
+            return {"count": 0, "mean": None, "p50": None, "p90": None, "p95": None, "max": None}
+        sv = sorted(vals)
+        n = len(sv)
+        return {
+            "count": n,
+            "mean": round(sum(sv) / n, 2),
+            "p50": sv[int(0.50 * (n - 1))],
+            "p90": sv[int(0.90 * (n - 1))],
+            "p95": sv[int(0.95 * (n - 1))],
+            "max": sv[-1],
+        }
+
+    passed_rows = [r for r in results if float(r.get("r_task") or 0.0) > 0.0]
+    tok_budget_90 = int(0.90 * int(args.max_response_tokens))
+    truncation_breakdown = {
+        "response_budget_includes_obs": True,
+        "response_budget_scope": "shared_assistant_plus_observation",
+        "assistant_budget_exhausted_count": asst_budget_count,
+        "assistant_budget_exhausted_rate": round(asst_budget_count / max(total_rows, 1), 6),
+        "observation_over_budget_count": obs_over_budget_count,
+        "observation_over_budget_rate": round(obs_over_budget_count / max(total_rows, 1), 6),
+        "token_budget_truncated_total": budget_truncation_count,
+        "token_budget_truncated_rate": round(budget_truncation_count / max(total_rows, 1), 6),
+        "max_turns_reached_count": max_turns_reached_count,
+        "max_turns_reached_rate": round(max_turns_reached_count / max(total_rows, 1), 6),
+        "protocol_error_count": protocol_error_count,
+        "protocol_error_rate": round(protocol_error_count / max(total_rows, 1), 6),
+    }
+    length_and_turn_diagnostics = {
+        "all_trajectory_response_tokens": _dist_stats(
+            [int(r.get("trajectory_response_tokens") or 0) for r in results]
+        ),
+        "all_assistant_output_tokens": _dist_stats(
+            [int(r.get("output_tokens_total") or 0) for r in results]
+        ),
+        "all_observation_tokens": _dist_stats(
+            [int(r.get("observation_tokens_total") or 0) for r in results]
+        ),
+        "all_turns": _dist_stats([int(r.get("n_turns") or 0) for r in results]),
+        "passed_trajectory_response_tokens": _dist_stats(
+            [int(r.get("trajectory_response_tokens") or 0) for r in passed_rows]
+        ),
+        "passed_turns": _dist_stats([int(r.get("n_turns") or 0) for r in passed_rows]),
+        "passed_near_token_budget_90pct_count": sum(
+            1 for r in passed_rows if int(r.get("trajectory_response_tokens") or 0) >= tok_budget_90
+        ),
+        "passed_near_max_turns_count": sum(
+            1 for r in passed_rows if int(r.get("n_turns") or 0) >= max(1, int(args.max_turns) - 1)
+        ),
+    }
     manifest["protocol_error_count"] = protocol_error_count
     manifest["budget_truncation_count"] = budget_truncation_count
+    manifest["truncation_breakdown"] = truncation_breakdown
     with open(out_dir / "manifest.json", "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
     boot_cfg = args.bootstrap
@@ -1261,6 +1395,11 @@ def main():
                 "tool_calls_seen": r.get("tool_calls_seen", 0),
                 "max_parallel_calls": r.get("max_parallel_calls", args.max_parallel_calls),
                 "budget_truncated": bool(r.get("budget_truncated", False)),
+                "budget_truncation_reason": r.get("budget_truncation_reason"),
+                "max_turns_reached": bool(r.get("max_turns_reached", False)),
+                "trajectory_response_tokens": int(r.get("trajectory_response_tokens", 0)),
+                "output_tokens_total": int(r.get("output_tokens_total", 0)),
+                "observation_tokens_total": int(r.get("observation_tokens_total", 0)),
                 "reward_type": r.get("reward_type"),
                 "error": r.get("error"),
             }, ensure_ascii=False) + "\n")
@@ -1296,6 +1435,10 @@ def main():
         "infra_rate": n_infra / max(total_rows, 1),
         "protocol_error_count": protocol_error_count,
         "budget_truncation_count": budget_truncation_count,
+        "response_budget_includes_obs": True,
+        "response_budget_scope": "shared_assistant_plus_observation",
+        "truncation_breakdown": truncation_breakdown,
+        "length_and_turn_diagnostics": length_and_turn_diagnostics,
         "output_token_source_counts": token_source_totals,
         "n_no_verifier": no_verifier,
         "avg_at_4": avg_strict,
@@ -1329,7 +1472,8 @@ def main():
     print(json.dumps({k: summary[k] for k in [
         "n_tasks", "n_envs", "n_trajectories", "n_infra_errors", "infra_error_rate",
         "avg_at_4", "avg_at_4_strict", "avg_at_4_valid_only", "env_equal_weighted_avg4",
-        "per_seed_avg", "cluster_bootstrap_task_weighted", "dev_shm_leak", "wall_sec"]},
+        "per_seed_avg", "cluster_bootstrap_task_weighted", "truncation_breakdown",
+        "length_and_turn_diagnostics", "dev_shm_leak", "wall_sec"]},
         indent=2))
     with open(out_dir / "DONE", "w", encoding="utf-8") as f:
         f.write("ok\n")

@@ -1309,6 +1309,7 @@ class AWMMCPAgentLoop(_Base):
             runtime_token_ids = list(prompt_ids)
             response_budget = int(self.response_length)
             expect_topk = bool((sampling_params or {}).get("topk_log_probs"))
+            max_turns_reached = False
 
             if not infra_flag:
                 for turn_idx in range(self.max_assistant_turns):
@@ -1778,6 +1779,9 @@ class AWMMCPAgentLoop(_Base):
                         final_text = ""
                         if budget_rollback_stop or infra_flag:
                             break
+                        if turn_idx == self.max_assistant_turns - 1:
+                            max_turns_reached = True
+                            break
                         continue
                     self._turns.append(
                         TurnSpan(
@@ -2111,6 +2115,7 @@ class AWMMCPAgentLoop(_Base):
                 "tool_calls_seen": int(tool_calls_seen),
                 "max_parallel_calls": int(self.max_parallel_calls),
                 "budget_truncation": copy.deepcopy(budget_truncation),
+                "max_turns_reached": bool(max_turns_reached),
                 "truncation_receipt": copy.deepcopy(truncation_receipt),
                 "error_classifier_version": ERROR_CLASSIFIER_VERSION,
                 "gate5b_traj": trajectory_to_dict(traj),
@@ -2186,6 +2191,7 @@ class AWMMCPAgentLoop(_Base):
                     "tool_calls_seen": int(tool_calls_seen),
                     "max_parallel_calls": int(self.max_parallel_calls),
                     "budget_truncation": copy.deepcopy(budget_truncation),
+                    "max_turns_reached": bool(max_turns_reached),
                     "truncation_receipt": copy.deepcopy(truncation_receipt),
                     "topk_check": topk_check_summary,
                     "version_span": version_span,

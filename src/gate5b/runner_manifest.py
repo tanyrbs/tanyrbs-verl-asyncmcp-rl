@@ -143,6 +143,7 @@ def write_run_manifest(
                 "max_assistant_turns": multi_turn_cfg.get("max_assistant_turns"),
                 "max_tool_response_length": multi_turn_cfg.get("max_tool_response_length"),
                 "response_budget_includes_obs": True,
+                "response_budget_scope": "shared_assistant_plus_observation",
             },
             "rollout_correction": _manifest_rollout_correction(resolved_cfg),
             "rollout_n": rollout.get("n"),

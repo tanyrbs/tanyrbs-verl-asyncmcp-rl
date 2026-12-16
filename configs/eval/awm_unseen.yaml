@@ -3,10 +3,13 @@
 # override them.  Seeds/avg_at_n use the fixed seed formula
 # seed_id * 1_000_003 + row; eval r_task remains binary 0/1 with strict and
 # valid_only headline reporting unchanged (pending user science decision).
-# Per-turn max_tokens=512 is capped by total max_response_tokens=8192
-# (assistant completion budget across up to max_turns=20); max_context is the
+# Per-turn max_tokens=512 is capped by the shared trajectory container
+# max_response_tokens=8192 (counting BOTH assistant completions and tool
+# observations, strictly aligned with training data.max_response_length=8192);
+# max_turns=20 is an upper bound (not target mean); max_context=16384 is the
 # client-side prompt+call check.  The vLLM server's max_model_len is an external
-# startup contract and is not passed by this script.  Protocol errors (parse errors, unmatched
+# startup contract and is not passed by this script.  Downstream BFCL v4 and
+# tau2-bench use their own native step/context budgets.  Protocol errors (parse errors, unmatched
 # tool_call tags, too many calls > max_parallel_calls) follow M7b Option A:
 # no tools executed, final_text="", verify called with actual final_text as a
 # normal non-infra failure; budget-exhausted tool turns do not execute tools.
