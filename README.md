@@ -1,6 +1,6 @@
 # AsyncMCP-RL-v2
 
-> **当前状态（2026-12-16，已同步 `origin/main`）**：已完成 Colab `1×L4` 真实环境 **Step 0 探针（P1–P4）**、**Sync 1-step / `colocate_async` 2-step / Stage 2 20-step `n=8` Pilot**、`A100-SXM4-40GB` **`16384/24576 + offload_policy=false` 2-step 探针**（`runs/a100_probe_16k_nooffload`），以及 **`A100-SXM4-80GB` 锁定口径 Base `AWM-Unseen-250`**（`runs/base_awm_unseen_20t_16k`，`Avg@4=17.40% [13.13%, 21.81%]`）与 **12,000 条真实 OpenEnv Screening**（产出主池 `pool_frontier_1200` SHA `b4a7bf62...`、严格 mixed 对照池 `pool_mixed_292` SHA `b6ad357d...` 与精选 `S1` SFT 数据集 `655` 条 SHA `aff8df6e...`，全部备份 Drive）。当前正在完成 `S1` SFT 训练与配对评测，随后推进必做臂 **`S2-Hybrid` 强教师 SFT**（`DEC-024`）、80GB 异步/吞吐探针与 80-step 核心 RL 消融主矩阵（详情见 [HANDOFF.md](HANDOFF.md) 与 [TUNING_AND_PITFALLS.md](TUNING_AND_PITFALLS.md)）。
+> **当前状态（2026-12-16，已同步 `origin/main`）**：已完成 Colab `1×L4` 真实环境 **Step 0 探针（P1–P4）**、**Sync 1-step / `colocate_async` 2-step / Stage 2 20-step `n=8` Pilot**、`A100-SXM4-40GB` **`16384/24576 + offload_policy=false` 2-step 探针**（`runs/a100_probe_16k_nooffload`）、**`A100-SXM4-80GB` 锁定口径 Base `AWM-Unseen-250`**（`runs/base_awm_unseen_20t_16k`，`Avg@4=17.40% [13.13%, 21.81%]`）、**12,000 条真实 OpenEnv Screening**（产出主池 `pool_frontier_1200` SHA `b4a7bf62...` 与严格 mixed 对照池 `pool_mixed_292` SHA `b6ad357d...`），以及 **`S1` Arm 0 SFT 全闭环与配对评测**（`runs/s1_sft_awm_unseen_20t_16k`，**`Avg@4=19.20%`**, 相对 Base **`+1.80 pp [+0.40, +3.31]`** 统计显著，全部备份 Drive）。当前正在推进必做臂 **`S2-Hybrid` 强教师 SFT**（`DEC-024`, `Qwen/Qwen3-30B-A3B-Instruct-2507`），随后执行 80GB 异步/吞吐探针与 80-step 核心 RL 消融主矩阵（详情见 [HANDOFF.md](HANDOFF.md) 与 [TUNING_AND_PITFALLS.md](TUNING_AND_PITFALLS.md)）。
 
 多轮有状态 MCP 工具智能体 RL（`Qwen3-4B-Instruct-2507` + `verl@9cd40aa` v1 + Ray + TransferQueue + `OpenEnv@be4c714` AWM-1K）。
 
@@ -118,6 +118,8 @@ MyDrive/AsyncMCP-RL/
 │   ├── pool_screening_rollouts/             # A100-80GB 3,000 候选 12,000 轨迹真实 OpenEnv screening（manifest SHA 89c744ad...）
 │   ├── pool_frontier_1200/                  # 正式 80-step 高多样性主池（1,200 题 / 721 环境 / 16.5% 66/66/66 boundary，SHA b4a7bf62...）
 │   ├── pool_mixed_pure/                     # 严格 mixed-only 对照/辅助池（292 题，SHA b6ad357d...）
+│   ├── arm0_sft/                            # S1 Self-RFT 655 条精选集（SHA aff8df6e...）+ merged 权重（lora_alpha==32, meta SHA 59df3a6a...）
+│   ├── s1_sft_awm_unseen_20t_16k/           # S1 锁定 16384/24576 配对 AWM-Unseen-250（Avg@4=19.20%, +1.80pp [+0.40,+3.31], SHA 33b350a9...）
 │   └── a100_probe_16k_nooffload/            # A100 40GB 16384/24576 + offload_policy=false 2-step 实证（manifest.json SHA c52a4dcc...）
 ├── audit_logs/                        # 历史 BFCL / vLLM 审计日志
 ├── repos/                             # OpenEnv.tar.gz、verl_src.tar.gz（历史快照；新流程优先 GitHub）
@@ -132,6 +134,7 @@ MyDrive/AsyncMCP-RL/
 | **GPU Sync 1-step & Async 2-step** | `runs/gpu_sync_1step_fsdp2/manifest.json` (`79872bef...`)；`runs/gpu_async_2step_fsdp2/manifest.json` (`b66057da...`) | `1×L4` 全量 4B FSDP2 `bf16 + offload_policy=true` 闭环零 OOM |
 | **Stage 2 20-step `n=8` Pilot** | `runs/pilot_20step_n8_fsdp2/pilot_summary.json` (`20954d1cbf7a50052d5bdd800138ab2954683dd4f49ab1c5eac7a5c32960bba8`) | `1×L4` 40 组 / 326 轨迹，GVPO-TACA 有效组 `4.5×`，GiGPO 锚点率 `0.0%` 归档 |
 | **A100-80GB Base AWM-Unseen (锁定 16384/24576)** | `runs/base_awm_unseen_20t_16k/summary.json` (`d72e55713a6f471d4b471f31703e117ded82e1018a8e6b3e332a8da42ec75613`)；`manifest.json` (`127fc9d860f8474e0dbc95fb852a303ed2fbb4791773da85cd37dcfdbb50c7bc`) | **`Avg@4=17.40%` `[13.13%, 21.81%]`**（`406.8s`，`concurrency=48`，`infra=0`，`dev_shm_leak=0`，`assistant/obs_trunc=0`）；正式配对基线 |
+| **A100-80GB S1 Self-RFT AWM-Unseen (锁定 16384/24576)** | `runs/s1_sft_awm_unseen_20t_16k/summary.json` (`33b350a99b6bba29b3ed840cb231d17763fd1dfcd65690c45336873c5f031c62`)；`arm0_sft/model/merged/gate5b_merge_meta.json` (`59df3a6a...`) | **`Avg@4=19.20%`（相对 Base `+1.80 pp`, 95% paired CI `[+0.40, +3.31]` 统计显著）**，`protocol_error 17.9%→15.2%`，`dev_shm_leak=0`，永久保留 |
 | **A100 Base AWM-Unseen (过渡 8192)** | `runs/base_awm_unseen_20t/summary.json` (`de9a9d10aaa1dfae0c2693eb5a455988a8c153da06491af066d017d8d06c0158`)；`manifest.json` (`463824e706ff616ba664fff6ff64a58e24adb8ff09945b86d344c06e3cf70527`) | `Avg@4=18.20%` `[13.91%, 22.61%]`（`435s`，Option A `protocol_error=17.6%`，`max_turns=20`）；历史过渡归档 |
 | **A100 40GB `16384/24576` 2-step 实证** | `runs/a100_probe_16k_nooffload/manifest.json` (`c52a4dcc55ae1063c873028cdab6fbb4488c2b135eeb5ceaa45e27146a6251d9`)；`verl_run.log` (`1e729bb4583a04f58c04ae80b0a18ff6c245c225d45f259180f0d519457783db`) | `fsdp2 bf16 offload_policy=false` 零 OOM，稳态 `51.2s/step`，峰值 VRAM `15.87/16.73 GB`（`<42%`），`sc_support_aligned=1.0` |
 

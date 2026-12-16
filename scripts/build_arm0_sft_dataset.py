@@ -38,6 +38,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--outcomes-jsonl", type=Path, default=None, help="Optional screening outcomes.jsonl for mixed vs all_pass per-task capping")
     ap.add_argument("--max-per-task-all-pass", type=int, default=None, help="Max trajectories per all_pass (4/4) task (e.g. 1)")
     ap.add_argument("--max-per-task-mixed", type=int, default=None, help="Max trajectories per mixed (1..3/4) task (e.g. 2)")
+    ap.add_argument("--max-per-task-all-fail", type=int, default=None, help="Max trajectories per Base all_fail (0/4) frontier task (e.g. 1 for S2-Hybrid teacher)")
     ap.add_argument("--max-dup-tool-calls", type=int, default=None, help="Filter trajectories with >N identical repeated tool calls (e.g. 2)")
     ap.add_argument("--exclude-dropped-5xx", action="store_true", help="Exclude trajectories whose screening candidate had a sibling infra 5xx (dropped_5xx)")
     ap.add_argument("--tokenizer-path", type=Path, default=None, help="Optional local tokenizer path to pre-filter rendered tokens <= max_seq_len")
@@ -60,6 +61,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             outcomes_path=args.outcomes_jsonl,
             max_per_task_all_pass=args.max_per_task_all_pass,
             max_per_task_mixed=args.max_per_task_mixed,
+            max_per_task_all_fail=args.max_per_task_all_fail,
             max_dup_tool_calls=args.max_dup_tool_calls,
             exclude_dropped_5xx=bool(args.exclude_dropped_5xx),
             tokenizer_path=args.tokenizer_path,

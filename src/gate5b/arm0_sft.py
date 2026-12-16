@@ -389,6 +389,7 @@ def build_arm0_sft_dataset(
     outcomes_path: str | Path | None = None,
     max_per_task_all_pass: int | None = None,
     max_per_task_mixed: int | None = None,
+    max_per_task_all_fail: int | None = None,
     max_dup_tool_calls: int | None = None,
     exclude_dropped_5xx: bool = False,
     tokenizer_path: str | Path | None = None,
@@ -503,6 +504,7 @@ def build_arm0_sft_dataset(
         sample["bucket"] = out_info.get("bucket") or bucket
         sample["candidate_class"] = c_class
         sample["pass_count"] = out_info.get("pass_count")
+        sample["source_model"] = str(raw.get("source_model") or "base_self_rft")
         sample["_input_index"] = i
         sample["_dedup_key"] = key
         validated.append(sample)
@@ -520,14 +522,16 @@ def build_arm0_sft_dataset(
             cap = max_per_task_all_pass
         elif c_cls == "mixed":
             cap = max_per_task_mixed
+        elif c_cls == "all_fail":
+            cap = max_per_task_all_fail if max_per_task_all_fail is not None else max_per_task_mixed
         else:
             # Fallback when outcomes_path not provided: infer from group multiplicity
             cap = max_per_task_all_pass if (len(group) >= 4 and max_per_task_all_pass is not None) else max_per_task_mixed
-        # Rank within task: prefer error recovery (for mixed), fewer duplicate calls, cleaner turn count
+        # Rank within task: prefer error recovery (for non-all_pass), fewer duplicate calls, cleaner turn count
         ranked = sorted(
             group,
             key=lambda s: (
-                0 if (s["candidate_class"] == "mixed" and s["quality"]["had_error_recovery"]) else 1,
+                0 if (s["candidate_class"] != "all_pass" and s["quality"]["had_error_recovery"]) else 1,
                 int(s["quality"]["dup_tool_calls"]),
                 int(s["quality"]["max_consec_dup_tool_calls"]),
                 int(s["quality"]["n_assistant_turns"]),
@@ -552,6 +556,7 @@ def build_arm0_sft_dataset(
     # Curation diagnostics
     task_mult: dict[str, int] = {}
     class_counts: dict[str, int] = {}
+    source_model_counts: dict[str, int] = {}
     bucket_counts: dict[str, int] = {"bucket_std": 0, "bucket_heavy": 0}
     turns_list: list[int] = []
     tools_list: list[int] = []
@@ -563,6 +568,8 @@ def build_arm0_sft_dataset(
         task_mult[tk] = task_mult.get(tk, 0) + 1
         cc = str(s["candidate_class"])
         class_counts[cc] = class_counts.get(cc, 0) + 1
+        sm = str(s.get("source_model") or "base_self_rft")
+        source_model_counts[sm] = source_model_counts.get(sm, 0) + 1
         bk = str(s["bucket"])
         bucket_counts[bk] = bucket_counts.get(bk, 0) + 1
         q = s["quality"]
@@ -593,6 +600,7 @@ def build_arm0_sft_dataset(
         "exclude_dropped_5xx": bool(exclude_dropped_5xx),
         "max_per_task_all_pass": max_per_task_all_pass,
         "max_per_task_mixed": max_per_task_mixed,
+        "max_per_task_all_fail": max_per_task_all_fail,
         "max_dup_tool_calls": max_dup_tool_calls,
         "max_seq_len_filter": seq_limit if tokenizer is not None else None,
         "unique_tasks": len(task_mult),
@@ -602,6 +610,7 @@ def build_arm0_sft_dataset(
             for m in sorted(set(task_mult.values()))
         },
         "candidate_class_counts": class_counts,
+        "source_model_counts": source_model_counts,
         "bucket_counts": bucket_counts,
         "error_recovery_trajectories": recovery_count,
         "turns_stats": _stat_summary(turns_list),

@@ -180,7 +180,7 @@ def convert_row(row: dict[str, Any]) -> dict[str, Any] | None:
     if expected_count != tools_count or not isinstance(expected_sig, str) or expected_sig != tools_sig:
         return None
 
-    return {
+    out = {
         "messages": norm_messages,
         "tools": tools,
         "tools_schema_count": tools_count,
@@ -200,6 +200,11 @@ def convert_row(row: dict[str, Any]) -> dict[str, Any] | None:
         "source_prompt_id": row.get("prompt_id"),
         "source_traj_id": row.get("traj_id"),
     }
+    if row.get("source_model"):
+        out["source_model"] = str(row["source_model"])
+    if row.get("source_model_revision"):
+        out["source_model_revision"] = str(row["source_model_revision"])
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -86,6 +86,7 @@ def interleave_candidates(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _make_rollout_row(
     cand: dict[str, Any],
     run_idx: int,
+    k_rollouts: int,
     r_task: float,
     is_infra: bool,
     n_turns: int,
@@ -97,7 +98,7 @@ def _make_rollout_row(
     return {
         "prompt_id": cand["prompt_id"],
         "run_idx": int(run_idx),
-        "k_rollouts": 4,
+        "k_rollouts": int(k_rollouts),
         "scenario": cand["scenario"],
         "task_idx": int(cand["task_idx"]),
         "boundary_mode": cand["boundary_mode"],
@@ -129,7 +130,8 @@ async def run_one_rollout(
         bmode = str(cand.get("boundary_mode", "normal") or "normal")
         bspec = cand.get("boundary_spec") or {}
         task_text_cand = str(cand.get("task", "") or "")
-        seed_val = (2026 + run_idx) * 1_000_003 + cand_idx
+        seed_val = (int(args.seed_base) + run_idx) * 1_000_003 + cand_idx
+        k_val = int(args.k_rollouts)
         traj_id = f"{pid}_r{run_idx}"
 
         sid = None
@@ -156,11 +158,11 @@ async def run_one_rollout(
                 timeout=120.0,
             )
             if rr.status_code != 200:
-                return _make_rollout_row(cand, run_idx, 0.0, True, 0, False, False, time.perf_counter() - t0, f"reset_http_{rr.status_code}"), None
+                return _make_rollout_row(cand, run_idx, k_val, 0.0, True, 0, False, False, time.perf_counter() - t0, f"reset_http_{rr.status_code}"), None
             rdata = rr.json()
             sid = rdata.get("session_id")
             if not sid:
-                return _make_rollout_row(cand, run_idx, 0.0, True, 0, False, False, time.perf_counter() - t0, "missing_session_id"), None
+                return _make_rollout_row(cand, run_idx, k_val, 0.0, True, 0, False, False, time.perf_counter() - t0, "missing_session_id"), None
 
             tools = make_openai_tool_schema(rdata.get("tools") or [])
             effective_task = str(rdata.get("task") or task_text_cand)
@@ -188,7 +190,7 @@ async def run_one_rollout(
                 init_prompt = _render(messages, tools)
                 init_toks = len(tok.encode(init_prompt, add_special_tokens=False))
             if init_toks > 7936:
-                return _make_rollout_row(cand, run_idx, 0.0, True, 0, False, False, time.perf_counter() - t0, f"prompt_over_cap_{init_toks}"), None
+                return _make_rollout_row(cand, run_idx, k_val, 0.0, True, 0, False, False, time.perf_counter() - t0, f"prompt_over_cap_{init_toks}"), None
 
             final_text = ""
             for turn_idx in range(args.max_turns):
@@ -342,6 +344,9 @@ async def run_one_rollout(
                                 "had_hallucinated_tool": False,
                                 "infra_5xx": False,
                                 "is_infra_5xx": False,
+                                "source_model": args.model,
+                                "source_model_revision": args.model_revision or None,
+                                "seed": seed_val,
                             }
                 else:
                     scr = await env_client.post("/state_check", json={"session_id": sid}, timeout=60.0)
@@ -360,7 +365,7 @@ async def run_one_rollout(
                             )
                         )
         except Exception as exc:  # noqa: BLE001
-            return _make_rollout_row(cand, run_idx, 0.0, True, n_turns, bool(protocol_errors), budget_truncated, time.perf_counter() - t0, f"{type(exc).__name__}:{str(exc)[:120]}"), None
+            return _make_rollout_row(cand, run_idx, k_val, 0.0, True, n_turns, bool(protocol_errors), budget_truncated, time.perf_counter() - t0, f"{type(exc).__name__}:{str(exc)[:120]}"), None
         finally:
             if sid is not None:
                 try:
@@ -369,16 +374,16 @@ async def run_one_rollout(
                     pass
 
         return _make_rollout_row(
-            cand, run_idx, 0.0 if is_infra else r_task, is_infra, n_turns,
+            cand, run_idx, k_val, 0.0 if is_infra else r_task, is_infra, n_turns,
             bool(protocol_errors), budget_truncated, time.perf_counter() - t0,
-            budget_reason if budget_truncated else None,
+            budget_reason if budget_truncated else (",".join(protocol_errors) if protocol_errors else None),
         ), arm0_row
 
 
 async def main_async(args: argparse.Namespace) -> None:
     cand_path = Path(args.candidates).resolve()
     cands_raw = [json.loads(ln) for ln in cand_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    cands = interleave_candidates(cands_raw)
+    cands = cands_raw if args.skip_interleave else interleave_candidates(cands_raw)
     if args.limit_candidates > 0:
         cands = cands[: args.limit_candidates]
 
@@ -396,8 +401,10 @@ async def main_async(args: argparse.Namespace) -> None:
         "candidates_path": str(cand_path),
         "candidates_sha256": _sha256_file(cand_path),
         "n_candidates": len(cands),
-        "k_rollouts": 4,
+        "k_rollouts": int(args.k_rollouts),
+        "seed_base": int(args.seed_base),
         "model": args.model,
+        "model_revision": args.model_revision or None,
         "local_model_path": args.local_model_path,
         "vllm_url": args.vllm_url,
         "env_url": args.env_url,
@@ -439,7 +446,7 @@ async def main_async(args: argparse.Namespace) -> None:
     t0 = time.perf_counter()
     start_comp = len(done_keys)
     completed_rollouts = start_comp
-    total_rollouts = len(cands) * 4
+    total_rollouts = len(cands) * int(args.k_rollouts)
 
     async with httpx.AsyncClient(base_url=args.vllm_url, limits=limits) as vllm_client, \
                httpx.AsyncClient(base_url=args.env_url, limits=limits) as env_client:
@@ -455,7 +462,7 @@ async def main_async(args: argparse.Namespace) -> None:
                 nonlocal completed_rollouts, arm0_count
                 coros = [
                     run_one_rollout(c, cidx, ridx, args, tok, vllm_client, env_client, sem)
-                    for ridx in range(4)
+                    for ridx in range(int(args.k_rollouts))
                     if (c["prompt_id"], ridx) not in done_keys
                 ]
                 if not coros:
@@ -503,6 +510,10 @@ def main() -> int:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--local-model-path", default="/content/hf_models/Qwen3-4B-Instruct-2507")
     ap.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
+    ap.add_argument("--model-revision", default="", help="Optional pinned HF commit SHA / snapshot ID for manifest provenance")
+    ap.add_argument("--k-rollouts", type=int, default=4, help="Rollouts per candidate (default 4; e.g. 2 for S2 teacher collection)")
+    ap.add_argument("--seed-base", type=int, default=2026)
+    ap.add_argument("--skip-interleave", action="store_true", help="Preserve candidate order from JSONL without normal/boundary interleaving")
     ap.add_argument("--vllm-url", default="http://127.0.0.1:8000")
     ap.add_argument("--env-url", default="http://127.0.0.1:18900")
     ap.add_argument("--concurrency", type=int, default=96)

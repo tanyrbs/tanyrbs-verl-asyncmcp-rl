@@ -46,7 +46,8 @@
 | **`1×L4 (23 GiB)`**<br>12 CPU / 52 GiB RAM | Stage 2 20-step Pilot (`runs/pilot_20step_n8_fsdp2`, `max_turns=8 / 2048`, `fsdp2 + bf16 + offload_policy=true + util=0.65`, `bs=2, n=8`) | 均 `156.9s/step`（`gen=31.5s`, `update_actor=111.8s`, `update_weights=12.1s`）；峰值 VRAM FSDP2 `~7.2 GB` / vLLM `~15.8 GB`；326 轨迹零 OOM、零 5xx | 证明 FSDP2 + `colocate_async` + RSC/TIS + GVPO-TACA 全链路机制跑通；但 `offload_policy=true` 让 `update_actor` 高达 111.8s/step，不适合做 80-step 长程 16k 主实验 |
 | **`1×A100-SXM4-40GB`**<br>12 CPU / 83 GiB RAM | 2-step `16384/24576` 机制与显存探针 (`runs/a100_probe_16k_nooffload`, `fsdp2 + bf16 + offload_policy=false + util=0.55`, `bs=4, n=4`) | Step 1（含 TileLang JIT）`139.23s`；**Step 2 稳态 `51.22s/step`**（`gen=10.45s`, `update_actor=27.61s` 提速 **4.1×**, `update_weights=12.96s`）；峰值 VRAM 仅 **`15.87 / 16.73 GB`**（`<42%`）；`sc_support_aligned=1.0`, `ess=0.99847` | 永久锁定 `16384/24576` 长程容器，并在 A100 上永久关闭 `offload_policy`；发现 `update_weights (~13s)` 为每步固定开销，应增大有效批大小摊薄 |
 | **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | 锁定口径 Base `AWM-Unseen-250` (`runs/base_awm_unseen_20t_16k`, 独立 vLLM `max_model_len=24576, util=0.90, bf16, prefix_caching`, `concurrency=48`, `T=0.6`) | **`406.8s`（6.78 min）完成 1,000 轨迹**（`2.46 traj/s`）；GPU `100%`；vLLM `Running: ~40`, **`KV cache 峰值仅 16.4%`**，`Prefix cache hit: 94.9%`；`n_infra_errors=0`, `dev_shm_leak=0` | `80GB` 显存下 `concurrency=48` 远未触及 KV cache 上限，KV 富余超 80%，给高并发 screening 提供了直接依据 |
-| **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | 真实 `OpenEnv@be4c714` `K=4` Screening（`T=1.0`, `16384/24576`, `concurrency=96, in_flight=48`, 复用独立 vLLM `util=0.90`） | 稳态 **`2.3–2.4 traj/s`**，GPU 利用率钉死 **`100%`**；vLLM `Running: 80–90 reqs, Waiting: 0`, **`KV cache: 40–54%`**, `Prefix cache hit: 91–93%`, `Avg prompt: 3.5–4.4k tok/s`, `Avg gen: 800–940 tok/s`；RAM 仅 `15/167 GiB`，`/dev/shm 58M/83G`；已跑完 `4,000/12,000` 轨迹（进行中） | 已达 A100-80GB 物理计算上限（GPU 100%、Waiting=0）；继续拉高并发无收益。**80GB 上 RL `batch=4/8/16` 吞吐仍待实际 2-step 摸底实测，不提前套用 40GB 数字** |
+| **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | 真实 `OpenEnv@be4c714` `K=4` Screening（`T=1.0`, `16384/24576`, `concurrency=96, in_flight=48`, 复用独立 vLLM `util=0.90`） | **`5351.5s` 全量完成 `12,000/12,000`**（`2.24–2.4 traj/s`），GPU 钉死 **`100%`**；vLLM `Running: 80–90, Waiting: 0`, `KV cache: 40–54%`, `Prefix cache hit: 91–93%`；`explicit_concurrent=11,716 / serialized_fallback=0 / reaped=0` | 已达 A100-80GB 物理计算上限（GPU 100%、Waiting=0）；继续拉高并发无收益 |
+| **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | `S1` Arm 0 SFT（655 条精选，`LoRA r=32/alpha=32`, `bs=1×grad_accum=16`, `bf16`, `max_seq_len=24576`）+ 配对 `AWM-Unseen-250` | SFT `50/50` 步耗时 **`1,251s`（24.8s/step）**，峰值 VRAM **`32.0 / 81.9 GiB`**，`loss 0.1824→0.1523`，`lora_alpha==32`；配对评测 `452.4s`，**`Avg@4=19.20%`（`+1.80 pp [+0.40, +3.31]`）**，`protocol_error 17.9%→15.2%` | `bs=1×accum=16` 彻底避免 Qwen3 `151k` 词表 fp32 logits OOM 与 padding 浪费，实测统计显著正增益。**80GB RL 吞吐仍待专门 2-step 探针实测，不套用 40GB 数字** |
 
 ---
 
@@ -124,16 +125,16 @@
 
 ---
 
-## 六、当前真实状态与尚未验证边界（截至 2026-12-16 16:30）
+## 六、当前真实状态与尚未验证边界（截至 2026-12-16 18:30）
 
 - **已完成并落盘 Drive + SHA256 核验**：
   - `1×L4` Step 0（P1–P4）、Sync 1-step、Async 2-step、20-step Pilot；
   - `A100-40GB` `16384/24576 + offload_policy=false` 2-step 探针（`runs/a100_probe_16k_nooffload`）；
   - `A100-80GB` 锁定口径 Base `AWM-Unseen-250`（`runs/base_awm_unseen_20t_16k`，`Avg@4=17.40% [13.13%, 21.81%]`，`infra=0`，`dev_shm_leak=0`）及其 `protocol_error` 全量分解；
-  - `A100-80GB` 3,000 候选 `12,000` 条真实 OpenEnv Screening 全部完结（`screening_run_manifest.json` SHA `89c744ad...`），已产出并备份 Drive：**主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`**（SHA `b4a7bf62...`）、**严格 mixed 对照池 `runs/pool_mixed_pure/pool_mixed_292.jsonl`**（SHA `b6ad357d...`）及零 `dropped_5xx` 精选 `S1` SFT 数据集 **`runs/arm0_sft/arm0_sft_train.jsonl`**（`655` 条 = `354 mixed + 301 all_pass`，SHA `aff8df6e...`，`outcomes_sha256` `fef38e52...`）；`S1` SFT 训练进行中。
+  - `A100-80GB` 3,000 候选 `12,000` 条真实 OpenEnv Screening 全部完结（`screening_run_manifest.json` SHA `89c744ad...`），已产出并备份 Drive：**主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`**（SHA `b4a7bf62...`）与**严格 mixed 对照池 `runs/pool_mixed_pure/pool_mixed_292.jsonl`**（SHA `b6ad357d...`）；
+  - **`A100-80GB` `S1` Arm 0 SFT 全闭环与配对评测**：精选 `655` 条（`354 mixed + 301 all_pass == 655`，SHA `aff8df6e...`）→ `50/50` 步训练合并核验 `lora_alpha==32`（`gate5b_merge_meta.json` SHA `59df3a6a...`）→ 锁定 `16384/24576` 配对 `AWM-Unseen-250`（`runs/s1_sft_awm_unseen_20t_16k`, `summary.json` SHA `33b350a9...`）实测 **`Avg@4=19.20%`（相对 Base `17.40%` 净增 `+1.80 pp`, 95% paired CI `[+0.40 pp, +3.31 pp]` 统计显著，`protocol_error 17.9%→15.2%`）**。
 - **尚未验证（后续阶段逐项实测并补充至本文档）**：
-  - `S1` SFT 训练完结、`lora_alpha==32` 合并校验与配对 `AWM-Unseen-250` 净增益；
-  - **`S2-Hybrid` 强教师 SFT（`DEC-024` 必做臂）**：`Qwen/Qwen3-30B-A3B-Instruct-2507` 40 题×K=2 pilot → 300–400 题×K=2 frontier 采集 → `S2-Hybrid` 训练合并与配对 `AWM-Unseen-250` 评测；
+  - **`S2-Hybrid` 强教师 SFT（`DEC-024` 必做臂，推进中）**：`Qwen/Qwen3-30B-A3B-Instruct-2507`（BF16 `56.87 GiB`, rev `0d7cf239...`）40 题×K=2 pilot → 300–400 题×K=2 frontier 采集 → `S2-Hybrid` 训练合并与配对 `AWM-Unseen-250` 评测；
   - **`A100-80GB` 2–3 step 异步/同步机制核验与 `batch=4/8/16` 吞吐探针**（实测 `version_span`/staleness 与 stale 轨迹上 RSC/TIS `sc_support_aligned`/`rollout_is_eff_sample_size`）；
   - 80-step 核心 RL 训练与消融（`gvpo_taca` vs `group_centered`、`turn_metric`、`b_max=0.20`、`Arm 1/2a/0-RL`）及配对 `AWM-Unseen-250` / `BFCL v4 Path B` / $\tau^2$-bench 最终结果；
   - `4×RTX 4090` 多卡扩展性实测。
