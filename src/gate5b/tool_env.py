@@ -17,6 +17,15 @@ _LOOP_POOLS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, ThreadPoolExe
 _LOOP_LOCK = threading.Lock()
 
 
+def truncate_obs_text(text: str, max_chars: int = 1200) -> str:
+    """Truncate observation text to at most ``max_chars`` characters.
+
+    Strictly ``len(result) <= max_chars`` with no ``... [truncated]`` suffix so
+    training, evaluation, and the env server share the same 1200-char budget.
+    """
+    return text[:max_chars]
+
+
 @runtime_checkable
 class ToolEnv(Protocol):
     max_obs_chars: int

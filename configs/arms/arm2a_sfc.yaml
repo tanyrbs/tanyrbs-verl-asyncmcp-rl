@@ -2,7 +2,7 @@
 # loss_type=reinforce + score_centering; beta_t is frozen to the constant
 # sfc_beta_0=0.08 (no pseudo-dynamic effective-lag env chain).
 gate5b:
-  init_model_path: runs/arm0_sft/model/merged
+  init_model_path: runs/arm0_sft_s2/model/merged
   loss_mode: sfc_kl
   sfc_beta_0: 0.08
 

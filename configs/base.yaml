@@ -23,6 +23,8 @@ actor_rollout_ref:
     # verl native loss normalizer: seq-mean-token-sum-norm divides per-sequence
     # token sums by global_batch_size * loss_scale_factor (512) in verl agg_loss;
     # PG and KL share the same global_batch_info denominator.
+    # Kept fixed at 512 across all arms for identical normalization under the
+    # 16384 shared trajectory container; verified via the 2-step grad_norm probe.
     loss_scale_factor: 512
     ppo_epochs: 1
     use_kl_loss: false
@@ -117,7 +119,7 @@ actor_rollout_ref:
 
 data:
   tokenizer: null
-  train_files: runs/pool_prod_2000.jsonl
+  train_files: runs/pool_frontier_1200/pool_frontier_1200.jsonl
   val_files: runs/awm_unseen_250.jsonl
   train_batch_size: 16
   val_batch_size: null
@@ -146,9 +148,11 @@ reward:
     enable_resource_pool: false
 
 algorithm:
-  # Registered verl advantage estimator; behavior selected via gate5b.advantage_mode
-  # (default: simple group-centered terminal advantage = Dr.GRPO/DAPO-style;
-  # optional: gvpo_taca turn-aware hard/exec/TACA projection).
+  # Registered verl advantage estimator; behavior selected via gate5b.advantage_mode.
+  # default gvpo_taca = Dr.GRPO + deterministic hard/exec turn-level reweighting
+  # & zero-variance group recovery; b_max=0.0 default disables TACA b_x_z
+  # projection (override b_max=0.20 for TACA projection ablation); group_centered /
+  # c_hard=0 / b_exec_enabled=false are the ablations.
   adv_estimator: gvpo_turn_drgrpo
   gamma: 1.0
   lam: 1.0
@@ -156,7 +160,9 @@ algorithm:
   use_kl_in_reward: false
   use_pf_ppo: false
   filter_groups:
-    enable: true
+    # Scheme A (DEC-023) default: keep zero-variance 0/8 groups so gvpo_taca
+    # hard/exec recovery can act; Scheme B overrides enable=true explicitly.
+    enable: false
     metric: r_task
     max_num_gen_batches: 0
     max_inflight_gen_batches: 1
@@ -167,9 +173,11 @@ gate5b:
   init_model_path: null
   # Arm selector: rsc_tis (Arm 2b, default) | sfc_kl (Arm 2a) | ppo_clip (Arm 1).
   loss_mode: rsc_tis
-  # TACA default main controller: Dr.GRPO + deterministic turn hard/exec/
-  # protocol/budget credit reweighting + optional bounded TACA-style b_x_z
-  # tool-token projection. group_centered is the plain Dr.GRPO ablation override.
+  # gvpo_taca default main controller = Dr.GRPO + deterministic hard/exec
+  # turn-level reweighting & zero-variance group recovery. b_max=0.0 disables
+  # the optional bounded TACA b_x_z tool-token projection (override b_max=0.20
+  # for projection ablation); group_centered / c_hard=0 / b_exec_enabled=false
+  # are the ablation overrides.
   advantage_mode: gvpo_taca
   b_exec_enabled: true
   b_exec: 0.20

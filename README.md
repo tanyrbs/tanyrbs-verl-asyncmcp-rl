@@ -1,8 +1,10 @@
 # AsyncMCP-RL-v2
 
-> **当前状态（2026-12-16 19:10，已同步 `origin/main`）**：已完成 Colab `1×L4` 真实环境 **Step 0 探针（P1–P4）**、**Sync 1-step / `colocate_async` 2-step / Stage 2 20-step `n=8` Pilot**、`A100-SXM4-40GB` **`16384/24576 + offload_policy=false` 2-step 探针**（`runs/a100_probe_16k_nooffload`）、**`A100-SXM4-80GB` 锁定口径 Base `AWM-Unseen-250`**（`runs/base_awm_unseen_20t_16k`，`Avg@4=17.40% [13.13%, 21.81%]`）、**12,000 条真实 OpenEnv Screening**（产出主池 `pool_frontier_1200` SHA `b4a7bf62...` 与严格 mixed 对照池 `pool_mixed_292` SHA `b6ad357d...`），以及 **`S1` Arm 0 SFT 全闭环与配对评测**（`runs/s1_sft_awm_unseen_20t_16k`，**`Avg@4=19.20%`**, 相对 Base **`+1.80 pp [+0.40, +3.31]`** 统计显著，全部备份 Drive）。当前正在按 `DEC-025` 推进 **`S2-Hybrid` 强教师同题选型对照**（`Qwen3-30B-A3B-Thinking-2507` 已下载并启动 vLLM，独立采集脚本 `scripts/run_teacher_thinking_rollouts.py` 已就绪，紧接同 40 题 pilot → 选胜者扩量与 `S2-Hybrid` 训练评测 → 80GB 异步/吞吐探针 → 80-step 核心 RL 主矩阵；一键接手命令见 [HANDOFF.md](HANDOFF.md) §0 与 [TUNING_AND_PITFALLS.md](TUNING_AND_PITFALLS.md)）。
+> **当前状态（2026-12-16）**：已完成 Colab `1×L4` 真实环境 **Step 0 探针（P1–P4）**、**Sync 1-step / `colocate_async` 2-step / Stage 2 20-step `n=8` Pilot**、`A100-SXM4-40GB` **`16384/24576 + offload_policy=false` 2-step 探针**（`runs/a100_probe_16k_nooffload`）、**`A100-SXM4-80GB` 锁定口径 Base `AWM-Unseen-250`**（`runs/base_awm_unseen_20t_16k`，`Avg@4=17.40% [13.13%, 21.81%]`）、**12,000 条真实 OpenEnv Screening**（产出主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl` SHA `b4a7bf62...` 与严格 mixed 对照池 `pool_mixed_292` SHA `b6ad357d...`）、**`S1` Arm 0 SFT 全闭环与配对评测**（`runs/s1_sft_awm_unseen_20t_16k`，**`Avg@4=19.20%`**, 相对 Base **`+1.80 pp [+0.40, +3.31]`** 统计显著），以及 **`S2-Hybrid` 强教师 SFT 全闭环与配对评测**（`runs/s2_sft_awm_unseen_20t_16k`，**`Avg@4=20.70% [16.10%, 25.50%]`**, 相对 Base **`+3.30 pp [+1.77, +5.00]`** 强统计显著，相对 `S1` `+1.50 pp`；全部备份 Drive）。`Thinking-2507` 教师已在 2048/4096 两档同 40 题实测淘汰（`DEC-025`），不再切换新教师；**正式锁定唯一 RL 起点 `S* = runs/arm0_sft_s2/model/merged`**。下一步进入节点 C：`configs/hardware/colab_1x_a100_80g.yaml` 单卡 80GB 2–3 step 异步/吞吐探针 → 80-step 核心 RL 主矩阵，配合 `scripts/watch_run.py` 统一看门狗自动 Drive `rsync`；一键接手命令见 [HANDOFF.md](HANDOFF.md) §0 与 [TUNING_AND_PITFALLS.md](TUNING_AND_PITFALLS.md)。
 
 多轮有状态 MCP 工具智能体 RL（`Qwen3-4B-Instruct-2507` + `verl@9cd40aa` v1 + Ray + TransferQueue + `OpenEnv@be4c714` AWM-1K）。
+
+> **算法口径（诚实表述）**：默认 `gate5b.advantage_mode=gvpo_taca`、`b_max=0.0`、`loss_scale_factor=512`（全臂固定）、`algorithm.filter_groups.enable=false`（Scheme A，保留 `0/8` 零方差组）。默认 `b_max=0.0` 检验的是确定性 `hard`/`exec` 轮级重加权 + 零方差组恢复；`b_max=0.20` 为可选 TACA `b_x_z` 投影消融，`c_hard=0` / `b_exec_enabled=false` 分别消融 `hard` / `exec` 重加权，`group_centered` 为纯 Dr.GRPO 对照；Scheme B 消融显式 `filter_groups.enable=true` 并对照 `turn_metric`（同时编码 `hard`/`exec` 轮）与 `r_task`。
 
 - 目标、核心思想与硬约束：[PROTOCOL.md](PROTOCOL.md)
 - 当前设计 / 实验矩阵 / 真实配置与验证边界：[DESIGN_v2.md](DESIGN_v2.md)
@@ -12,9 +14,9 @@
 - 历史快照（冻结，不改写旧结论）：[DESIGN_v1.md](DESIGN_v1.md)、[SFT_RL_DESIGN_v1.md](SFT_RL_DESIGN_v1.md)
 
 ## 目录
-- `configs/`：`base.yaml` + `hardware/autodl_4x4090.yaml` + `arms/{arm0_sft,arm0_rl,arm1_dapo,arm2a_sfc,arm2b_rsc}.yaml` + `eval/{awm_unseen,bfcl_v4}.yaml`；运行时按 `base <- hardware <- arm <- overrides` 用 OmegaConf 组合。
-- `src/gate5b/`：agent loop、共享 prompt/schema、`tool_env.py`（纯 stdlib 异步 `ToolEnv` 协议与线程池状态机）、`env_adapter.py`、reward、advantage（默认 `gvpo_taca`）、RSC loss 钩子、boundary/pool 构建、Arm0 SFT 构建、统计、telemetry、runner（`runner.py` 为兼容 façade + `runner_*.py` 子模块）。
-- `scripts/`：`train_verl.py`（训练主入口）、`eval_base_awm_unseen.py`、`eval_base_bfcl.py`、`build_arm0_sft_dataset.py`、`train_arm0_sft.py`、`export_arm0_messages.py`、`build_prod_pool_2000.py`、`merge_pool_outcomes.py`、`awm_env_server.py`、`bootstrap_repro_env.py`、`audit_tool_schema_lengths.py`。
+- `configs/`：`base.yaml` + `hardware/{autodl_4x4090,colab_1x_a100_80g}.yaml` + `arms/{arm0_sft,arm0_rl,arm1_dapo,arm2a_sfc,arm2b_rsc}.yaml` + `eval/{awm_unseen,bfcl_v4}.yaml`；运行时按 `base <- hardware <- arm <- overrides` 用 OmegaConf 组合。
+- `src/gate5b/`：agent loop、共享 prompt/schema、`tool_env.py`（纯 stdlib 异步 `ToolEnv` 协议、线程池状态机与统一 `truncate_obs_text`）、`env_adapter.py`、reward、advantage（默认 `gvpo_taca`）、RSC loss 钩子、boundary/pool 构建、Arm0 SFT 构建、统计、telemetry、runner（`runner.py` 为兼容 façade + `runner_*.py` 子模块）。
+- `scripts/`：`train_verl.py`（训练主入口）、`eval_base_awm_unseen.py`、`eval_base_bfcl.py`、`build_arm0_sft_dataset.py`、`train_arm0_sft.py`、`export_arm0_messages.py`、`build_prod_pool_2000.py`、`merge_pool_outcomes.py`、`run_screening_k4.py`、`run_teacher_thinking_rollouts.py`、`awm_env_server.py`、`bootstrap_repro_env.py`、`audit_tool_schema_lengths.py`、`watch_run.py`（统一 GPU/AWM/shm/Drive 看门狗）。
 - `verl/`：项目内置的固定 verl 源码（baseline `verl@9cd40aa` + 5 文件插件 hooks；不再单独 clone、不再打 patch；随项目一起 commit/push）。
 - `runs/<run_id>/manifest.json`：统一记录 resolved config、git SHA、数据 SHA256、关键参数与日志路径。
 
@@ -60,16 +62,25 @@ Windows 本地只做 CPU/静态检查；训练与真实评测在 Linux（Colab /
 ## 快速使用
 ```bash
 # RL 训练 dry-run / 启动（arm/hardware 一行切换；--dry-run 只组合配置与 manifest）
-# 数据：configs 默认 runs/pool_prod_2000.jsonl / runs/awm_unseen_250.jsonl 未随仓库提交，
+# 数据：configs 默认 runs/pool_frontier_1200/pool_frontier_1200.jsonl / runs/awm_unseen_250.jsonl 未随仓库提交，
 # compose 与 --dry-run 都要求数据文件真实存在；先用 build_prod_pool_2000.py / merge_pool_outcomes.py 生成，
 # 或用 --train-files / --val-files 传入真实 JSONL/parquet。
-# 模型起点：Arm1/2a/2b 的 config 默认 gate5b.init_model_path=runs/arm0_sft/model/merged
+# 模型起点：Arm1/2a/2b 的 config 默认 gate5b.init_model_path=runs/arm0_sft_s2/model/merged（锁定 S*）
 # （目录不存在会在 compose 阶段 fail-closed；可显式 --model-path 覆盖）；Arm0-RL 为 null，默认 Base。
-python scripts/train_verl.py --hardware autodl_4x4090 --arm arm2b_rsc \
-  --verl-dir "$PWD/verl" --train-files runs/pool_prod_2000.jsonl \
+# 单卡 A100-80GB 用 --hardware colab_1x_a100_80g（fsdp2/bf16/offload_policy=false/util=0.55）。
+python scripts/train_verl.py --hardware colab_1x_a100_80g --arm arm2b_rsc \
+  --verl-dir "$PWD/verl" --train-files runs/pool_frontier_1200/pool_frontier_1200.jsonl \
   --val-files runs/awm_unseen_250.jsonl --out-dir runs/arm2b_80step --dry-run
 
+# 长跑看门狗（启动/附着进程 + AWM/GPU/shm 健康 + 每 N 步自动 Drive rsync）
+python scripts/watch_run.py --run-id arm2b_80step --run-dir runs/arm2b_80step \
+  --drive-dir /content/drive/MyDrive/AsyncMCP-RL/runs/arm2b_80step --sync-every-steps 10 -- \
+  python scripts/train_verl.py --hardware colab_1x_a100_80g --arm arm2b_rsc --steps 80 \
+  --verl-dir "$PWD/verl" --out-dir runs/arm2b_80step
+
 # Arm 0 SFT 数据与训练（默认输出 runs/arm0_sft/model/merged + gate5b_merge_meta.json）
+# 已验证默认：per-device batch=1, grad_accum=16, bf16（--no-bf16 可关）；
+# 注：当前锁定的 S* 权重复用 runs/arm0_sft_s2/model/merged；<|im_end|> 标签修复仅对新 SFT 训练生效。
 python scripts/build_arm0_sft_dataset.py --trajectories <rollouts.jsonl> --out-dir runs/arm0_sft
 python scripts/train_arm0_sft.py --config configs/arms/arm0_sft.yaml --dataset runs/arm0_sft/arm0_sft_train.jsonl
 
@@ -84,10 +95,10 @@ python scripts/eval_base_bfcl.py --config configs/eval/bfcl_v4.yaml --run-idx 1
 | 资产 | 默认位置 / 解析顺序 | 说明 |
 | :--- | :--- | :--- |
 | Base 模型 `Qwen/Qwen3-4B-Instruct-2507` | `--model-path` > `GATE5B_MODEL_PATH` > `<repo>/hf_cache/Qwen3-4B-Instruct-2507` > `<cwd>/hf_cache/Qwen3-4B-Instruct-2507` > `/content/drive/MyDrive/AsyncMCP-RL/hf_cache/Qwen3-4B-Instruct-2507` > `/content/hf_models/Qwen3-4B-Instruct-2507` > HF id | `runner_runtime.resolve_model_path_info`；`hf_cache/` 已在 `.gitignore`；大权重不入库 |
-| Arm 0 SFT merged | `runs/arm0_sft/model/merged/`（附 `gate5b_merge_meta.json`） | `train_arm0_sft.py` 默认输出；Arm1/2a/2b 的 `gate5b.init_model_path` 默认指向它；Arm0-RL 为 `null` 走 Base |
+| Arm 0 SFT merged（锁定 `S*`） | `runs/arm0_sft_s2/model/merged/`（S2-Hybrid，附 `gate5b_merge_meta.json`）；历史 `S1` 保留于 `runs/arm0_sft/model/merged/` | Arm1/2a/2b 的 `gate5b.init_model_path` 默认指向锁定 `S*`；Arm0-RL 为 `null` 走 Base；`S1`/`S2-Hybrid` 实测 `Avg@4` 分别为 `19.20%` / `20.70%`（相对 Base `17.40%`） |
 | RL 运行目录 | `runs/<run_id>/`：resolved config、`manifest.json`、日志、checkpoint、`_runtime_evidence` | checkpoint 目录由 `--out-dir`/`trainer.default_local_dir` 决定；checkpoint 不入库 |
 | 冻结数据（只读） | `data/frozen/awm_train_candidates.csv`、`data/frozen/awm_unseen_250.csv`（SHA 见 `EXPECTED_SHA256.txt`） | 禁止修改/重写；禁止直接喂 CSV 给 verl |
-| 训练/验证 JSONL | 配置默认 `runs/pool_prod_2000.jsonl`、`runs/awm_unseen_250.jsonl` | 由 `build_prod_pool_2000.py` / `merge_pool_outcomes.py` 生成，或显式传入真实路径 |
+| 训练/验证 JSONL | 配置默认 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`、`runs/awm_unseen_250.jsonl` | 主池由真实 screening 产出（`runs/pool_frontier_1200/`），或经 `--train-files` / `--val-files` 显式传入真实路径 |
 | 原始 AWM 数据 | Drive `/content/drive/MyDrive/AsyncMCP-RL/awm_data/`；评测脚本默认 `--awm-data-dir /content/awm_data` | 429 MiB 原始 AWM-1K |
 | 评测输出 | AWM：`--out-dir`（示例 `/content/awm_runs/...`）；BFCL：`/content/bfcl_runs/`、`/content/logs/` | 建议把需要保留的结果同步回 Drive |
 
@@ -121,7 +132,11 @@ MyDrive/AsyncMCP-RL/
 │   ├── arm0_sft/                            # S1 Self-RFT 655 条精选集（SHA aff8df6e...）+ merged 权重（lora_alpha==32, meta SHA 59df3a6a...）
 │   ├── s1_sft_awm_unseen_20t_16k/           # S1 锁定 16384/24576 配对 AWM-Unseen-250（Avg@4=19.20%, +1.80pp [+0.40,+3.31], SHA 33b350a9...）
 │   ├── s2_teacher_pilot/                    # S2 非思考 Instruct-2507 40 题 pilot（4/40=10.0%, 6/80=7.5%, candidates SHA 839c1f4c...）
+│   ├── s2_teacher_pilot_think/              # S2 Thinking-2507 2048 pilot（2/40, 63.75% 截断, SHA 2265003d...；淘汰）
+│   ├── s2_teacher_pilot_think_4k/           # S2 Thinking-2507 4096 pilot（4/40=10.0%, 802.3s 7x 耗时, SHA 302bf826...；淘汰）
 │   ├── s2_teacher_frontier_instruct_partial/# S2 非思考 Instruct-2507 部分扩量归档（122/986=12.4%, 备选保留不混池）
+│   ├── arm0_sft_s2/                         # S2-Hybrid 727 条数据集（SHA a5fce011...）+ merged 权重（锁定 S*，lora_alpha==32, meta SHA c042eaea...）
+│   ├── s2_sft_awm_unseen_20t_16k/           # S2-Hybrid 锁定 16384/24576 配对 AWM-Unseen-250（Avg@4=20.70%, +3.30pp vs Base, SHA e003e590...）
 │   └── a100_probe_16k_nooffload/            # A100 40GB 16384/24576 + offload_policy=false 2-step 实证（manifest.json SHA c52a4dcc...）
 ├── audit_logs/                        # 历史 BFCL / vLLM 审计日志
 ├── repos/                             # OpenEnv.tar.gz、verl_src.tar.gz（历史快照；新流程优先 GitHub）
@@ -134,9 +149,10 @@ MyDrive/AsyncMCP-RL/
 | **Base W0 AWM-Unseen-250 (历史 6-turn)** | `baseline_eval_base_w0/2026-12-15_0050/awm_runs/base_avg4/summary.json` (`e8edda215d878f36b2ec89a3de05462b97f7a59a696c18155ad28871ab4a0e8b`)；`manifest.json` (`f71ccbb9278fd30dde874d83a7b60f3fb6f89b2fda1361fe12f9953652d53226`) | `Avg@4=21.60%` `[16.21%, 27.35%]`、`infra=0`；历史 `max_turns=6` 口径，横向对比新 `max_turns=20` 臂前在 A100 补跑新版 Base |
 | **Step 0 探针 (P1–P4)** | `runs/step0_probe/summary.json` (`2e59147fc5be0b7bc9bbcb443b0e795983bbe06fe8f312912d63eb065998a9d5`) | 真实 `OpenEnv@be4c714` + `Qwen3-4B-Instruct-2507` tokenizer 全通 |
 | **GPU Sync 1-step & Async 2-step** | `runs/gpu_sync_1step_fsdp2/manifest.json` (`79872bef...`)；`runs/gpu_async_2step_fsdp2/manifest.json` (`b66057da...`) | `1×L4` 全量 4B FSDP2 `bf16 + offload_policy=true` 闭环零 OOM |
-| **Stage 2 20-step `n=8` Pilot** | `runs/pilot_20step_n8_fsdp2/pilot_summary.json` (`20954d1cbf7a50052d5bdd800138ab2954683dd4f49ab1c5eac7a5c32960bba8`) | `1×L4` 40 组 / 326 轨迹，GVPO-TACA 有效组 `4.5×`，GiGPO 锚点率 `0.0%` 归档 |
+| **Stage 2 20-step `n=8` Pilot** | `runs/pilot_20step_n8_fsdp2/pilot_summary.json` (`20954d1cbf7a50052d5bdd800138ab2954683dd4f49ab1c5eac7a5c32960bba8`) | `1×L4` 40 组 / 326 轨迹，GVPO-TACA 机制梯度恢复有效组 `4.5×`（机制信号，非最终指标提升；GiGPO 锚点率 `0.0%` 归档） |
 | **A100-80GB Base AWM-Unseen (锁定 16384/24576)** | `runs/base_awm_unseen_20t_16k/summary.json` (`d72e55713a6f471d4b471f31703e117ded82e1018a8e6b3e332a8da42ec75613`)；`manifest.json` (`127fc9d860f8474e0dbc95fb852a303ed2fbb4791773da85cd37dcfdbb50c7bc`) | **`Avg@4=17.40%` `[13.13%, 21.81%]`**（`406.8s`，`concurrency=48`，`infra=0`，`dev_shm_leak=0`，`assistant/obs_trunc=0`）；正式配对基线 |
 | **A100-80GB S1 Self-RFT AWM-Unseen (锁定 16384/24576)** | `runs/s1_sft_awm_unseen_20t_16k/summary.json` (`33b350a99b6bba29b3ed840cb231d17763fd1dfcd65690c45336873c5f031c62`)；`arm0_sft/model/merged/gate5b_merge_meta.json` (`59df3a6a...`) | **`Avg@4=19.20%`（相对 Base `+1.80 pp`, 95% paired CI `[+0.40, +3.31]` 统计显著）**，`protocol_error 17.9%→15.2%`，`dev_shm_leak=0`，永久保留 |
+| **A100-80GB S2-Hybrid AWM-Unseen (锁定 16384/24576，`S*`)** | `runs/s2_sft_awm_unseen_20t_16k/summary.json` (`e003e590...`)；`arm0_sft_s2/model/merged/gate5b_merge_meta.json` (`c042eaea...`) | **`Avg@4=20.70%` `[16.10%, 25.50%]`（相对 Base `+3.30 pp [+1.77, +5.00]` 强统计显著，相对 S1 `+1.50 pp`）**，`463.0s`，`n_infra=2`，`dev_shm_leak=0`；正式锁定 `S* = runs/arm0_sft_s2/model/merged` |
 | **A100 Base AWM-Unseen (过渡 8192)** | `runs/base_awm_unseen_20t/summary.json` (`de9a9d10aaa1dfae0c2693eb5a455988a8c153da06491af066d017d8d06c0158`)；`manifest.json` (`463824e706ff616ba664fff6ff64a58e24adb8ff09945b86d344c06e3cf70527`) | `Avg@4=18.20%` `[13.91%, 22.61%]`（`435s`，Option A `protocol_error=17.6%`，`max_turns=20`）；历史过渡归档 |
 | **A100 40GB `16384/24576` 2-step 实证** | `runs/a100_probe_16k_nooffload/manifest.json` (`c52a4dcc55ae1063c873028cdab6fbb4488c2b135eeb5ceaa45e27146a6251d9`)；`verl_run.log` (`1e729bb4583a04f58c04ae80b0a18ff6c245c225d45f259180f0d519457783db`) | `fsdp2 bf16 offload_policy=false` 零 OOM，稳态 `51.2s/step`，峰值 VRAM `15.87/16.73 GB`（`<42%`），`sc_support_aligned=1.0` |
 
@@ -169,7 +185,7 @@ scp -r ./awm_data root@<autodl-host>:/root/autodl-tmp/awm_data/
 # 2) AutoDL 上把路径显式传给脚本
 export GATE5B_MODEL_PATH=/root/autodl-tmp/hf_cache/Qwen3-4B-Instruct-2507
 python scripts/train_verl.py --hardware autodl_4x4090 --arm arm2b_rsc --verl-dir ./verl \
-  --train-files <pool_prod_2000.jsonl> --val-files <awm_unseen_250.jsonl>
+  --train-files runs/pool_frontier_1200/pool_frontier_1200.jsonl --val-files runs/awm_unseen_250.jsonl
 # 3) 结果回传本地再归档到 Drive（或直接从 AutoDL 上传到 Drive 可访问的机器）
 ```
 把大权重/数据放在持久数据盘（如 `/root/autodl-tmp/`）；`verl/` 随项目一起 clone，不需要单独上传。

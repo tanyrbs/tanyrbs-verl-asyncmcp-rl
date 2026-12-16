@@ -83,6 +83,7 @@ from gate5b.stats import (  # noqa: E402
     cluster_ratio_bootstrap,
     paired_cluster_ratio_bootstrap,
 )
+from gate5b.tool_env import truncate_obs_text  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "eval" / "awm_unseen.yaml"
@@ -813,8 +814,7 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
                         payload_str = json.dumps(payload, ensure_ascii=False, default=str)
                     else:
                         payload_str = str(payload)
-                    if len(payload_str) > 1200:
-                        payload_str = payload_str[:1200] + "... [truncated]"
+                    payload_str = truncate_obs_text(payload_str, 1200)
                     rec["n_tool_calls"] += 1
                     call_records.append({
                         "call_id": call_id,
@@ -1289,6 +1289,15 @@ def main():
     valid_rows = [r for r in results if not r["is_infra_error"]]
     avg_strict = strict_sum / max(total_rows, 1)
     avg_valid = (sum(r["r_task"] for r in valid_rows) / len(valid_rows)) if valid_rows else None
+    valid_non_protocol_rows = [
+        r for r in valid_rows if not r.get("protocol_errors") and not r.get("protocol_error")
+    ]
+    non_protocol_error_pass_rate = (
+        sum(float(r.get("r_task") or 0.0) for r in valid_non_protocol_rows)
+        / len(valid_non_protocol_rows)
+        if valid_non_protocol_rows
+        else None
+    )
     protocol_error_count = sum(1 for r in results if r.get("protocol_errors"))
     budget_truncation_count = sum(1 for r in results if r.get("budget_truncated"))
     asst_budget_count = sum(
@@ -1445,6 +1454,8 @@ def main():
         "avg_at_4_strict": avg_strict,
         "avg_at_4_valid_only": avg_valid,
         "n_rows_valid_only": len(valid_rows),
+        "n_non_protocol_error_rows": len(valid_non_protocol_rows),
+        "non_protocol_error_pass_rate": non_protocol_error_pass_rate,
         "env_equal_weighted_avg4": boot_env["point"] if boot_env else None,
         "peak_avg_at_4": avg_strict,
         "final_avg_at_4": avg_strict,

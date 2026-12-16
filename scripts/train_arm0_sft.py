@@ -113,11 +113,13 @@ def _assistant_char_spans(rendered: str) -> list[tuple[int, int]]:
             break
         body_start = pos + len(marker)
         end = rendered.find(end_marker, body_start)
-        if end < 0:
-            end = len(rendered)
-        if end > body_start:
-            spans.append((body_start, end))
-        start = max(end, body_start + 1)
+        if end >= 0:
+            span_end = end + len(end_marker)
+        else:
+            span_end = len(rendered)
+        if span_end > body_start:
+            spans.append((body_start, span_end))
+        start = max(span_end, body_start + 1)
     return spans
 
 
@@ -511,10 +513,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--model-path", default=None)
     ap.add_argument("--tokenizer-path", default=None)
     ap.add_argument("--output-dir", default=None)
-    ap.add_argument("--per-device-train-batch-size", type=int, default=2)
-    ap.add_argument("--gradient-accumulation-steps", type=int, default=8)
+    ap.add_argument("--per-device-train-batch-size", type=int, default=1)
+    ap.add_argument("--gradient-accumulation-steps", type=int, default=16)
     ap.add_argument("--learning-rate", type=float, default=1.0e-5)
-    ap.add_argument("--bf16", action="store_true")
+    ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--local-files-only", action="store_true")
     return ap.parse_args(argv)
 

@@ -33,9 +33,9 @@
 
 ### 接手后立即执行清单（节点 C：A100-80GB RL 探针 + 首批 1–2 个 80-step RL 臂，完结即停并更新 HANDOFF）
 1. **第一步（节点 C-1）：A100-80GB 前置核验（80-step 前不可省略）**
-   - 先用 `scripts/watch_run.py` 跑专门 `2–3 step` `arm0_rl` `colocate_async` + `sync` 对照（模型起点传锁定 `S* = runs/arm0_sft_s2/model/merged`，核验 `version_span`/`trajectory_spans`/`staleness`、跨版本 `topk_check`/`sc_support_aligned`/`fallback=false`、`d_kl`/`kl_loss`/`rollout_is_eff_sample_size`、`adv_hook` 对齐、零泄漏/死锁）；
+   - 先用 `scripts/watch_run.py` 跑专门 `2–3 step` `arm0_rl` `colocate_async` + `sync` 对照（模型起点传锁定 `S* = runs/arm0_sft_s2/model/merged`，单卡硬件用 `--hardware colab_1x_a100_80g`（`fsdp2/bf16/offload_policy=false/util=0.55/n_gpus_per_node=1`），核验 `version_span`/`trajectory_spans`/`staleness`、跨版本 `topk_check`/`sc_support_aligned`/`fallback=false`、`d_kl`/`kl_loss`/`rollout_is_eff_sample_size`、`adv_hook` 对齐、零泄漏/死锁）；
    - 跑 80GB 2-step 吞吐探针（`batch_size=4/8/16, mini_batch=4/8/16, rollout.n=8, offload_policy=false, watermark_batches=1.25–1.5, gpu_memory_utilization=0.55–0.65`），选最稳最快配置全臂统一锁入。
-2. **第二步（节点 C-2）：80-step 核心 RL 优先级 1（方案 A，`--override algorithm.filter_groups.enable=false`）**
+2. **第二步（节点 C-2）：80-step 核心 RL 优先级 1（方案 A；`configs/base.yaml` 已默认 `algorithm.filter_groups.enable=false`）**
    - 统一从 `S* = runs/arm0_sft_s2/model/merged` 起步，主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`，用 `scripts/watch_run.py --sync-every-steps 10` 自动每 10 步 `rsync` checkpoint 至 Drive：
      - `Arm 2b (gvpo_taca, b_max=0.0)` + 完结即跑锁定 `16384/24576` 配对 `AWM-Unseen-250`（`--paired-baseline-dir runs/base_awm_unseen_20t_16k`）；
      - `Arm 2b (group_centered)` + 完结即跑锁定配对 `AWM-Unseen-250`；
@@ -81,7 +81,7 @@
   - **4 项拍板指标实测结论**：
     1. **`budget_truncation` 率（历史 `1×L4` `max_turns=8 / max_response_length=2048` 口径）**：总计 `5.52%`（18/326；Track A `5.63%` 16/284，Track B `4.76%` 2/42），`response_len` 均 `778.5` / p50 `529` / p90 `1786` / max `2048`，`tool_calls/traj` 均 `2.50`。随后面向长程多轮任务（AWM 20 轮 / BFCL v4 / $\tau^2$-bench）升级至 `DEC-018`（`max_turns=20` + `16384/24576` 容器，已在下方 A100 40GB 实证通过），保持 `max_tool_response_length=1200` 字符与 `loss_scale_factor=512` 不缩减。
     2. **Server 并发**：`explicit_concurrent=336, serialized_fallback=0, infra_5xx=0%`，`env_metrics.queue_wait_ms_max` p50 `0.008ms` / p95 `0.021ms` / max `7.236ms`，`tool_calls` 均 `0.565s/traj` 对比 `generate_sequences` `123.54s/traj` → 单进程 + TTL reaper 远未饱和，**不做多进程 N 端口分片或异步 httpx 改写**。
-    3. **`0/8` 零方差组与 GVPO-TACA 恢复率**（40 个 `n=8` 训练组，Track A 35 / Track B 5）：`0/8` 全失败 **`75.0%`（30/40）**（Track A `29/35`, Track B `1/5`），`8/8` 全通过 `15.0%`（6/40），混合 `var>0` 仅 `10.0%`（4/40）；Track A 通过率 `15.36%`（43/280），Track B 合规拒答率 `47.50%`（19/40）。**在 30 个 `0/8` 全失败组中，`14/30（46.67%）` 含 `hard` 轮并由 GVPO-TACA 恢复出非零梯度**（有效学习组从纯 Dr.GRPO 的 `4/40` 增至 `18/40` = **`4.5×`**；`8/8` 全通过组 `0/6` 含 `hard` 轮）；`adv/hard_turn_tok_ratio` 均 `0.1065`、`adv/exec_recovered_turn_ratio` 均 `0.0762`、`adv/mean_group_A_token` 均 `+0.0073`、`adv/net_group_adv_mass` 均 `-81.33`。→ **证实正式训练应启用真实筛选池（`pool_prod_2000`）并优先做 `gvpo_taca` vs `group_centered` 及 `filter_groups.metric=turn_metric` 对照**。
+    3. **`0/8` 零方差组与 GVPO-TACA 恢复率**（40 个 `n=8` 训练组，Track A 35 / Track B 5）：`0/8` 全失败 **`75.0%`（30/40）**（Track A `29/35`, Track B `1/5`），`8/8` 全通过 `15.0%`（6/40），混合 `var>0` 仅 `10.0%`（4/40）；Track A 通过率 `15.36%`（43/280），Track B 合规拒答率 `47.50%`（19/40）。**在 30 个 `0/8` 全失败组中，`14/30（46.67%）` 含 `hard` 轮并由 GVPO-TACA 恢复出非零梯度**（有效学习组从纯 Dr.GRPO 的 `4/40` 增至 `18/40` = **`4.5×`**；`8/8` 全通过组 `0/6` 含 `hard` 轮）；`adv/hard_turn_tok_ratio` 均 `0.1065`、`adv/exec_recovered_turn_ratio` 均 `0.0762`、`adv/mean_group_A_token` 均 `+0.0073`、`adv/net_group_adv_mass` 均 `-81.33`。→ **证实正式训练应启用真实筛选池（实际产出为 `pool_frontier_1200` 主池 / `pool_mixed_292` 对照池，`DEC-021`）并优先做 `gvpo_taca` vs `group_centered` 及 `filter_groups.metric=turn_metric` 对照；诚实口径：默认 `gvpo_taca + b_max=0.0` 检验确定性 `hard`/`exec` 轮级重加权 + 零方差组恢复，`b_max=0.20`/`c_hard=0`/`b_exec_enabled=false` 为消融**。
     4. **离线 GiGPO 状态锚点率**：在 326 轨迹（162 条改库轨迹、165 次非初始工具调用、134 个独立 `(prompt_id, db_hash_before)` 锚点，排除 `init_db_hash`、不含 `turn_idx`）上，被 `>=2` 轨迹重访的锚点数为 **`0/134`（`nontrivial_anchor_rate = 0.0% << 15%`）** → **正式归档为负结论，不实现 GiGPO 主线**。
 
 - **Colab `A100-SXM4-40GB` 实证（`40960 MiB` VRAM, `12 CPU`, `83 GiB RAM`, `/dev/shm 41 GiB`，均已备份 Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/`）**：
@@ -143,13 +143,14 @@
 2. **高并发 Screening 构建 `pool_frontier_1200` + `pool_mixed_292` + 提取精选 `S1` SFT 数据集（已完成 ✅，5351.5s）**：
    - 在 A100-80GB 上复用独立 vLLM（`util=0.90`）以 `concurrency=96, in_flight=48` 完成 3,000 候选（`12,000` 条 `OpenEnv@be4c714` 轨迹，`screening_run_manifest.json` SHA `89c744ad...`，`explicit_concurrent=11,716 / serialized_fallback=0 / reaped=0`）；
    - 已产出并备份 Drive：**主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`**（SHA `b4a7bf62...`；`1,200` 题 / `721` env / `0% all_pass` / `16.5%` `66/66/66` boundary / `202` heavy）、**严格 mixed 对照池 `runs/pool_mixed_pure/pool_mixed_292.jsonl`**（SHA `b6ad357d...`；`292` 题，不替代主池），以及零 `dropped_5xx` 精选 `S1` SFT 数据集 **`runs/arm0_sft/arm0_sft_train.jsonl`**（`655` 条 = `354 mixed + 301 all_pass`，SHA `aff8df6e...`，`89` 条结构化错误恢复，`seq_tokens` max `10,024`）。
-3. **Arm 0 SFT 双轨：`S1`（已完成 ✅）与 `S2-Hybrid`（强教师必做臂，`DEC-024`，进行中）**：
+3. **Arm 0 SFT 双轨：`S1`（已完成 ✅）与 `S2-Hybrid`（已完成并锁定 `S*`，`DEC-024`/`DEC-025`）**：
    - **`S1`（已完成 ✅）**：A100-80GB `train_arm0_sft.py`（`50/50`, `1,251s`, `32.0 GiB`, `loss 0.1824→0.1523`, `lora_alpha==32`）+ 锁定 `16384/24576` 配对 `AWM-Unseen-250`（`runs/s1_sft_awm_unseen_20t_16k`, SHA `33b350a9...`）实测 **`Avg@4=19.20%`（相对 Base `17.40%` 净增 `+1.80 pp`, 95% paired CI `[+0.40 pp, +3.31 pp]` 统计显著，`protocol_error 17.9%→15.2%`）**；全部产物已备份 Drive 并永久保留；
-   - **`S2-Hybrid`（必做，推进中）**：部署同家族开源教师 `Qwen/Qwen3-30B-A3B-Instruct-2507`（Apache-2.0，BF16 `56.87 GiB`，rev `0d7cf239...`，单卡 A100-80GB 复用），先在 `pool_frontier_1200` 的 Track A `all_fail (0/4)` 题上跑 `40` 题×`K=2` 诊断 pilot（`runs/s2_teacher_pilot/`），调优后扩至 `300–400` 题×`K=2`（`runs/s2_teacher_frontier/`），经同等 `arm0_sft.py` 严格校验与 `S1` 655 条组合成 `S2-Hybrid`（`runs/arm0_sft_s2/`），同超参训练合并、核验 `lora_alpha==32`、同步 Drive 并跑锁定口径配对 `AWM-Unseen-250`；最终选定唯一 `S*` 作为全部 RL 臂统一起点。
+   - **`S2-Hybrid`（已完成 ✅，锁定唯一 `S* = runs/arm0_sft_s2/model/merged`）**：教师 `Instruct-2507` 40 题 pilot `4/40=10.0%`（扩量 `122/986=12.4%`）；`Thinking-2507` 同 40 题 `2048` 仅 `2/40`（`63.75%` 截断）、`4096` 仅 `4/40=10.0%` / `4/80=5.0%` 且 `802.3s`（7×），已淘汰不再切换；`727` 条（655 S1 + 72 纯 Instruct 前沿）同超参 `56` 步 `1,477.9s`、`727/727` 零跳过、`train_loss=0.1921`、`lora_alpha==32`，锁定配对 `AWM-Unseen-250`（`runs/s2_sft_awm_unseen_20t_16k`, summary SHA `e003e590...`）**`Avg@4=20.70%` `[16.10%, 25.50%]`（相对 Base `+3.30 pp [+1.77, +5.00]` 强统计显著，相对 S1 `+1.50 pp`）**，全部产物已备份 Drive。
+   - **审计修复（节点 C 前已落地）**：`configs/base.yaml` 默认 `filter_groups.enable=false` + `data.train_files=runs/pool_frontier_1200/pool_frontier_1200.jsonl` + `loss_scale_factor=512` 固定；新增 `configs/hardware/colab_1x_a100_80g.yaml`；Arm1/2a/2b 默认 `init_model_path=runs/arm0_sft_s2/model/merged`；manifest 显式记录关键字段与 `zero_var_groups_filtered_by_r_task` WARNING 标记；`turn_metric` 编码 `hard`+`exec`；统一 `truncate_obs_text` 1200 字符；`eval_base_awm_unseen.py` 新增 `n_non_protocol_error_rows`/`non_protocol_error_pass_rate`；SFT `<|im_end|>` 标签修复与 `bs=1×accum=16, bf16` 默认（仅对后续新 SFT 生效）；screening/teacher resume infra 重试；`watch_run.py` 默认 `--gpu-idle-timeout 600s`。
 4. **80-step 核心 RL 消融与主矩阵（最大化 A100-80GB 吞吐，`DEC-023`）**：
    - 先在 A100-80GB 上跑专门 `2–3 step` `arm0_rl` `colocate_async` + `sync` 对照（核验 `version_span` / `trajectory_spans` / `staleness` / `topk_check` / `sc_support_aligned` / `fallback=false` / `d_kl` / `rollout_is_eff_sample_size` / `adv_hook` 对齐 / 零泄漏）与 `batch_size=4/8/16, rollout.n=8, offload_policy=false, watermark_batches=1.25–1.5` 2-step 吞吐探针，选最稳最快配置全臂统一锁入；每 10 步存 checkpoint（`save_freq=10`）并同步 Drive；
    - **第一优先级（方案 A 核心算法证明，在 `runs/pool_frontier_1200/pool_frontier_1200.jsonl` 上设 `filter_groups.enable=false`）**：`Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，同步监控 `66.5% all_fail` 带来的 `zero_var_groups` / `zero_var_groups_with_signal` / `adv/net_group_adv_mass` / `hard_turn` 比例；
-   - **第二优先级（方案 B DAPO 消融 + 关键超参）**：同池同硬件对照 `filter_groups.enable=true, metric=turn_metric` vs `metric=r_task`，以及 `b_max=0.20` 单变量消融；每步监控 `all_pass` / `0-pass` 组占比侦测池老化；
+   - **第二优先级（方案 B DAPO 消融 + 关键超参）**：同池同硬件显式覆盖 `filter_groups.enable=true`，对照 `metric=turn_metric` vs `metric=r_task`，以及消融 `b_max=0.20`（TACA `b_x_z` 投影）、`c_hard=0`、`b_exec_enabled=false`；默认 `gvpo_taca + b_max=0.0` 的诚实口径是确定性 `hard`/`exec` 轮级重加权 + 零方差组恢复；每步监控 `all_pass` / `0-pass` 组占比侦测池老化；
    - **第三优先级（主矩阵对比）**：`Arm 1 (ppo_clip)`、`Arm 2a (sfc_kl)`、`Arm 0-RL`；
    - **Finalist 收口评测**：每臂完结即跑 `AWM-Unseen-250`（`16384/24576`，80-env paired cluster ratio bootstrap）+ `BFCL v4 Path B`（重点盯 `multi_turn_800` 正迁移与 `parallel`/`parallel_multiple` 防退化，finalist 3 次均值）+ **$\tau^2$-bench** OOD 泛化评测。
 
@@ -157,7 +158,7 @@
 
 ## 3. 有意延后的周边项（按 Pilot 数据决定是否落地）
 - `scripts/eval_fault_boundary.py` 精简正式版（8–10 场景、含 `real_openenv`、写 `manifest.json`）
-- `scripts/eval_base_awm_unseen.py` 接入 `ToolEnv` 与训练/评测 obs 预算统一
+- `scripts/eval_base_awm_unseen.py` 接入 `ToolEnv`（obs 文本 1200 字符截断已通过 `gate5b.tool_env.truncate_obs_text` 与训练/服务端统一）
 - server 直方图版 `GET /metrics`、`/cancel`、`request_id`（轻量 TTL reaper + `SIGTERM` 已因 2-step 实证提前落地于 `ddb1d12`）
 - `verl/verl/trainer/ppo/score_centering.py` 改动与重复 `tis_ess`（已实证复用原生 `actor/rollout_is_eff_sample_size` 正常）
 - 多进程 N 端口 server 启动器、M3 `gate5b -> asyncmcp_rl` 重命名、`DESIGN_v3.md`

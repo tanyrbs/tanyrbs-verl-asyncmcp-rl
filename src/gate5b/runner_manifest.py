@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,37 @@ from .runner_config import (
     _RC_TYPED_FIELDS_BY_LOSS_MODE,
 )
 from .runner_runtime import REPO_ROOT, load_yaml
+
+logger = logging.getLogger(__name__)
+
+
+def _zero_var_groups_filtered_by_r_task(cfg: dict[str, Any]) -> bool:
+    gate5b_cfg = cfg.get("gate5b") if isinstance(cfg.get("gate5b"), dict) else {}
+    algorithm_cfg = cfg.get("algorithm") if isinstance(cfg.get("algorithm"), dict) else {}
+    filter_groups_cfg = (
+        algorithm_cfg.get("filter_groups")
+        if isinstance(algorithm_cfg.get("filter_groups"), dict)
+        else {}
+    )
+    mode_raw = gate5b_cfg.get("advantage_mode")
+    mode = str(mode_raw).strip().lower() if mode_raw is not None else "gvpo_taca"
+    return bool(
+        mode == "gvpo_taca"
+        and filter_groups_cfg.get("enable") is True
+        and filter_groups_cfg.get("metric") == "r_task"
+    )
+
+
+def _warn_if_zero_var_groups_filtered_by_r_task(conflict: bool) -> None:
+    if not conflict:
+        return
+    logger.warning(
+        "gate5b Scheme A guard: gate5b.advantage_mode='gvpo_taca' with "
+        "algorithm.filter_groups.enable=true and metric='r_task' will filter "
+        "zero-variance (0/8 all-fail) groups before GVPO-TACA hard/exec recovery. "
+        "Proceeding (Scheme B r_task ablation); manifest records "
+        "zero_var_groups_filtered_by_r_task=true."
+    )
 
 
 def _manifest_rollout_correction(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -73,6 +105,7 @@ def write_run_manifest(
             data_sha[raw] = sha256_file(p) if p.is_file() else None
     prov = collect_git_provenance(REPO_ROOT)
     key_params: dict[str, Any] = {}
+    zero_var_groups_filtered_by_r_task = False
     if isinstance(resolved_cfg, dict):
         arr = resolved_cfg.get("actor_rollout_ref") or {}
         actor = arr.get("actor") or {}
@@ -96,6 +129,8 @@ def write_run_manifest(
         )
         seed_resolution = gate5b_cfg.get("seed_resolution")
         init_model_resolution = gate5b_cfg.get("init_model_resolution")
+        zero_var_groups_filtered_by_r_task = _zero_var_groups_filtered_by_r_task(resolved_cfg)
+        _warn_if_zero_var_groups_filtered_by_r_task(zero_var_groups_filtered_by_r_task)
         key_params = {
             "hardware": {
                 "nnodes": trainer_cfg.get("nnodes"),
@@ -118,6 +153,20 @@ def write_run_manifest(
             "loss_scale_factor": actor.get("loss_scale_factor"),
             "loss_mode": gate5b_cfg.get("loss_mode"),
             "advantage_mode": gate5b_cfg.get("advantage_mode"),
+            "gate5b": {
+                "init_model_path": gate5b_cfg.get("init_model_path"),
+                "advantage_mode": gate5b_cfg.get("advantage_mode"),
+                "b_max": gate5b_cfg.get("b_max"),
+                "c_hard": gate5b_cfg.get("c_hard"),
+                "b_exec_enabled": gate5b_cfg.get("b_exec_enabled"),
+            },
+            "algorithm": {
+                "filter_groups": {
+                    "enable": filter_groups_cfg.get("enable"),
+                    "metric": filter_groups_cfg.get("metric"),
+                },
+            },
+            "zero_var_groups_filtered_by_r_task": zero_var_groups_filtered_by_r_task,
             "advantage": {
                 "mode": gate5b_cfg.get("advantage_mode"),
                 "b_exec_enabled": gate5b_cfg.get("b_exec_enabled"),
@@ -129,6 +178,7 @@ def write_run_manifest(
                 "gamma": algorithm_cfg.get("gamma"),
                 "lam": algorithm_cfg.get("lam"),
                 "norm_adv_by_std_in_grpo": algorithm_cfg.get("norm_adv_by_std_in_grpo"),
+                "zero_var_groups_filtered_by_r_task": zero_var_groups_filtered_by_r_task,
                 "filter_groups": {
                     "enable": filter_groups_cfg.get("enable"),
                     "metric": filter_groups_cfg.get("metric"),
@@ -161,6 +211,7 @@ def write_run_manifest(
         "config_sha256": cfg_sha,
         "config": resolved_cfg,
         "data_sha256": data_sha,
+        "zero_var_groups_filtered_by_r_task": zero_var_groups_filtered_by_r_task,
         "key_params": key_params,
         "logs": {},
     }

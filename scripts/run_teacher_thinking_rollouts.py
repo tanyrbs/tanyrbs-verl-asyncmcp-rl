@@ -569,7 +569,8 @@ async def main_async(args: argparse.Namespace) -> None:
             if not ln.strip():
                 continue
             r = json.loads(ln)
-            done_keys.add((r["prompt_id"], int(r["run_idx"])))
+            if not r.get("is_infra_5xx", False):
+                done_keys.add((r["prompt_id"], int(r["run_idx"])))
             all_rows.append(r)
     if arm0_path.exists():
         arm0_count = sum(1 for ln in arm0_path.read_text(encoding="utf-8").splitlines() if ln.strip())

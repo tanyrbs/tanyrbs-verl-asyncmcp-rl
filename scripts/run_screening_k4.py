@@ -94,6 +94,7 @@ def _make_rollout_row(
     trunc: bool,
     wall: float,
     note: str | None,
+    max_turns_reached: bool = False,
 ) -> dict[str, Any]:
     return {
         "prompt_id": cand["prompt_id"],
@@ -107,6 +108,7 @@ def _make_rollout_row(
         "n_turns": int(n_turns),
         "protocol_error": bool(proto_err),
         "budget_truncated": bool(trunc),
+        "max_turns_reached": bool(max_turns_reached),
         "wall_sec": round(wall, 2),
         "note": note,
     }
@@ -140,6 +142,7 @@ async def run_one_rollout(
         n_turns = 0
         protocol_errors: list[str] = []
         budget_truncated = False
+        max_turns_reached = False
         budget_reason: str | None = None
         had_halluc = False
         ever_mutated = False
@@ -304,6 +307,9 @@ async def run_one_rollout(
                     budget_reason = "observation_over_budget"
                     final_text = ""
                     break
+            else:
+                max_turns_reached = True
+                final_text = ""
 
             if not is_infra:
                 if bmode == "normal":
@@ -325,7 +331,15 @@ async def run_one_rollout(
                             r_task = -1.0
                         else:
                             r_task = 1.0 if verify_passed else -1.0
-                        if r_task > 0.0 and verifier_invoked and verify_passed and not had_halluc:
+                        terminal_state_ok = bool(
+                            verifier_invoked
+                            and verify_passed
+                            and not protocol_errors
+                            and not budget_truncated
+                            and not max_turns_reached
+                            and not had_halluc
+                        )
+                        if r_task > 0.0 and terminal_state_ok:
                             norm_msgs = canonicalize_qwen3_messages(messages)
                             norm_tools = normalize_tool_schemas(tools)
                             t_cnt, t_sha = tool_schema_fingerprint(norm_tools)
@@ -345,7 +359,7 @@ async def run_one_rollout(
                                 "verified": True,
                                 "verifier_invoked": True,
                                 "verify_passed": True,
-                                "terminal_state_ok": True,
+                                "terminal_state_ok": terminal_state_ok,
                                 "had_hallucinated_tool": False,
                                 "infra_5xx": False,
                                 "is_infra_5xx": False,
@@ -370,7 +384,7 @@ async def run_one_rollout(
                             )
                         )
         except Exception as exc:  # noqa: BLE001
-            return _make_rollout_row(cand, run_idx, k_val, 0.0, True, n_turns, bool(protocol_errors), budget_truncated, time.perf_counter() - t0, f"{type(exc).__name__}:{str(exc)[:120]}"), None
+            return _make_rollout_row(cand, run_idx, k_val, 0.0, True, n_turns, bool(protocol_errors), budget_truncated, time.perf_counter() - t0, f"{type(exc).__name__}:{str(exc)[:120]}", max_turns_reached), None
         finally:
             if sid is not None:
                 try:
@@ -382,6 +396,7 @@ async def run_one_rollout(
             cand, run_idx, k_val, 0.0 if is_infra else r_task, is_infra, n_turns,
             bool(protocol_errors), budget_truncated, time.perf_counter() - t0,
             budget_reason if budget_truncated else (",".join(protocol_errors) if protocol_errors else None),
+            max_turns_reached,
         ), arm0_row
 
 
@@ -440,7 +455,8 @@ async def main_async(args: argparse.Namespace) -> None:
             if not ln.strip():
                 continue
             r = json.loads(ln)
-            done_keys.add((r["prompt_id"], int(r["run_idx"])))
+            if not r.get("is_infra_5xx", False):
+                done_keys.add((r["prompt_id"], int(r["run_idx"])))
             by_pid[r["prompt_id"]].append(r)
     if arm0_path.exists():
         arm0_count = sum(1 for ln in arm0_path.read_text(encoding="utf-8").splitlines() if ln.strip())

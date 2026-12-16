@@ -33,7 +33,8 @@
 
 ### 6. `transformers==5.18.0` 移除 `TrainingArguments(warmup_ratio=...)` + Qwen3 大词表长序列 SFT `bs=4` 触发 80GB OOM（Arm 0 SFT 启动实测）
 - **坑 6a（API 变更）**：在 A100-80GB 启动 `scripts/train_arm0_sft.py` 时，全部样本通过严格 `assistant_only_loss=True` offset 校验后，在构建 `TrainingArguments` 抛 `TypeError: unexpected keyword argument 'warmup_ratio'`。实测 `transformers==5.18.0` 的 `TrainingArguments(warmup_steps=0.03)` 原生接受 `<1.0` 浮点比例（`get_warmup_steps(50)==2`），与 4.x `warmup_ratio=0.03` **完全参数等价**；已通过 `inspect.signature` 自适应并在 `gate5b_merge_meta.json` 显式记录。
-- **坑 6b（Qwen3 大词表 `vocab_size=151,936` 长序列 OOM）**：在 `seq_len ≈ 5,300–10,024` 上用 `per_device_train_batch_size=4, grad_accum=4` 启动时，Step 0 立即 OOM（`trying to allocate 21.07 GiB`）。根因：HF `Trainer` 计算 fp32 cross-entropy logits 单张量即 `4 × 9,000 × 151,936 × 4B ≈ 21.8 GiB`（叠加梯度即超 80 GiB），且同批 padding 浪费算力。改用 **`per_device_train_batch_size=1, gradient_accumulation_steps=16`**（完全等价有效批大小 `16`、**零 padding 浪费**、单张 logits ≤ `6 GiB`）+ `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 即可稳定高速训练。
+- **坑 6b（Qwen3 大词表 `vocab_size=151,936` 长序列 OOM）**：在 `seq_len ≈ 5,300–10,024` 上用 `per_device_train_batch_size=4, grad_accum=4` 启动时，Step 0 立即 OOM（`trying to allocate 21.07 GiB`）。根因：HF `Trainer` 计算 fp32 cross-entropy logits 单张量即 `4 × 9,000 × 151,936 × 4B ≈ 21.8 GiB`（叠加梯度即超 80 GiB），且同批 padding 浪费算力。改用 **`per_device_train_batch_size=1, gradient_accumulation_steps=16`**（完全等价有效批大小 `16`、**零 padding 浪费**、单张 logits ≤ `6 GiB`）+ `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 即可稳定高速训练；该配方与 `bf16=True` 已固化为 `scripts/train_arm0_sft.py` 默认（`--bf16` 用 `BooleanOptionalAction`，同时支持 `--no-bf16`）。
+- **坑 6c（SFT 标签缺少 `<|im_end|>`）**：`scripts/train_arm0_sft.py::_assistant_char_spans` 旧实现只把 assistant 正文纳入 loss span，`<|im_end|>` 被 mask 成 `-100`，模型没有学习在答案后停止。现已修复：找到 `end_marker` 时把 `<|im_end|>` 一并纳入 span（`span_end = end + len(end_marker)`），`<|im_start|>assistant\n` 仍保持 `-100`。**仅对后续新 SFT 训练生效；已完结并锁定的 `S1`/`S2-Hybrid` 权重不受影响。**
 
 ---
 
@@ -48,7 +49,7 @@
 | **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | 锁定口径 Base `AWM-Unseen-250` (`runs/base_awm_unseen_20t_16k`, 独立 vLLM `max_model_len=24576, util=0.90, bf16, prefix_caching`, `concurrency=48`, `T=0.6`) | **`406.8s`（6.78 min）完成 1,000 轨迹**（`2.46 traj/s`）；GPU `100%`；vLLM `Running: ~40`, **`KV cache 峰值仅 16.4%`**，`Prefix cache hit: 94.9%`；`n_infra_errors=0`, `dev_shm_leak=0` | `80GB` 显存下 `concurrency=48` 远未触及 KV cache 上限，KV 富余超 80%，给高并发 screening 提供了直接依据 |
 | **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | 真实 `OpenEnv@be4c714` `K=4` Screening（`T=1.0`, `16384/24576`, `concurrency=96, in_flight=48`, 复用独立 vLLM `util=0.90`） | **`5351.5s` 全量完成 `12,000/12,000`**（`2.24–2.4 traj/s`），GPU 钉死 **`100%`**；vLLM `Running: 80–90, Waiting: 0`, `KV cache: 40–54%`, `Prefix cache hit: 91–93%`；`explicit_concurrent=11,716 / serialized_fallback=0 / reaped=0` | 已达 A100-80GB 物理计算上限（GPU 100%、Waiting=0）；继续拉高并发无收益 |
 | **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | `S1` Arm 0 SFT（655 条精选，`LoRA r=32/alpha=32`, `bs=1×grad_accum=16`, `bf16`, `max_seq_len=24576`）+ 配对 `AWM-Unseen-250` | SFT `50/50` 步耗时 **`1,251s`（24.8s/step）**，峰值 VRAM **`32.0 / 81.9 GiB`**，`loss 0.1824→0.1523`，`lora_alpha==32`；配对评测 `452.4s`，**`Avg@4=19.20%`（`+1.80 pp [+0.40, +3.31]`）**，`protocol_error 17.9%→15.2%` | `bs=1×accum=16` 彻底避免 Qwen3 `151k` 词表 fp32 logits OOM 与 padding 浪费，实测统计显著正增益 |
-| **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | `S2` 强教师 `Qwen/Qwen3-30B-A3B-Instruct-2507`（BF16 `56.87 GiB`, `util=0.92`, `24576`, `prefix_caching`, `T=0.7`） | 模型权重 `56.93 GiB` + **KV cache `15.21 GiB`（`156,672 tokens`）**；`concurrency=28, in_flight=20` 下 GPU **`100%`**、`KV 61–78%`、`Prefix hit 90–92%`、`Waiting=0`、稳态 **`0.70–0.72 traj/s`**；40 题 pilot `4/40=10.0%` 题解出（`6/80=7.5%`）、部分扩量 `122/986=12.4%`、`infra=0`、`export 100%` | 30B-A3B MoE（仅 3B 激活、非 thinking）在 Base `0/4` 难题上通过率偏低（10%–12.4%），已安全暂停并归档 Drive，按 `DEC-025` 切换同尺寸 `Qwen3-30B-A3B-Thinking-2507` 同 40 题对照。**80GB RL 吞吐仍待专门 2-step 探针实测，不套用 40GB 数字** |
+| **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | `S2` 强教师选型（`Instruct-2507` vs `Thinking-2507`）+ `S2-Hybrid` SFT 与配对评测 | `Instruct-2507`（BF16 `56.87 GiB`, `util=0.92`, `24576`, `T=0.7`）：40 题 pilot `4/40=10.0%`（`6/80=7.5%`）、扩量 `122/986=12.4%`；`Thinking-2507` 同 40 题：`2048` 仅 `2/40`（`63.75%` 截断），`4096` 仅 `4/40=10.0%`（`4/80=5.0%`）且耗时 `802.3s`（7×）。`S2-Hybrid` 727 条（655 S1 + 72 纯 Instruct 前沿）同超参 `56` 步 `1,477.9s`、`727/727` 零跳过、`train_loss=0.1921`、`lora_alpha==32`；锁定配对 `AWM-Unseen-250` **`Avg@4=20.70%` `[16.10%, 25.50%]`（相对 Base `+3.30 pp [+1.77, +5.00]`，相对 S1 `+1.50 pp`）**，`463.0s`，`n_infra=2`，`dev_shm_leak=0` | 按 `DEC-025` 淘汰 `Thinking-2507` 两档（不优于 Instruct 且 7× 耗时），不再切换新教师；正式锁定唯一起点 **`S* = runs/arm0_sft_s2/model/merged`**；已新增 `configs/hardware/colab_1x_a100_80g.yaml`（`fsdp2 + bf16 + offload_policy=false + util=0.55 + n_gpus_per_node=1`）供节点 C 80GB RL 探针。**80GB RL 吞吐仍待专门 2-step 探针实测，不套用 40GB 数字** |
 
 ---
 
@@ -71,7 +72,11 @@
    - 修复：在 `scripts/run_screening_k4.py` 启动前**强制校验 `GET /health == 200` 与 `GET /v1/models == 200`**，任一失败立即抛异常退出，绝不写坏数据；同时清洗掉连接拒绝行，保留已完成的 284 条干净非 infra 轨迹无缝续跑。
 3. **坑 3：Colab `run_code_cell` 单格超 ~60s 阻塞会导致 MCP 读到旧输出**
    - 现象：在 notebook cell 里写 `while time.time() - t0 < 180: time.sleep(3)` 时，MCP 工具约 60s 返回截断输出而后台 cell 仍在跑。
-   - 工程规范：所有耗时进程（bootstrap、vLLM、awm_env_server、eval、screening、train）一律用 `subprocess.Popen(..., start_new_session=True)` 写独立日志与 PID 文件，notebook cell 只做 `<30s` 的启动或瞬时状态抓取，再配合 `schedule` 做低频巡检。
+   - 工程规范：所有耗时进程（bootstrap、vLLM、awm_env_server、eval、screening、train）一律用 `subprocess.Popen(..., start_new_session=True)` 写独立日志与 PID 文件，notebook cell 只做 `<30s` 的启动或瞬时状态抓取；其余交由统一看门狗 `scripts/watch_run.py` 监管（封装 AWM `/health` + `nvidia-smi` + `/dev/shm` + 每 N 步自动 Drive `rsync` + 异常即退，默认 `--gpu-idle-timeout 600s`，已用于 `S2-Hybrid` SFT 与配对评测）。
+
+### 3. Resume 与观测截断统一修复
+- **Screening/Teacher 续跑 infra 重试**：`scripts/run_screening_k4.py` 与 `scripts/run_teacher_thinking_rollouts.py` 续跑时仅在 `not r.get("is_infra_5xx", False)` 时把 `(prompt_id, run_idx)` 加入 `done_keys`，瞬时 infra 失败会在 resume 时自动重试；`run_screening_k4.py` 同时在 turn loop 耗尽无终局停止时记录 `max_turns_reached`，`terminal_state_ok` 由 verifier/完成状态推导而非硬编码 `True`。
+- **统一观测截断**：`src/gate5b/tool_env.py::truncate_obs_text(text, max_chars=1200)` 返回严格 `<= max_chars` 的前缀（无 `... [truncated]` 后缀），训练/服务端 `scripts/awm_env_server.py` 与评测 `scripts/eval_base_awm_unseen.py` 统一使用 1200 字符预算。
 
 ---
 
@@ -105,7 +110,9 @@
 ### 1. 否决 GiGPO 主线（Pilot 真实数据负结论）
 - 在 `runs/pilot_20step_n8_fsdp2` 的 326 条真实轨迹（162 条改库轨迹、134 个独立 `(prompt_id, db_hash_before)` 非初始状态锚点）上，被 `>=2` 条轨迹重访的状态锚点数为 **`0/134（0.0% << 15%）`** → 正式归档为负结论，不投入 GiGPO 实现。
 
-### 2. 为什么默认 `pool_prod_2000`（`mixed-only`）在数学上不可行，以及预登记双池方案
+### 2. 为什么旧 default `pool_prod_2000`（`mixed-only`）在数学上不可行，以及正式主池 `pool_frontier_1200`
+> **当前配置默认**：`configs/base.yaml` 的 `data.train_files` 已设为正式主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`（旧 `pool_prod_2000` 仅保留为历史目标命名，不再作为默认路径）。
+
 - **真实数据事实（Screening 已完成 `1,000/3,000` 候选 = `4,000/12,000` 轨迹，SHA `1e10cc69...`）**：
   - Track A `normal`（`n=832`）：`0/4=643 (77.3%)`、**`1..3/4 mixed=75 (9.01%)`**、`4/4=108 (13.0%)`、`dropped_5xx=6 (0.72%)`；线性投影 2,505 候选仅产出 **`~226` 条 mixed**，即使筛完冻结集全部 6,104 行也仅 `~458` 条，与默认 `target_pool_size=2000` 要求的 `1,670` 条存在 **3.6×–7.4× 数学硬缺口**。
   - Track B 三子类（`n=168`）：`param_missing` `mixed=15/57 (26.3%) → ~43`、`state_deficient` `mixed=17/56 (30.4%) → ~50`、`tool_missing` `mixed=24/55 (43.6%) → ~72`，三子类可均衡支撑 `15–18%` 配额。
@@ -117,8 +124,8 @@
      - 产出诚实命名的严格 `mixed-only` 对照/辅助池 **`runs/pool_mixed_pure/pool_mixed_292.jsonl`**（SHA256 `b6ad357d...`，`292` 题 = `244` normal + `48` boundary `16/16/16`，`16.44%`，`bucket_heavy=55`，不替代主池）；
      - 产出预登记正式 80-step RL 主池 **`runs/pool_frontier_1200/pool_frontier_1200.jsonl`**（SHA256 `b4a7bf62...`，`1,200` 题 = `1,002` normal + `198` boundary 精确 `66/66/66` (`16.5%`)，`0% all_pass`、`0% dropped_5xx`、`402` mixed (`33.5%`) + `798` frontier (`66.5%`)，覆盖 **`721` 个独立环境**、`bucket_heavy=202 (16.83%)`），并完整留存 3,000 候选全量 `all_candidate_outcomes.jsonl` 与 `MANIFEST.sha256`（`screening_run_manifest.json` SHA256 `89c744ad...`）。
   2. **解开 GVPO-TACA 与 `filter_groups` 冲突（`DEC-023`）**：参考 DAPO Dynamic Sampling（arXiv:2503.14476）与 Online Difficulty Filtering（EACL 2026），若主对比同时开启 `filter_groups.enable=true, metric=r_task`，`0/8` 全失败组会在进 `compute_advantage` 前被整组丢弃，导致 GVPO-TACA 在零方差组的 `hard` 轮恢复机制完全没有触发机会。因此明确分层：
-     - **第一优先级主对比（方案 A，旗舰立意）**：在 **`pool_frontier_1200`** 上设 **`algorithm.filter_groups.enable=false`** 对比 `Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，同时保留完整 `0/8` 零方差组恢复与 mixed 组内轮级重加权，且两臂无补采开销、wall-clock 公平；
-     - **第二优先级消融（方案 B，DAPO 对齐）**：显式对照 `filter_groups.enable=true, metric=turn_metric`（保留含 hard 信号的 `0/8` 组、过滤纯死组与饱和 `8/8` 组）与 `metric=r_task`（纯 DAPO 终局过滤，TACA 仅作用于 mixed 组内重加权）；每步记录 `all_pass` / `0-pass` 组占比监控静态池老化（若 `all_pass` 迅速飙升则参考 SWE 长程 RL arXiv:2508.03501 在阶段间用新模型刷新难度分层）。
+     - **第一优先级主对比（方案 A，旗舰立意）**：在 **`pool_frontier_1200`** 上设 **`algorithm.filter_groups.enable=false`**（现为 `configs/base.yaml` 默认）对比 `Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，同时保留完整 `0/8` 零方差组恢复与 mixed 组内轮级重加权，且两臂无补采开销、wall-clock 公平；**诚实口径**：默认 `gvpo_taca + b_max=0.0` 检验的是确定性 `hard`/`exec` 轮级重加权 + 零方差组恢复，`b_max=0.20` 才是 TACA `b_x_z` 投影消融，`c_hard=0` / `b_exec_enabled=false` 分别消融 `hard`/`exec` 重加权；
+     - **第二优先级消融（方案 B，DAPO 对齐）**：显式覆盖 `filter_groups.enable=true`，对照 `metric=turn_metric`（保留含 `hard`/`exec` 信号的 `0/8` 组、过滤纯死组与饱和 `8/8` 组；`turn_metric` 将 `hard` 编码到 bits `0..19`、`exec` 编码到 bits `20..31`，不再丢失仅 `exec` 差异）与 `metric=r_task`（纯 DAPO 终局过滤，TACA 仅作用于 mixed 组内重加权；manifest 记录 `zero_var_groups_filtered_by_r_task=true` 并输出 WARNING，但不 raise）；每步记录 `all_pass` / `0-pass` 组占比监控静态池老化（若 `all_pass` 迅速飙升则参考 SWE 长程 RL arXiv:2508.03501 在阶段间用新模型刷新难度分层）。
   3. **Arm 0 SFT 过程质量与每题去主导精选（`DEC-022`）**：参考 WebSailor RFT（arXiv:2507.02592）、TopoCurate（arXiv:2603.01714）、TQS（EMNLP 2026 Findings）与 WebSTAR（ACL 2026），实测原始 verified 成功轨迹约 70–75% 被简单 `4/4` 全对任务主导。在不引入 LLM judge 且不放松严格 verifier/schema/声明工具/零 unseen 检查的前提下，已在 `src/gate5b/arm0_sft.py` 与 `scripts/build_arm0_sft_dataset.py` 落地：
      - 关联 screening `outcomes.jsonl` 限制 **`all_pass (4/4)` 每题最多 `1` 条、`mixed (1..3/4)` 每题最多 `2` 条**；
      - 确定性结构质量排序：同题内优先保留 `mixed` 中的错误恢复轨迹（`had_error_recovery`）、更少重复完全相同工具调用、高效轮次，并按 `--max-dup-tool-calls 2` 剔除明显重复循环；
@@ -132,17 +139,17 @@
 
 ---
 
-## 六、当前真实状态与尚未验证边界（截至 2026-12-16 19:10）
+## 六、当前真实状态与尚未验证边界（截至 2026-12-16）
 
 - **已完成并落盘 Drive + SHA256 核验**：
   - `1×L4` Step 0（P1–P4）、Sync 1-step、Async 2-step、20-step Pilot；
   - `A100-40GB` `16384/24576 + offload_policy=false` 2-step 探针（`runs/a100_probe_16k_nooffload`）；
   - `A100-80GB` 锁定口径 Base `AWM-Unseen-250`（`runs/base_awm_unseen_20t_16k`，`Avg@4=17.40% [13.13%, 21.81%]`，`infra=0`，`dev_shm_leak=0`）及其 `protocol_error` 全量分解；
-  - `A100-80GB` 3,000 候选 `12,000` 条真实 OpenEnv Screening 全部完结（`screening_run_manifest.json` SHA `89c744ad...`），已产出并备份 Drive：**主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`**（SHA `b4a7bf62...`）与**严格 mixed 对照池 `runs/pool_mixed_pure/pool_mixed_292.jsonl`**（SHA `b6ad357d...`）；
+  - `A100-80GB` 3,000 候选 `12,000` 条真实 OpenEnv Screening 全部完结（`screening_run_manifest.json` SHA `89c744ad...`），已产出并备份 Drive：**主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`**（SHA `b4a7bf62...`，现为 `configs/base.yaml` 默认 `data.train_files`）与**严格 mixed 对照池 `runs/pool_mixed_pure/pool_mixed_292.jsonl`**（SHA `b6ad357d...`）；
   - **`A100-80GB` `S1` Arm 0 SFT 全闭环与配对评测**：精选 `655` 条（`354 mixed + 301 all_pass == 655`，SHA `aff8df6e...`）→ `50/50` 步训练合并核验 `lora_alpha==32`（`gate5b_merge_meta.json` SHA `59df3a6a...`）→ 锁定 `16384/24576` 配对 `AWM-Unseen-250`（`runs/s1_sft_awm_unseen_20t_16k`, `summary.json` SHA `33b350a9...`）实测 **`Avg@4=19.20%`（相对 Base `17.40%` 净增 `+1.80 pp`, 95% paired CI `[+0.40 pp, +3.31 pp]` 统计显著，`protocol_error 17.9%→15.2%`）**；
-  - **`S2` 非思考教师 `Instruct-2507` 实测归档**：40 题 pilot（`runs/s2_teacher_pilot/`, `4/40=10.0%` 题、`6/80=7.5%` 轨迹）与部分扩量（Drive `runs/s2_teacher_frontier_instruct_partial/`, `122/986=12.4%`）；**`Qwen3-30B-A3B-Thinking-2507`（rev `144afc2f...`, `56.87 GiB`）已下载完成并已启动 vLLM + 独立脚本 `scripts/run_teacher_thinking_rollouts.py` 就绪**。
+  - **`A100-80GB` `S2-Hybrid` SFT 全闭环与配对评测（锁定 `S*`）**：`DEC-025` 教师选型定案——`Instruct-2507` 40 题 pilot `4/40=10.0%`（`6/80=7.5%`，扩量 `122/986=12.4%`），`Thinking-2507` `2048` 仅 `2/40`（`63.75%` 截断）、`4096` 仅 `4/40=10.0%`（`4/80=5.0%`, `802.3s` 7× 耗时）**淘汰且不再切换新教师**；`S2-Hybrid` 数据集 `727` 条（SHA `a5fce011...`）→ `56` 步 `1,477.9s`、`727/727` 零跳过、`train_loss=0.1921`、`lora_alpha==32`（meta SHA `c042eaea...`）→ 锁定配对 `AWM-Unseen-250`（`runs/s2_sft_awm_unseen_20t_16k`, `summary.json` SHA `e003e590...`）实测 **`Avg@4=20.70%` `[16.10%, 25.50%]`（相对 Base `+3.30 pp [+1.77, +5.00]` 强统计显著，相对 S1 `+1.50 pp`；诚实注记 56 vs 50 步）**，`463.0s`，`n_infra=2`，`dev_shm_leak=0`。**正式锁定唯一 RL 起点 `S* = runs/arm0_sft_s2/model/merged`**（Arm1/2a/2b config 默认指向它；Arm0-RL 保持 `null` 从 Base 起步）。
+  - **审计修复已落地**：`scripts/watch_run.py` 统一看门狗（默认 `--gpu-idle-timeout 600s`）；`configs/base.yaml` 默认 `filter_groups.enable=false`（Scheme A）+ `data.train_files=runs/pool_frontier_1200/pool_frontier_1200.jsonl` + `loss_scale_factor=512` 固定说明；新硬件 overlay `configs/hardware/colab_1x_a100_80g.yaml`；`turn_metric` 同时编码 `hard`/`exec` 轮；统一 `truncate_obs_text` 1200 字符截断；`eval_base_awm_unseen.py` 新增 `n_non_protocol_error_rows` / `non_protocol_error_pass_rate` 诊断；SFT `<|im_end|>` 标签修复与 `bs=1×accum=16, bf16` 默认固化（仅对后续新 SFT 训练生效）。
 - **尚未验证（后续接手按 `HANDOFF.md §0` 顺序实测并补充）**：
-  - **`S2` 教师选型对照与 `S2-Hybrid` SFT（`DEC-025`）**：立即执行 Thinking-2507 同 40 题 pilot（`runs/s2_teacher_pilot_think/`）→ 视结果扩量或切 `Qwen3-32B`（非思考）→ `S2-Hybrid` 训练合并与配对 `AWM-Unseen-250` → 选定唯一 `S*`；
-  - **`A100-80GB` 2–3 step 异步/同步机制核验与 `batch=4/8/16` 吞吐探针**（实测 `version_span`/staleness 与 stale 轨迹上 RSC/TIS `sc_support_aligned`/`rollout_is_eff_sample_size`）；
-  - 80-step 核心 RL 训练与消融（`gvpo_taca` vs `group_centered`、`turn_metric`、`b_max=0.20`、`Arm 1/2a/0-RL`）及配对 `AWM-Unseen-250` / `BFCL v4 Path B` / $\tau^2$-bench 最终结果；
+  - **`A100-80GB` 2–3 step 异步/同步机制核验与 `batch=4/8/16` 吞吐探针**（使用 `configs/hardware/colab_1x_a100_80g.yaml`；实测 `version_span`/staleness 与 stale 轨迹上 RSC/TIS `sc_support_aligned`/`rollout_is_eff_sample_size`）；
+  - 80-step 核心 RL 训练与消融（Scheme A 默认 `filter_groups.enable=false`：`gvpo_taca, b_max=0.0` vs `group_centered`；Scheme B 显式 `enable=true`：`turn_metric` vs `r_task`；消融 `b_max=0.20` + `c_hard=0` + `b_exec_enabled=false`；`Arm 1/2a/0-RL`）及配对 `AWM-Unseen-250` / `BFCL v4 Path B` / $\tau^2$-bench 最终结果；
   - `4×RTX 4090` 多卡扩展性实测。

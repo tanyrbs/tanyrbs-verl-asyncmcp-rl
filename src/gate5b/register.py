@@ -32,6 +32,7 @@ FAIL_CLOSED_MSG = (
 )
 _REGISTERED = False
 _LAST_ERROR: str | None = None
+_FILTER_GROUPS_R_TASK_WARNED = False
 _ADV_HOOK_STATS: dict[str, Any] = {
     "call_count": 0,
     "success_count": 0,
@@ -276,6 +277,7 @@ def v1_advantage_hook(
     ``allow_fallback=True`` is honored only for non-``gvpo_turn_drgrpo``
     configs or explicit unit-test fallback calls.
     """
+    global _FILTER_GROUPS_R_TASK_WARNED
     _ADV_HOOK_STATS["call_count"] += 1
     env_enabled = os.environ.get("GATE5B_ENABLE_PLUGIN") == "1"
     estimator = _extract_adv_estimator(config, {"adv_estimator": adv_estimator})
@@ -497,6 +499,26 @@ def v1_advantage_hook(
         c_hard = float(_cfg("c_hard", 0.25))
         b_max = float(_cfg("b_max", 0.0))
         a_clip = float(_cfg("a_clip", 2.5))
+        filter_groups_enable = _lookup_config_path(
+            config, "algorithm.filter_groups.enable", None
+        )
+        filter_groups_metric = _lookup_config_path(
+            config, "algorithm.filter_groups.metric", None
+        )
+        zero_var_groups_filtered_by_r_task = bool(
+            advantage_mode == "gvpo_taca"
+            and filter_groups_enable is True
+            and filter_groups_metric == "r_task"
+        )
+        if zero_var_groups_filtered_by_r_task and not _FILTER_GROUPS_R_TASK_WARNED:
+            _FILTER_GROUPS_R_TASK_WARNED = True
+            logger.warning(
+                "gate5b Scheme A guard: gate5b.advantage_mode='gvpo_taca' with "
+                "algorithm.filter_groups.enable=true and metric='r_task' filters "
+                "zero-variance (0/8 all-fail) groups before GVPO-TACA hard/exec "
+                "recovery. Proceeding (Scheme B r_task ablation); manifest records "
+                "zero_var_groups_filtered_by_r_task=true."
+            )
 
         rollout_n_raw = _lookup_config_path(config, "actor_rollout_ref.rollout.n", None)
         rollout_n: int | None = None
@@ -634,9 +656,9 @@ def v1_advantage_hook(
                 "norm_adv_by_std_in_grpo": _lookup_config_path(
                     config, "algorithm.norm_adv_by_std_in_grpo", None
                 ),
-                "filter_groups_metric": _lookup_config_path(
-                    config, "algorithm.filter_groups.metric", None
-                ),
+                "filter_groups_metric": filter_groups_metric,
+                "filter_groups_enable": filter_groups_enable,
+                "zero_var_groups_filtered_by_r_task": zero_var_groups_filtered_by_r_task,
                 "rollout_n": rollout_n,
             }
             turn_diag = None

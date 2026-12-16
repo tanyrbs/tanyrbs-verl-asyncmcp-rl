@@ -728,13 +728,14 @@ def _compute_turn_metric_and_labels(
     *,
     include_first_404: bool = False,
 ) -> tuple[float, dict[str, str]]:
-    """Collision-free M11 summary: r_task*1000 in high bits + hard-turn bitmask.
+    """Collision-free M11 summary: r_task*1000 in high bits + hard/exec turn bitmask.
 
-    Bitmask uses one bit per hard turn index < 30; ``r_task*1000`` occupies the
-    high bits above bit 31.  Total width is 43 < 53 bits of exact IEEE-754
-    float64 integer precision, so distinct ``(r_task, hard_turn_set)`` pairs
-    cannot collide.  Classification stays single-sourced in
-    ``gvpo_taca.classify_turns``.
+    Bitmask encodes hard turns into bits 0..19 (``1 << min(ti, 19)``) and exec
+    turns into bits 20..31 (``1 << (20 + (ti % 12))``), keeping ``bitmask <
+    (1 << 32)``; ``r_task*1000`` occupies the high bits above bit 31. Total
+    width is 42 < 53 bits of exact IEEE-754 float64 integer precision, so
+    distinct ``(r_task, hard_turn_set, exec_turn_set)`` pairs cannot collide.
+    Classification stays single-sourced in ``gvpo_taca.classify_turns``.
     """
     base_metric = float(int(round(float(r_task) * 1000)) * (1 << 32))
     labels: dict[int, str] = {}
@@ -754,10 +755,11 @@ def _compute_turn_metric_and_labels(
     try:
         bitmask = 0
         for t, lbl in labels.items():
-            if lbl != "hard":
-                continue
             ti = int(t)
-            bitmask |= (1 << ti) if 0 <= ti < 31 else (1 << 31)
+            if lbl == "hard":
+                bitmask |= 1 << min(max(ti, 0), 19)
+            elif lbl == "exec":
+                bitmask |= 1 << (20 + (ti % 12))
         turn_metric = float(int(round(float(r_task) * 1000)) * (1 << 32) + bitmask)
         turn_labels = {str(t): str(lbl) for t, lbl in sorted(labels.items())}
         return turn_metric, turn_labels

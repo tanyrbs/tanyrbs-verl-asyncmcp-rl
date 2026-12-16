@@ -4,7 +4,7 @@
 # score_centering=true; no rollout IS weighting (rollout_is and
 # rollout_is_threshold are null).
 gate5b:
-  init_model_path: runs/arm0_sft/model/merged
+  init_model_path: runs/arm0_sft_s2/model/merged
   loss_mode: ppo_clip
 
 actor_rollout_ref:

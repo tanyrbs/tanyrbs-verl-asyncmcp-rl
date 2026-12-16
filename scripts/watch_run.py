@@ -153,7 +153,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--gpu-ready-util", type=float, default=40.0, help="startup GPU util threshold %%")
     ap.add_argument("--gpu-ready-samples", type=int, default=3, help="consecutive startup samples above threshold")
     ap.add_argument("--gpu-idle-util", type=float, default=5.0, help="runtime GPU idle util threshold %%")
-    ap.add_argument("--gpu-idle-timeout", type=float, default=300.0, help="exit after sustained GPU idle for S seconds")
+    ap.add_argument("--gpu-idle-timeout", type=float, default=600.0, help="exit after sustained GPU idle for S seconds")
     ap.add_argument("--min-gpu-mem-mb", type=float, default=512.0, help="startup VRAM-use threshold MiB")
     ap.add_argument("--awm-idle-timeout", type=float, default=300.0, help="warn if AWM counters/sessions show no activity for S seconds")
     ap.add_argument("--awm-max-failures", type=int, default=3, help="consecutive AWM health failures before exit")

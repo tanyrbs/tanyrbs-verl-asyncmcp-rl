@@ -59,6 +59,7 @@ from gate5b.reward import (  # noqa: E402
     classify_verify_dump,
     parse_verify_outcome,
 )
+from gate5b.tool_env import truncate_obs_text  # noqa: E402
 
 _RESET_LOCK = threading.RLock()
 
@@ -1080,7 +1081,9 @@ class AWMServerState:
             if tool_failure_reason:
                 record["failure_reason"] = tool_failure_reason
             result_payload = {
-                "obs_text": json.dumps(dump.get("result", dump), ensure_ascii=False, default=str)[:1200],
+                "obs_text": truncate_obs_text(
+                    json.dumps(dump.get("result", dump), ensure_ascii=False, default=str), 1200
+                ),
                 "record": record,
                 "is_infra_5xx": bool(is_infra),
                 "ever_mutated_db": bool(db_after != db_before),
