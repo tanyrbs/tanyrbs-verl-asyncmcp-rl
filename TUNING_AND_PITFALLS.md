@@ -31,6 +31,10 @@
 - **真实症状**：`gate5b-openenv` 刻意不装 `torch`（避免与 `mcp/fastmcp/sqlalchemy` 冲突），但 `awm_env_server.py` 导入 `gate5b.reward` 时链式导入了 `gvpo_taca.py`，触发 `No module named 'torch'`。
 - **修复**：`gvpo_taca.py` 改为惰性导入 `torch`，`awm_env_server.py` 显式将 `openenv_dir/envs` 加入 `sys.path`。
 
+### 6. `transformers==5.18.0` 移除 `TrainingArguments(warmup_ratio=...)`（Arm 0 SFT 启动实测）
+- **真实症状**：在 A100-80GB 上启动 `scripts/train_arm0_sft.py` 时，全部 664 条样本通过严格 `assistant_only_loss=True` offset 校验后，在构建 `TrainingArguments` 抛 `TypeError: TrainingArguments.__init__() got an unexpected keyword argument 'warmup_ratio'`，且 `torch_dtype` 报 deprecated。
+- **修复**：在 `scripts/train_arm0_sft.py` 中通过 `inspect.signature` 动态兼容 `transformers` 4.x/5.x（5.x 自动换算 `warmup_steps = max(1, round(est_steps * 0.03))` 与 `dtype=torch.bfloat16`）。
+
 ---
 
 ## 二、硬件阶梯演进与显存/吞吐调优实测（`1×L4` → `A100-40GB` → `A100-80GB`）

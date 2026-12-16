@@ -34,7 +34,9 @@ Explicit ``assistant_only_loss=False`` retains the full-sequence behavior.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -381,12 +383,17 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         file=sys.stderr,
     )
 
-    model = AutoModelForCausalLM.from_pretrained(
-        base_model,
-        local_files_only=bool(args.local_files_only),
-        trust_remote_code=True,
-        torch_dtype=torch.bfloat16 if args.bf16 else None,
-    )
+    model_kwargs: dict[str, Any] = {
+        "local_files_only": bool(args.local_files_only),
+        "trust_remote_code": True,
+    }
+    if args.bf16:
+        from_pretrained_params = inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
+        if "dtype" in from_pretrained_params:
+            model_kwargs["dtype"] = torch.bfloat16
+        else:
+            model_kwargs["torch_dtype"] = torch.bfloat16
+    model = AutoModelForCausalLM.from_pretrained(base_model, **model_kwargs)
     if bool((cfg.get("trainer") or {}).get("gradient_checkpointing", True)):
         model.config.use_cache = False
         model.gradient_checkpointing_enable()
@@ -403,22 +410,29 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
     out_dir = Path(args.output_dir or (cfg.get("trainer") or {}).get("output_dir") or "runs/arm0_sft/model")
     out_dir.mkdir(parents=True, exist_ok=True)
-    training_args = TrainingArguments(
-        output_dir=str(out_dir / "checkpoints"),
-        num_train_epochs=float(cfg["num_train_epochs"]),
-        seed=int(cfg["seed"]),
-        data_seed=int(cfg["seed"]),
-        per_device_train_batch_size=int(args.per_device_train_batch_size),
-        gradient_accumulation_steps=int(args.gradient_accumulation_steps),
-        learning_rate=float(args.learning_rate),
-        lr_scheduler_type="cosine",
-        warmup_ratio=0.03,
-        logging_steps=10,
-        save_strategy="no",
-        report_to=[],
-        bf16=bool(args.bf16),
-        remove_unused_columns=False,
-    )
+    ta_kwargs: dict[str, Any] = {
+        "output_dir": str(out_dir / "checkpoints"),
+        "num_train_epochs": float(cfg["num_train_epochs"]),
+        "seed": int(cfg["seed"]),
+        "data_seed": int(cfg["seed"]),
+        "per_device_train_batch_size": int(args.per_device_train_batch_size),
+        "gradient_accumulation_steps": int(args.gradient_accumulation_steps),
+        "learning_rate": float(args.learning_rate),
+        "lr_scheduler_type": "cosine",
+        "logging_steps": 5,
+        "save_strategy": "no",
+        "report_to": [],
+        "bf16": bool(args.bf16),
+        "remove_unused_columns": False,
+    }
+    ta_params = inspect.signature(TrainingArguments.__init__).parameters
+    if "warmup_ratio" in ta_params:
+        ta_kwargs["warmup_ratio"] = 0.03
+    else:
+        eff_bs = max(1, int(args.per_device_train_batch_size) * int(args.gradient_accumulation_steps))
+        est_steps = max(1, math.ceil(len(dataset) * float(cfg["num_train_epochs"]) / eff_bs))
+        ta_kwargs["warmup_steps"] = max(1, int(round(est_steps * 0.03)))
+    training_args = TrainingArguments(**ta_kwargs)
     pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
 
     def collate(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
