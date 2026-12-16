@@ -1,8 +1,72 @@
 # Handoff（当前状态与实验推进手册）
 
-> 更新日期：2026-12-16｜基准分支：`master`（远端 `origin/main`）｜核心配置锁定：**`max_turns=20 / max_tokens_per_turn=512 / max_response_length=16384 / max_model_len=24576`**（已在 Colab `A100-SXM4-40GB` 实证零 OOM，见 §1.2）
+> 更新日期：2026-12-16 19:10｜基准分支：`master`（远端 `origin/main`）｜核心配置锁定：**`max_turns=20 / max_tokens_per_turn=512 / max_response_length=16384 / max_model_len=24576`**
 > 仓库：`https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git`（单仓库：根目录为项目代码，`verl/` 为内置固定源码，无 patch 文件）。
-> 必读：`PROTOCOL.md`（硬底线与默认方案）、`DECISIONS.md`（已生效与数据驱动决策）、`DESIGN_v2.md`（配置字段与架构详情）、[`TUNING_AND_PITFALLS.md`](TUNING_AND_PITFALLS.md)（独立工程提速、调优经验与踩坑实录）。`DESIGN_v1.md` 与 `SFT_RL_DESIGN_v1.md` 为冻结历史快照。
+> 必读：`PROTOCOL.md`（硬底线与默认方案）、`DECISIONS.md`（已生效与数据驱动决策，含最新 `DEC-024`/`DEC-025`）、`DESIGN_v2.md`（配置字段与架构详情）、[`TUNING_AND_PITFALLS.md`](TUNING_AND_PITFALLS.md)（独立工程提速、调优经验与踩坑实录）。`DESIGN_v1.md` 与 `SFT_RL_DESIGN_v1.md` 为冻结历史快照。
+
+---
+
+## ⚡ 0. 切窗无缝交接速览（下一任总控必读）
+
+### 当前已完成且不可覆盖的资产（全部已 `rsync` 至 Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/`）
+1. **锁定 Base `AWM-Unseen-250`（唯一配对基线）**：`runs/base_awm_unseen_20t_16k/` — **`Avg@4 = 17.40%` `[13.13%, 21.81%]`**（`summary.json` SHA `d72e5571...`，`protocol_error=17.9%` 中 `93.85%` 为 `too_many_tool_calls`、`0` 预算截断、`infra=0`）。
+2. **12,000 条真实 OpenEnv Screening 与双池**：
+   - 正式 80-step 主池：`runs/pool_frontier_1200/pool_frontier_1200.jsonl`（SHA `b4a7bf62...`；`1,200` 题 = `1,002` normal + `198` boundary 精确 `66/66/66`，`0% all_pass`/`0% dropped_5xx`，`721` env，`202` heavy）；
+   - 严格 mixed 对照池：`runs/pool_mixed_pure/pool_mixed_292.jsonl`（SHA `b6ad357d...`；`292` 题，不替代主池）。
+3. **`S1` Self-RFT Arm 0 SFT（永久保留，严禁覆盖 `runs/arm0_sft/`）**：
+   - 数据集：`runs/arm0_sft/arm0_sft_train.jsonl`（`655` 条 = `354 mixed + 301 all_pass == 655`，SHA `aff8df6e...`，`outcomes_sha256` `fef38e52...`）；
+   - 权重：`runs/arm0_sft/model/merged/`（`lora_alpha==32`, `gate5b_merge_meta.json` SHA `59df3a6a...`）；
+   - 配对 `AWM-Unseen-250`：`runs/s1_sft_awm_unseen_20t_16k/`（`summary.json` SHA `33b350a9...`）— **`Avg@4 = 19.20%`（相对 Base `+1.80 pp`, 95% paired CI `[+0.40 pp, +3.31 pp]` 统计显著）**，`protocol_error 17.9%→15.2%`，`dev_shm_leak=0`。
+4. **`S2` 教师对照基线（`Qwen/Qwen3-30B-A3B-Instruct-2507` 非思考，已归档 Drive）**：
+   - 40 题×`K=2` 诊断 pilot：`runs/s2_teacher_pilot/`（候选文件 `candidates.jsonl` SHA `839c1f4c9eb900440e3a50aeac79146565732a3a4eb066842829fc4a4a9003d2`：`16 heavy + 24 std`、`40/40` `S1` 未覆盖环境、`40` 独立环境、全为 `pool_frontier_1200` Track A Base `0/4` 题）— 实测 **`4/40 (10.0%)` 题解出、`6/80 (7.5%)` 轨迹通过**、`too_many_tool_calls=9/80 (11.2%)`、`0 parse/trunc/infra`、`export_arm0_messages 6/6 (100%)`、`dup_tool_calls=0.0`；
+   - 部分扩量归档（用户拍板切换 Thinking 对照时已安全暂停并备份至 Drive `runs/s2_teacher_frontier_instruct_partial/`）：`986/1516` 条轨迹中通过 **`122/986 (12.4%)`**，`infra=0`、`trunc=0`（备选保留，不与 Thinking/32B 混池）。
+
+### 当前 Colab `A100-SXM4-80GB` 实时现场（接手直接复检即可，无需重装）
+- **硬件与环境**：`NVIDIA A100-SXM4-80GB`（`81,920 MiB` VRAM, `167 GiB` RAM, `83 GiB` `/dev/shm`, `/` 剩余 `~74 GiB`）；三隔离 venv 已就绪在 `/root/.venvs/{gate5b-verl,gate5b-openenv,gate5b-bfcl}`；Drive 已挂载 `/content/drive/MyDrive/AsyncMCP-RL`；Colab 可复用 cell ID：`LTCh9QtNwrAa`（`colab-mcp`）。
+- **本地模型权重（全部在 `/content/hf_models/`）**：
+  - `Qwen3-4B-Instruct-2507`（学生 Base，7.6 GiB）
+  - `Qwen3-30B-A3B-Instruct-2507`（rev `0d7cf23991f47feeb3a57ecb4c9cee8ea4a17bfe`，BF16 `56.87 GiB`）
+  - **`Qwen3-30B-A3B-Thinking-2507`**（rev **`144afc2f379b542fdd4e85a1fcd5e1f79112d95d`**，BF16 `56.87 GiB`，Apache-2.0，**刚下载完并已启动 vLLM**）
+- **已启动的后台服务（接手第一步用 `curl` 复核健康即可）**：
+  - `awm_env_server.py`（PID `159629`，`127.0.0.1:18900`，`--session-ttl-sec 600`，`/dev/shm` 零泄漏）
+  - `Qwen/Qwen3-30B-A3B-Thinking-2507` 独立 vLLM（PID `159630`，`127.0.0.1:8000`，`--max-model-len 24576 --gpu-memory-utilization 0.92 --dtype bfloat16 --enable-prefix-caching --reasoning-parser deepseek_r1 --trust-remote-code`，日志 `/tmp/vllm_teacher_think_30b.log`）
+
+### 接手后立即执行清单（按用户与独立监督窗口 `DEC-025` 拍板顺序）
+1. **第一步（立刻执行）：运行 `Qwen3-30B-A3B-Thinking-2507` 同 40 题 `K=2` 对照 Pilot**
+   - 独立采集脚本已落地并验证：`scripts/run_teacher_thinking_rollouts.py`（严禁污染 `run_screening_k4.py`；已实现 fail-closed `</think>` 严格剥离、绝不将 thinking 写入 `messages`/下一轮 history/送入 `parse_hermes_tool_calls`、真实 `Qwen3-4B-Instruct-2507` tokenizer 逐轮核验 visible assistant `<=512` 与共享容器 `<=16384/24576`、`finish_reason=="length"` 直接拒绝零截断）。
+   - 在 Colab 先 `git fetch origin main && git reset --hard origin/main`，核验 `http://127.0.0.1:18900/health` 与 `http://127.0.0.1:8000/v1/models` 均为 200 后，用后台 `subprocess.Popen` 启动：
+     ```bash
+     /root/.venvs/gate5b-openenv/bin/python scripts/run_teacher_thinking_rollouts.py \
+       --candidates runs/s2_teacher_pilot/candidates.jsonl \
+       --out-dir runs/s2_teacher_pilot_think \
+       --teacher-model-path /content/hf_models/Qwen3-30B-A3B-Thinking-2507 \
+       --student-tokenizer-path /content/hf_models/Qwen3-4B-Instruct-2507 \
+       --model Qwen/Qwen3-30B-A3B-Thinking-2507 \
+       --model-revision 144afc2f379b542fdd4e85a1fcd5e1f79112d95d \
+       --vllm-url http://127.0.0.1:8000 --env-url http://127.0.0.1:18900 \
+       --k-rollouts 2 --seed-base 2026 --concurrency 20 --in-flight-candidates 16 \
+       --temperature 0.6 --top-p 0.95 --top-k 20 \
+       --max-turns 20 --teacher-max-tokens 2048 --visible-max-tokens 512 \
+       --visible-max-response-tokens 16384 --max-context 24576
+     ```
+   - 实时盯住 `AWM_HEALTH` reset 增长、GPU 100%、KV cache/Waiting 稳定；跑完后立刻对 `runs/s2_teacher_pilot_think/arm0_candidates.jsonl` 跑 `export_arm0_messages.py` + `build_arm0_sft_dataset.py`（`--max-per-task-all-fail 1 --max-dup-tool-calls 2 --exclude-dropped-5xx --tokenizer-path /content/hf_models/Qwen3-4B-Instruct-2507 --max-seq-len 24576`）并 `rsync` 到 Drive。
+   - **对照决策口径**（对比 `Instruct-2507` `4/40=10%` 题、`6/80=7.5%` 轨迹）：
+     - 若 `teacher_turn_length_truncated` 过高（如 >15–20%），可先升 `--teacher-max-tokens 4096` 复核（记录独立目录 `runs/s2_teacher_pilot_think_4k`）；
+     - 若同题解出率明显提升（约 ≥1.5–2× 即 `≥6–8/40`，rollout `≥~11%`，`export+arm0_sft` 合格率 `≥90–95%`，拒绝率可控、80 条耗时 ≤~10 分钟）→ 选 Thinking-2507 扩量 `runs/s2_teacher_frontier/candidates_all758.jsonl`（SHA `49f97b1b...`）前 `300–400` 题×`K=2`（或扫完 758 题），输出至独立目录 `runs/s2_teacher_frontier_think/`；
+     - 若仍不达标 → **第二步**立刻切 **`Qwen/Qwen3-32B`**（`enable_thinking=False` 非思考；BF16 ~61 GiB / 必要时固定版本 AWQ Int4，注意若磁盘不足先删本地不用的 `Qwen3-30B-A3B-Thinking-2507` 释放 57 GiB）在同 40 题 `K=2` 复测；可选并列测 `zai-org/GLM-4.7-Flash`（仅环境/parser 无阻塞时，否则果断跳过）；
+     - 若三者均无明显优势 → 停止继续追教师，直接用已有最干净教师前沿轨迹按 ~15–20% 配比与 `S1` 655 条组 **`S2-Hybrid`**。
+   - 完成后用 `orca orchestration reply --id msg_7b0a821cc427 --from orca_session_id:171fb206-699a-41ab-a261-c8a45d0d185b --body "..."` 把 pilot 参数、对比表、SHA 与决策发回独立监督窗口。
+2. **第二步：`S2-Hybrid` 训练（`runs/arm0_sft_s2/`）+ 锁定配对 `AWM-Unseen-250` + 选定 `S*`**
+   - 合并 `S1` 原始 exported 轨迹 + 胜出教师前沿 exported 轨迹，统一走 `build_arm0_sft_dataset.py`（`--outcomes-jsonl runs/pool_screening_rollouts/outcomes.jsonl --max-per-task-all-pass 1 --max-per-task-mixed 2 --max-per-task-all-fail 1 --max-dup-tool-calls 2 --exclude-dropped-5xx --tokenizer-path /content/hf_models/Qwen3-4B-Instruct-2507 --max-seq-len 24576`）；
+   - 同 `S1` 超参训练 `scripts/train_arm0_sft.py`（`bs=1×grad_accum=16, bf16, LoRA r=32/alpha=32, lr=1e-5, 1.2 epochs, seed=2026, max_seq_len=24576`，注意在汇报 `S2−S1` 时注明 `1.2 epochs` 下 S2 实际优化步数多 ~15–20%），核验 `lora_alpha==32` 并跑锁定 `16384/24576` 配对 `AWM-Unseen-250`（`--paired-baseline-dir runs/base_awm_unseen_20t_16k`），对比 `Base (17.40%) → S1 (19.20%) → S2-Hybrid` 后锁定唯一 **`S*`**。
+3. **第三步：A100-80GB 前置核验（80-step 前不可省略）**
+   - 专门 `2–3 step` `arm0_rl` `colocate_async` + `sync` 对照（核验 `version_span`/`trajectory_spans`/`staleness`、跨版本 `topk_check`/`sc_support_aligned`/`fallback=false`、`d_kl`/`kl_loss`/`rollout_is_eff_sample_size`、`adv_hook` 对齐、零泄漏/死锁）；
+   - 80GB 2-step 吞吐探针（`batch_size=4/8/16, mini_batch=4/8/16, rollout.n=8, offload_policy=false, watermark_batches=1.25–1.5, gpu_memory_utilization=0.55–0.65`），选最稳最快配置全臂统一锁入。
+4. **第四步：80-step 核心 RL 主矩阵（统一从 `S*` 起步，主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`，`save_freq=10` 每 10 步同步 Drive）**
+   - 优先级 1（方案 A，`--override algorithm.filter_groups.enable=false`）：`Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`；
+   - 优先级 2（方案 B DAPO 消融）：`filter_groups.enable=true, metric=turn_metric` vs `metric=r_task`，以及 `b_max=0.20`；
+   - 优先级 3：`Arm 1 (ppo_clip)`、`Arm 2a (sfc_kl)`、`Arm 0-RL`（Zero-SFT Base→RL 对照）；
+   - 每臂完结即跑锁定 `AWM-Unseen-250` 配对评测 + `BFCL v4 Path B`（重点盯 `multi_turn_800` 与 `parallel`/`parallel_multiple`）+ Finalist $\tau^2$-bench。
 
 ---
 

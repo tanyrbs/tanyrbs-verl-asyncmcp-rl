@@ -1,6 +1,6 @@
 # AsyncMCP-RL-v2
 
-> **当前状态（2026-12-16，已同步 `origin/main`）**：已完成 Colab `1×L4` 真实环境 **Step 0 探针（P1–P4）**、**Sync 1-step / `colocate_async` 2-step / Stage 2 20-step `n=8` Pilot**、`A100-SXM4-40GB` **`16384/24576 + offload_policy=false` 2-step 探针**（`runs/a100_probe_16k_nooffload`）、**`A100-SXM4-80GB` 锁定口径 Base `AWM-Unseen-250`**（`runs/base_awm_unseen_20t_16k`，`Avg@4=17.40% [13.13%, 21.81%]`）、**12,000 条真实 OpenEnv Screening**（产出主池 `pool_frontier_1200` SHA `b4a7bf62...` 与严格 mixed 对照池 `pool_mixed_292` SHA `b6ad357d...`），以及 **`S1` Arm 0 SFT 全闭环与配对评测**（`runs/s1_sft_awm_unseen_20t_16k`，**`Avg@4=19.20%`**, 相对 Base **`+1.80 pp [+0.40, +3.31]`** 统计显著，全部备份 Drive）。当前正在推进必做臂 **`S2-Hybrid` 强教师 SFT**（`DEC-024`, `Qwen/Qwen3-30B-A3B-Instruct-2507`），随后执行 80GB 异步/吞吐探针与 80-step 核心 RL 消融主矩阵（详情见 [HANDOFF.md](HANDOFF.md) 与 [TUNING_AND_PITFALLS.md](TUNING_AND_PITFALLS.md)）。
+> **当前状态（2026-12-16 19:10，已同步 `origin/main`）**：已完成 Colab `1×L4` 真实环境 **Step 0 探针（P1–P4）**、**Sync 1-step / `colocate_async` 2-step / Stage 2 20-step `n=8` Pilot**、`A100-SXM4-40GB` **`16384/24576 + offload_policy=false` 2-step 探针**（`runs/a100_probe_16k_nooffload`）、**`A100-SXM4-80GB` 锁定口径 Base `AWM-Unseen-250`**（`runs/base_awm_unseen_20t_16k`，`Avg@4=17.40% [13.13%, 21.81%]`）、**12,000 条真实 OpenEnv Screening**（产出主池 `pool_frontier_1200` SHA `b4a7bf62...` 与严格 mixed 对照池 `pool_mixed_292` SHA `b6ad357d...`），以及 **`S1` Arm 0 SFT 全闭环与配对评测**（`runs/s1_sft_awm_unseen_20t_16k`，**`Avg@4=19.20%`**, 相对 Base **`+1.80 pp [+0.40, +3.31]`** 统计显著，全部备份 Drive）。当前正在按 `DEC-025` 推进 **`S2-Hybrid` 强教师同题选型对照**（`Qwen3-30B-A3B-Thinking-2507` 已下载并启动 vLLM，独立采集脚本 `scripts/run_teacher_thinking_rollouts.py` 已就绪，紧接同 40 题 pilot → 选胜者扩量与 `S2-Hybrid` 训练评测 → 80GB 异步/吞吐探针 → 80-step 核心 RL 主矩阵；一键接手命令见 [HANDOFF.md](HANDOFF.md) §0 与 [TUNING_AND_PITFALLS.md](TUNING_AND_PITFALLS.md)）。
 
 多轮有状态 MCP 工具智能体 RL（`Qwen3-4B-Instruct-2507` + `verl@9cd40aa` v1 + Ray + TransferQueue + `OpenEnv@be4c714` AWM-1K）。
 
@@ -120,6 +120,8 @@ MyDrive/AsyncMCP-RL/
 │   ├── pool_mixed_pure/                     # 严格 mixed-only 对照/辅助池（292 题，SHA b6ad357d...）
 │   ├── arm0_sft/                            # S1 Self-RFT 655 条精选集（SHA aff8df6e...）+ merged 权重（lora_alpha==32, meta SHA 59df3a6a...）
 │   ├── s1_sft_awm_unseen_20t_16k/           # S1 锁定 16384/24576 配对 AWM-Unseen-250（Avg@4=19.20%, +1.80pp [+0.40,+3.31], SHA 33b350a9...）
+│   ├── s2_teacher_pilot/                    # S2 非思考 Instruct-2507 40 题 pilot（4/40=10.0%, 6/80=7.5%, candidates SHA 839c1f4c...）
+│   ├── s2_teacher_frontier_instruct_partial/# S2 非思考 Instruct-2507 部分扩量归档（122/986=12.4%, 备选保留不混池）
 │   └── a100_probe_16k_nooffload/            # A100 40GB 16384/24576 + offload_policy=false 2-step 实证（manifest.json SHA c52a4dcc...）
 ├── audit_logs/                        # 历史 BFCL / vLLM 审计日志
 ├── repos/                             # OpenEnv.tar.gz、verl_src.tar.gz（历史快照；新流程优先 GitHub）

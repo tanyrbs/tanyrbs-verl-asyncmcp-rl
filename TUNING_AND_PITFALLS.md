@@ -47,7 +47,8 @@
 | **`1×A100-SXM4-40GB`**<br>12 CPU / 83 GiB RAM | 2-step `16384/24576` 机制与显存探针 (`runs/a100_probe_16k_nooffload`, `fsdp2 + bf16 + offload_policy=false + util=0.55`, `bs=4, n=4`) | Step 1（含 TileLang JIT）`139.23s`；**Step 2 稳态 `51.22s/step`**（`gen=10.45s`, `update_actor=27.61s` 提速 **4.1×**, `update_weights=12.96s`）；峰值 VRAM 仅 **`15.87 / 16.73 GB`**（`<42%`）；`sc_support_aligned=1.0`, `ess=0.99847` | 永久锁定 `16384/24576` 长程容器，并在 A100 上永久关闭 `offload_policy`；发现 `update_weights (~13s)` 为每步固定开销，应增大有效批大小摊薄 |
 | **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | 锁定口径 Base `AWM-Unseen-250` (`runs/base_awm_unseen_20t_16k`, 独立 vLLM `max_model_len=24576, util=0.90, bf16, prefix_caching`, `concurrency=48`, `T=0.6`) | **`406.8s`（6.78 min）完成 1,000 轨迹**（`2.46 traj/s`）；GPU `100%`；vLLM `Running: ~40`, **`KV cache 峰值仅 16.4%`**，`Prefix cache hit: 94.9%`；`n_infra_errors=0`, `dev_shm_leak=0` | `80GB` 显存下 `concurrency=48` 远未触及 KV cache 上限，KV 富余超 80%，给高并发 screening 提供了直接依据 |
 | **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | 真实 `OpenEnv@be4c714` `K=4` Screening（`T=1.0`, `16384/24576`, `concurrency=96, in_flight=48`, 复用独立 vLLM `util=0.90`） | **`5351.5s` 全量完成 `12,000/12,000`**（`2.24–2.4 traj/s`），GPU 钉死 **`100%`**；vLLM `Running: 80–90, Waiting: 0`, `KV cache: 40–54%`, `Prefix cache hit: 91–93%`；`explicit_concurrent=11,716 / serialized_fallback=0 / reaped=0` | 已达 A100-80GB 物理计算上限（GPU 100%、Waiting=0）；继续拉高并发无收益 |
-| **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | `S1` Arm 0 SFT（655 条精选，`LoRA r=32/alpha=32`, `bs=1×grad_accum=16`, `bf16`, `max_seq_len=24576`）+ 配对 `AWM-Unseen-250` | SFT `50/50` 步耗时 **`1,251s`（24.8s/step）**，峰值 VRAM **`32.0 / 81.9 GiB`**，`loss 0.1824→0.1523`，`lora_alpha==32`；配对评测 `452.4s`，**`Avg@4=19.20%`（`+1.80 pp [+0.40, +3.31]`）**，`protocol_error 17.9%→15.2%` | `bs=1×accum=16` 彻底避免 Qwen3 `151k` 词表 fp32 logits OOM 与 padding 浪费，实测统计显著正增益。**80GB RL 吞吐仍待专门 2-step 探针实测，不套用 40GB 数字** |
+| **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | `S1` Arm 0 SFT（655 条精选，`LoRA r=32/alpha=32`, `bs=1×grad_accum=16`, `bf16`, `max_seq_len=24576`）+ 配对 `AWM-Unseen-250` | SFT `50/50` 步耗时 **`1,251s`（24.8s/step）**，峰值 VRAM **`32.0 / 81.9 GiB`**，`loss 0.1824→0.1523`，`lora_alpha==32`；配对评测 `452.4s`，**`Avg@4=19.20%`（`+1.80 pp [+0.40, +3.31]`）**，`protocol_error 17.9%→15.2%` | `bs=1×accum=16` 彻底避免 Qwen3 `151k` 词表 fp32 logits OOM 与 padding 浪费，实测统计显著正增益 |
+| **`1×A100-SXM4-80GB`**<br>12 CPU / 167 GiB RAM / 83G shm | `S2` 强教师 `Qwen/Qwen3-30B-A3B-Instruct-2507`（BF16 `56.87 GiB`, `util=0.92`, `24576`, `prefix_caching`, `T=0.7`） | 模型权重 `56.93 GiB` + **KV cache `15.21 GiB`（`156,672 tokens`）**；`concurrency=28, in_flight=20` 下 GPU **`100%`**、`KV 61–78%`、`Prefix hit 90–92%`、`Waiting=0`、稳态 **`0.70–0.72 traj/s`**；40 题 pilot `4/40=10.0%` 题解出（`6/80=7.5%`）、部分扩量 `122/986=12.4%`、`infra=0`、`export 100%` | 30B-A3B MoE（仅 3B 激活、非 thinking）在 Base `0/4` 难题上通过率偏低（10%–12.4%），已安全暂停并归档 Drive，按 `DEC-025` 切换同尺寸 `Qwen3-30B-A3B-Thinking-2507` 同 40 题对照。**80GB RL 吞吐仍待专门 2-step 探针实测，不套用 40GB 数字** |
 
 ---
 
@@ -123,18 +124,25 @@
      - 确定性结构质量排序：同题内优先保留 `mixed` 中的错误恢复轨迹（`had_error_recovery`）、更少重复完全相同工具调用、高效轮次，并按 `--max-dup-tool-calls 2` 剔除明显重复循环；
      - 传入 `--tokenizer-path` 显式按 `<=24576` tokens 预过滤，在 `arm0_sft_meta.json` 全量记录每题重数、env/task/bucket 覆盖率、mixed/all_pass 比例、错误恢复条数与拒绝原因分类；SFT 完成后同步监控 Track B 合规拒答是否退化。
 
+### 7. `S2` 强教师部署与 Thinking-2507 解析防坑（`DEC-025` 实测要点）
+- **A100-80GB 原生 BF16 优于 FP8**：A100 为 Ampere (`sm_80`)，无原生 FP8 Tensor Core；`Qwen3-30B-A3B-{Instruct,Thinking}-2507` BF16 权重 `56.87 GiB`，在 `--gpu-memory-utilization 0.92` 下仍留出 **`15.21 GiB`（`156,672 tokens`）KV cache**，且配合 `prefix_caching`（命中 90–92%）可在 `concurrency=20–28` 下吃满 100% GPU 且零量化损失。
+- **`vllm==0.35.0` CLI flag 变更**：`vllm 0.35.0` 已移除 `--enable-reasoning`，仅需传 `--reasoning-parser deepseek_r1`（提前跑 `--help` 核验避免启动报错）。
+- **`Qwen3-30B-A3B-Thinking-2507` 模板与防污染设计**：官方 `chat_template` 在 `add_generation_prompt=True` 时于 prompt 末尾自动注入 `<|im_start|>assistant\n<think>\n`，因此模型输出直接从思考内容起笔并以 `</think>\n` 结束。为防止 thinking 污染 SFT 或误触发 `parse_hermes_tool_calls`，独立脚本 `scripts/run_teacher_thinking_rollouts.py` 实现 fail-closed 剥离：① `finish_reason=="length"` 或缺失/重复 `</think>` 直接拒绝整条轨迹（零硬截断）；② 仅剥离后的纯 `visible_text` 进入工具解析与 `messages`，thinking 永不写回历史；③ 用真实 `Qwen3-4B-Instruct-2507` tokenizer 逐轮校验 visible assistant `≤512` 与总容器 `≤16384/24576`。
+- **切教师前务必先 `SIGTERM` 清理 `awm_env_server.py`**：中途暂停旧采集会残留活跃会话，发 `SIGTERM` 后服务端自动关停全部会话并删空 `owned_shm_root`（已实测 `ZERO_GATE5B_SHM`）。
+
 ---
 
-## 六、当前真实状态与尚未验证边界（截至 2026-12-16 18:30）
+## 六、当前真实状态与尚未验证边界（截至 2026-12-16 19:10）
 
 - **已完成并落盘 Drive + SHA256 核验**：
   - `1×L4` Step 0（P1–P4）、Sync 1-step、Async 2-step、20-step Pilot；
   - `A100-40GB` `16384/24576 + offload_policy=false` 2-step 探针（`runs/a100_probe_16k_nooffload`）；
   - `A100-80GB` 锁定口径 Base `AWM-Unseen-250`（`runs/base_awm_unseen_20t_16k`，`Avg@4=17.40% [13.13%, 21.81%]`，`infra=0`，`dev_shm_leak=0`）及其 `protocol_error` 全量分解；
   - `A100-80GB` 3,000 候选 `12,000` 条真实 OpenEnv Screening 全部完结（`screening_run_manifest.json` SHA `89c744ad...`），已产出并备份 Drive：**主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`**（SHA `b4a7bf62...`）与**严格 mixed 对照池 `runs/pool_mixed_pure/pool_mixed_292.jsonl`**（SHA `b6ad357d...`）；
-  - **`A100-80GB` `S1` Arm 0 SFT 全闭环与配对评测**：精选 `655` 条（`354 mixed + 301 all_pass == 655`，SHA `aff8df6e...`）→ `50/50` 步训练合并核验 `lora_alpha==32`（`gate5b_merge_meta.json` SHA `59df3a6a...`）→ 锁定 `16384/24576` 配对 `AWM-Unseen-250`（`runs/s1_sft_awm_unseen_20t_16k`, `summary.json` SHA `33b350a9...`）实测 **`Avg@4=19.20%`（相对 Base `17.40%` 净增 `+1.80 pp`, 95% paired CI `[+0.40 pp, +3.31 pp]` 统计显著，`protocol_error 17.9%→15.2%`）**。
-- **尚未验证（后续阶段逐项实测并补充至本文档）**：
-  - **`S2-Hybrid` 强教师 SFT（`DEC-024` 必做臂，推进中）**：`Qwen/Qwen3-30B-A3B-Instruct-2507`（BF16 `56.87 GiB`, rev `0d7cf239...`）40 题×K=2 pilot → 300–400 题×K=2 frontier 采集 → `S2-Hybrid` 训练合并与配对 `AWM-Unseen-250` 评测；
+  - **`A100-80GB` `S1` Arm 0 SFT 全闭环与配对评测**：精选 `655` 条（`354 mixed + 301 all_pass == 655`，SHA `aff8df6e...`）→ `50/50` 步训练合并核验 `lora_alpha==32`（`gate5b_merge_meta.json` SHA `59df3a6a...`）→ 锁定 `16384/24576` 配对 `AWM-Unseen-250`（`runs/s1_sft_awm_unseen_20t_16k`, `summary.json` SHA `33b350a9...`）实测 **`Avg@4=19.20%`（相对 Base `17.40%` 净增 `+1.80 pp`, 95% paired CI `[+0.40 pp, +3.31 pp]` 统计显著，`protocol_error 17.9%→15.2%`）**；
+  - **`S2` 非思考教师 `Instruct-2507` 实测归档**：40 题 pilot（`runs/s2_teacher_pilot/`, `4/40=10.0%` 题、`6/80=7.5%` 轨迹）与部分扩量（Drive `runs/s2_teacher_frontier_instruct_partial/`, `122/986=12.4%`）；**`Qwen3-30B-A3B-Thinking-2507`（rev `144afc2f...`, `56.87 GiB`）已下载完成并已启动 vLLM + 独立脚本 `scripts/run_teacher_thinking_rollouts.py` 就绪**。
+- **尚未验证（后续接手按 `HANDOFF.md §0` 顺序实测并补充）**：
+  - **`S2` 教师选型对照与 `S2-Hybrid` SFT（`DEC-025`）**：立即执行 Thinking-2507 同 40 题 pilot（`runs/s2_teacher_pilot_think/`）→ 视结果扩量或切 `Qwen3-32B`（非思考）→ `S2-Hybrid` 训练合并与配对 `AWM-Unseen-250` → 选定唯一 `S*`；
   - **`A100-80GB` 2–3 step 异步/同步机制核验与 `batch=4/8/16` 吞吐探针**（实测 `version_span`/staleness 与 stale 轨迹上 RSC/TIS `sc_support_aligned`/`rollout_is_eff_sample_size`）；
   - 80-step 核心 RL 训练与消融（`gvpo_taca` vs `group_centered`、`turn_metric`、`b_max=0.20`、`Arm 1/2a/0-RL`）及配对 `AWM-Unseen-250` / `BFCL v4 Path B` / $\tau^2$-bench 最终结果；
   - `4×RTX 4090` 多卡扩展性实测。
