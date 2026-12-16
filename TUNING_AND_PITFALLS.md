@@ -96,6 +96,7 @@
 ### 1c. batch=4 探针实测（`qwen17_uplift_probe_b4`，Base Qwen3-1.7B × L4 async）
 - **实测数字**：2-step `rc=0`，wall `475.5s`；Step1 `131.8s`（gen `31.2s`, update_actor `92.2s`, weights `5.46s`）、Step2 `136.4s`（gen `44.8s`, update_actor `74.3s`, weights `5.27s`, save `11.78s`）；`actor_metrics` peak VRAM max `5.72 GiB`（生成阶段 nvidia-smi 总占用峰值 ~`14.9GB/22GB`），0 OOM/0 ERROR；`topk 76/76` 通过、`infra=0`、`version_span 0:67/1:9`、`trajectory_spans 1:67/2:9`；`adv_hook` 2 行 `gvpo_taca` 对齐、`zero_var_groups=4`（每组 8 条），`with_signal=3/2`、`hard_turn_count=24/16`、`adv_nonzero_frac=0.691/0.478`；AWM `explicit_concurrent=104, fallback=0`，退出后 `active_sessions=28`（TTL=600s 回收）。
 - **拍板**：batch=4 相比 batch=2 使每步组数 `2→4`（20 步 80 组 vs 40 组），代价约 `+34s/step`（`101→134s`），L4 显存/时间预算可承受；跳过 batch=8（预计 ~2× 时间/显存，且 A–D+F+E 已占约 5–6h，约 12h runtime 无足够余量）。20-step 单臂预计 ~47–50min（含启动/保存）。
+- **Tier 1 Arm A 实测（20 step，`qwen17_ablation_A_default`）**：实际 wall `3876.5s`（含 4 次启动/保存，`timing_s/step` mean `183.4s`，后段部分步骤 gen 长尾至 `111.7s` 导致单步最高 `259s`）；0 ERROR/0 OOM，`sync_ok(10,20,final)`；AWM 退出后 `active_sessions=25`（TTL 600s 自动回收探针遗留 30 个会话，`reaped_sessions=30`）。后续臂按实测约 60min/20-step 臂估算（非 47min），需动态评估 Tier 2 时间窗。
 
 ### 2. 训练/评测共享轨迹容器对齐与诚实 `+1 token/turn` 偏差（`d93cd33`, `DEC-018`）
 - **根因**：早期 `eval_base_awm_unseen.py` 仅累计 assistant completion tokens，而训练 `awm_agent_loop.py` 的 `max_response_length` 是 `assistant + tool observation` 共享容器。
