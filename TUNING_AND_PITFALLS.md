@@ -98,6 +98,8 @@
 - **拍板**：batch=4 相比 batch=2 使每步组数 `2→4`（20 步 80 组 vs 40 组），代价约 `+34s/step`（`101→134s`），L4 显存/时间预算可承受；跳过 batch=8（预计 ~2× 时间/显存，且 A–D+F+E 已占约 5–6h，约 12h runtime 无足够余量）。20-step 单臂预计 ~47–50min（含启动/保存）。
 - **Tier 1 Arm A 实测（20 step，`qwen17_ablation_A_default`）**：实际 wall `3876.5s`（含 4 次启动/保存，`timing_s/step` mean `183.4s`，后段部分步骤 gen 长尾至 `111.7s` 导致单步最高 `259s`）；0 ERROR/0 OOM，`sync_ok(10,20,final)`；AWM 退出后 `active_sessions=25`（TTL 600s 自动回收探针遗留 30 个会话，`reaped_sessions=30`）。后续臂按实测约 60min/20-step 臂估算（非 47min），需动态评估 Tier 2 时间窗。
 
+- **Tier 1 Arm B 对照（`group_centered`, 20 step）**：`kept_groups=8/80`（零方差组被 group_centered 自身丢弃），`adv_nonzero>0=0/20`、严格零优势 `20/20`、`grad_norm` median `0.0008`；Arm A 则 `kept=80/80`、`zero_var_groups=75`（54 含 hard 信号）、`adv_nonzero>0=20/20`、`grad_norm` median `0.0135`。两臂同 batch=4/20-step/同池/同 seed，其他稳定性指标（topk 666/666 vs 653/653、0 infra、fallback=false、ESS≈0.9987）一致。
+
 ### 2. 训练/评测共享轨迹容器对齐与诚实 `+1 token/turn` 偏差（`d93cd33`, `DEC-018`）
 - **根因**：早期 `eval_base_awm_unseen.py` 仅累计 assistant completion tokens，而训练 `awm_agent_loop.py` 的 `max_response_length` 是 `assistant + tool observation` 共享容器。
 - **修复与实测诚实边界**：评测改为共享容器（越界按 `observation_over_budget` 回滚并拆出 `assistant_budget_exhausted` / `observation_over_budget` / `max_turns_reached` / `protocol_error` 四类统计）。用真实 `Qwen3-4B-Instruct-2507` tokenizer 逐轮对比训练 `ContinuousTokenBuilder` 与评测重渲染计数：初始 prompt 精确相等（`261 == 261`），此后每工具轮评测因 `<tool_call>` JSON `sort_keys=True` 重渲染边界分词比训练**偏严 `+1 token/turn`**（2–20 轮累计偏严 +2～+20 tokens）。属工程同口径但非 bit-exact，文档诚实保留该边界。
