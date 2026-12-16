@@ -113,6 +113,7 @@ MyDrive/AsyncMCP-RL/
 │   ├── gpu_async_2step_fsdp2/               # 1×L4 全量 4B colocate_async 2-step（manifest.json SHA b66057da...）
 │   ├── pilot_20step_n8_fsdp2/               # 1×L4 Stage 2 20-step n=8 Pilot（pilot_summary.json SHA 20954d1c...）
 │   ├── base_awm_unseen_20t/                 # A100 Base AWM-Unseen-250 过渡 8192/16384 口径（Avg@4=18.20%，summary.json SHA de9a9d10...）
+│   ├── base_awm_unseen_20t_16k/             # A100-80GB Base AWM-Unseen-250 锁定 16384/24576 配对基线（Avg@4=17.40%，summary.json SHA d72e5571...）
 │   └── a100_probe_16k_nooffload/            # A100 40GB 16384/24576 + offload_policy=false 2-step 实证（manifest.json SHA c52a4dcc...）
 ├── audit_logs/                        # 历史 BFCL / vLLM 审计日志
 ├── repos/                             # OpenEnv.tar.gz、verl_src.tar.gz（历史快照；新流程优先 GitHub）
@@ -126,7 +127,8 @@ MyDrive/AsyncMCP-RL/
 | **Step 0 探针 (P1–P4)** | `runs/step0_probe/summary.json` (`2e59147fc5be0b7bc9bbcb443b0e795983bbe06fe8f312912d63eb065998a9d5`) | 真实 `OpenEnv@be4c714` + `Qwen3-4B-Instruct-2507` tokenizer 全通 |
 | **GPU Sync 1-step & Async 2-step** | `runs/gpu_sync_1step_fsdp2/manifest.json` (`79872bef...`)；`runs/gpu_async_2step_fsdp2/manifest.json` (`b66057da...`) | `1×L4` 全量 4B FSDP2 `bf16 + offload_policy=true` 闭环零 OOM |
 | **Stage 2 20-step `n=8` Pilot** | `runs/pilot_20step_n8_fsdp2/pilot_summary.json` (`20954d1cbf7a50052d5bdd800138ab2954683dd4f49ab1c5eac7a5c32960bba8`) | `1×L4` 40 组 / 326 轨迹，GVPO-TACA 有效组 `4.5×`，GiGPO 锚点率 `0.0%` 归档 |
-| **A100 Base AWM-Unseen (过渡 8192)** | `runs/base_awm_unseen_20t/summary.json` (`de9a9d10aaa1dfae0c2693eb5a455988a8c153da06491af066d017d8d06c0158`)；`manifest.json` (`463824e706ff616ba664fff6ff64a58e24adb8ff09945b86d344c06e3cf70527`) | `Avg@4=18.20%` `[13.91%, 22.61%]`（`435s`，Option A `protocol_error=17.6%`，`max_turns=20`）；锁定 `16384/24576` 后需补跑最终配对基线 |
+| **A100-80GB Base AWM-Unseen (锁定 16384/24576)** | `runs/base_awm_unseen_20t_16k/summary.json` (`d72e55713a6f471d4b471f31703e117ded82e1018a8e6b3e332a8da42ec75613`)；`manifest.json` (`127fc9d860f8474e0dbc95fb852a303ed2fbb4791773da85cd37dcfdbb50c7bc`) | **`Avg@4=17.40%` `[13.13%, 21.81%]`**（`406.8s`，`concurrency=48`，`infra=0`，`dev_shm_leak=0`，`assistant/obs_trunc=0`）；正式配对基线 |
+| **A100 Base AWM-Unseen (过渡 8192)** | `runs/base_awm_unseen_20t/summary.json` (`de9a9d10aaa1dfae0c2693eb5a455988a8c153da06491af066d017d8d06c0158`)；`manifest.json` (`463824e706ff616ba664fff6ff64a58e24adb8ff09945b86d344c06e3cf70527`) | `Avg@4=18.20%` `[13.91%, 22.61%]`（`435s`，Option A `protocol_error=17.6%`，`max_turns=20`）；历史过渡归档 |
 | **A100 40GB `16384/24576` 2-step 实证** | `runs/a100_probe_16k_nooffload/manifest.json` (`c52a4dcc55ae1063c873028cdab6fbb4488c2b135eeb5ceaa45e27146a6251d9`)；`verl_run.log` (`1e729bb4583a04f58c04ae80b0a18ff6c245c225d45f259180f0d519457783db`) | `fsdp2 bf16 offload_policy=false` 零 OOM，稳态 `51.2s/step`，峰值 VRAM `15.87/16.73 GB`（`<42%`），`sc_support_aligned=1.0` |
 
 ### Colab：挂载、下载、上传

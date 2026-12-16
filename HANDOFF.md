@@ -52,10 +52,14 @@
     - 证据 SHA256：`manifest.json` `c52a4dcc55ae1063c873028cdab6fbb4488c2b135eeb5ceaa45e27146a6251d9`、`verl_run.log` `1e729bb4583a04f58c04ae80b0a18ff6c245c225d45f259180f0d519457783db`、`adv_hook.jsonl` `1e08275944871eac5627922f1f7d758b80125c9fd75f5f65f1b4959efd759736`、`actor_metrics.jsonl` `916d48e594fccab14e582748345b22240d895619a7c11162c9dfa26d787df266`、`trajectories.jsonl` `bda9bf826ea5a42a1471948b879260a717ae447744755c9a7d676583371f360f`。
     - 配置：全量 `Qwen3-4B-Instruct-2507` + `lora.merge=true`，`colocate_async`, `watermark_batches=1`, `strategy=fsdp2 + fsdp_config.strategy=fsdp2 + model_dtype=bf16 + offload_policy=false + gpu_memory_utilization=0.55`, **`max_prompt_length=8192, max_response_length=16384, max_model_len=24576, ppo_max_token_len_per_gpu=24576, max_assistant_turns=20`**, `batch_size=4, mini_batch=4, rollout.n=4, steps=2`。
     - 实测结果：`rc=0`、**零 OOM**；Step 1（含首次 TileLang JIT）`139.23s`（`gen=22.39s, update_actor=102.43s, update_weights=13.90s`），峰值 VRAM `15.52 GB alloc / 16.63 GB reserved`；**Step 2（稳态）`51.22s/step`**（较 L4 的 `156.9s` 提速 **3.1×**，`gen=10.45s, update_actor=27.61s` 提速 **4.1×**, `update_weights=12.96s`），峰值 VRAM 仅 **`15.87 GB alloc / 16.73 GB reserved`**（`<42%` of 40 GB，留有 ~23 GiB 富余）、CPU RAM `28.75 / 83 GiB`、`sc_support_aligned=1.0`、`rollout_is_eff_sample_size=0.99847`。→ **正式锁定 `16384/24576` 为默认训练与评测预算，A100 40GB 永久关闭 `offload_policy`**。
-  - **Base `AWM-Unseen-250`（`runs/base_awm_unseen_20t`，`d93cd33` `8192/16384` 过渡口径，待用锁定 `16384/24576` 重跑一次配对基线）**：
+  - **锁定口径 Base `AWM-Unseen-250`（`runs/base_awm_unseen_20t_16k`，`16384/24576` 最终配对基线，A100-SXM4-80GB 实证，已备份 Drive）**：
+    - 证据 SHA256：`summary.json` `d72e55713a6f471d4b471f31703e117ded82e1018a8e6b3e332a8da42ec75613`、`manifest.json` `127fc9d860f8474e0dbc95fb852a303ed2fbb4791773da85cd37dcfdbb50c7bc`、`per_env.json` `b7a82a396f7ea2b2302ee123dffca7202b413082a7f79dab1214c20d507f8dc4`、`per_task.json` `ea1d8cd1ea0a5ecf66bbff46c2135ef5ea842134f8e0f6c319f0ff20f8444e3e`、`per_seed.jsonl` `95b67e63f9fb1b749afe25977c287fd29d15b7c30f963b21b1d6651b7cc0bfab`、`trajectories.jsonl` `19f343168959d553da0027688f28dd42867526dbf202db58b26376fa6cb6f486`。
+    - 独立 vLLM（`--max-model-len 24576 --gpu-memory-utilization 0.90 --dtype bfloat16 --enable-prefix-caching`，`concurrency=48`）1,000 轨迹总耗时仅 **`406.8s`（6.78 分钟，prefix cache 命中 `94.9%`，KV cache 峰值仅 `16.4%`）**，`n_infra_errors=0`，`dev_shm_leak=0`。
+    - 得分：**`Avg@4 = 17.40%`**（`strict == valid_only == 0.174`，env-equal `17.34%`，95% 80-env cluster ratio bootstrap CI **`[13.13%, 21.81%]`**；per-seed `16.4% / 17.6% / 16.8% / 18.8%`）；`K=4` 任务分布：`0/4: 193 (77.2%)`、`1..3/4 (mixed): 25 (10.0%)`、`4/4: 32 (12.8%)`。
+    - 截断拆分（`shared_assistant_plus_observation`）：`assistant_budget_exhausted=0`、`observation_over_budget=0`、`max_turns_reached=1/1000 (0.1%)`、`protocol_error=179/1000 (17.9%)`；174 条成功轨迹 `response_tokens` p90 `2186` / p95 `2897` / max `4245`，turns p90 `8` / p95 `10` / max `19`。后续所有训练臂统一以此目录作为 `--paired-baseline-dir`。
+  - **过渡口径 Base `AWM-Unseen-250`（`runs/base_awm_unseen_20t`，`d93cd33` `8192/16384` 历史归档）**：
     - 证据 SHA256：`summary.json` `de9a9d10aaa1dfae0c2693eb5a455988a8c153da06491af066d017d8d06c0158`、`manifest.json` `463824e706ff616ba664fff6ff64a58e24adb8ff09945b86d344c06e3cf70527`。
-    - 独立 vLLM（`max_model_len=16384, gpu_memory_utilization=0.88, concurrency=32`）1,000 轨迹总耗时仅 **`435.0s`（7.25 分钟，prefix cache 命中率 `94.9%`，KV cache 峰值仅 `9.2%`）**，`dev_shm_leak=0`。
-    - 得分：`Avg@4 = 18.20%`（95% CI `[13.91%, 22.61%]`，`n_infra_errors=1/1000`）；在 M7b/M10 Option A 严格协议检查下，`protocol_error_count=176 (17.6%)`（解释了与历史 6-turn 旧脚本 `21.60%` 的差异）。截断拆分：`assistant_budget_exhausted=0`、`observation_over_budget=0`、`max_turns_reached=2/1000 (0.2%)`；182 条成功轨迹 response tokens p90 `2203` / p95 `2910` / max `6467`、turns p90 `8` / p95 `11` / **max `20`**（证实 `max_turns=20` 真实挽救长程成功任务）。
+    - 独立 vLLM（`max_model_len=16384, gpu_memory_utilization=0.88, concurrency=32`）`435.0s`，`Avg@4 = 18.20%` `[13.91%, 22.61%]`（`n_infra_errors=1/1000`, `protocol_error=17.6%`, `assistant/obs_trunc=0`）；已被上方锁定 `16384/24576` 基线取代。
   - **真实 Qwen3 tokenizer 评测/训练计数偏差实测（诚实口径）**：对比 `verl.utils.tokenizer.continuous_token.ContinuousTokenBuilder` 与 `eval_base_awm_unseen.py`（rendered prompt delta + `completion_tokens`）：`INIT` 精确一致（`261 == 261`），此后每工具轮 eval 计数比训练多 **`+1 token/turn`**（2–20 轮累计偏严 +2～+20 tokens，源于重渲染 `<tool_call>` JSON `sort_keys=True` 边界分词差异），因此评测容器与训练容器**工程同口径但非 bit-exact**（评测略偏严，文档不夸大为 strict aligned）。
 - **Colab 启动依赖踩坑记录（已全部固化进 `scripts/bootstrap_repro_env.py`，避免新环境再犯）**：
   1. `gate5b-openenv` 缺 `openai` / `websockets`（`OpenEnv@be4c714` `--no-deps` 安装漏拉 `llm_client` 依赖）→ 已固化至 `render_install_commands()`；
@@ -69,7 +73,6 @@
   - **AWM-Unseen-250（Base W0，`Avg@4`，1,000 轨迹，`n_infra_errors=0`, `dev_shm_leak=0`）**：`awm_runs/base_avg4/summary.json`（SHA256 `e8edda215d878f36b2ec89a3de05462b97f7a59a696c18155ad28871ab4a0e8b`）、`manifest.json`（SHA256 `f71ccbb9278fd30dde874d83a7b60f3fb6f89b2fda1361fe12f9953652d53226`）。Task-weighted `Avg@4 = 21.60%`（95% cluster-ratio bootstrap CI `[16.21%, 27.35%]`，每种子 `21.6% / 20.0% / 21.6% / 23.2%`）。**口径注记**：该历史基线使用 `max_turns=6` 与旧版 `eval_base_awm_unseen.py`（SHA `a6d69a4d...`）；按 `PROTOCOL.md` 公平对比硬底线与 `DEC-018`，正式横向对比 `max_turns=20` 新脚本时需在 A100 上用当前脚本补跑一次 `max_turns=20` Base（约 10–15 分钟）以做严格配对 bootstrap。
 
 ### 1.3 尚未验证（禁止提前宣称）
-- 最终锁定 `16384/24576` 口径下的 Base `AWM-Unseen-250` 复测（独立 vLLM `--max-model-len 24576`，A100 约 7 分钟，用于与后续各训练臂做严格配对 bootstrap）；
 - 完整 `pool_prod_2000` 真实 rollout screening 构建（`16384/24576` 新口径）；
 - Arm 0 SFT 实际训练（`max_seq_len=24576`）与 merged checkpoint（`lora_alpha==32`）验证；
 - 80-step 正式 RL 训练与核心消融（`gvpo_taca` vs `group_centered`、`turn_metric`、`b_max=0.20`、`Arm 1/2a/2b/0-RL`）及配对 `AWM-Unseen-250` / `BFCL` / $\tau^2$-bench 对比；
@@ -93,9 +96,8 @@
 ### 阶段 3：Colab `A100-SXM4-40GB` 高效执行清单（按顺序连续推进）
 > **运行纪律**：启动任意训练或评测后，**严禁提前长休眠**——必须实时盯到 vLLM / FSDP2 完整拉起且观测到真实数据流动（`AWM_HEALTH` reset 增长、轨迹产出、GPU 利用率上升）后，才允许进入低频巡检；每步产物完成后立即 `rsync` 回 Drive。
 
-1. **同步代码 + 锁定口径 Base `AWM-Unseen-250` 复测（~7 分钟）**：
-   - 在 Colab 执行 `git -C /content/AsyncMCP-RL-v2 fetch origin main && git -C /content/AsyncMCP-RL-v2 reset --hard origin/main`；
-   - 启动独立 vLLM（`--max-model-len 24576 --gpu-memory-utilization 0.88 --dtype bfloat16 --enable-prefix-caching`），以 `--concurrency 32` 跑 `eval_base_awm_unseen.py --config configs/eval/awm_unseen.yaml`（`16384/24576` 最终口径）产出 `runs/base_awm_unseen_20t_16k` 并备份 Drive（BFCL Base 直接复用 Drive Run 1 `66.55%`）。
+1. **同步代码 + 锁定口径 Base `AWM-Unseen-250` 复测（已完成 ✅，406.8s）**：
+   - 已在 Colab `A100-SXM4-80GB` 同步 `11d7147` 并以独立 vLLM（`--max-model-len 24576 --gpu-memory-utilization 0.90 --dtype bfloat16 --enable-prefix-caching`）+ `--concurrency 48` 完成 `runs/base_awm_unseen_20t_16k`（`Avg@4=17.40%` `[13.13%, 21.81%]`，`infra=0`，`dev_shm_leak=0`，已备份 Drive；BFCL Base 直接复用 Drive Run 1 `66.55%`）。
 2. **高并发 Screening 构建 `pool_prod_2000.jsonl` + 提取 Arm 0 SFT 轨迹（复用同一独立 vLLM，推高 `--concurrency 48`）**：
    - 因 A100 40GB 在 `concurrency=32` 下 KV cache 仅占 `9.2%`、prefix cache 命中 `94.9%`，可在 12 CPU / 83 GiB RAM 上将 screening 并发推至 **`48`**（监控 `awm_env_server` RAM `~810 MiB + 93 MiB × active` ≈ `5.3 GiB` 极安全）；
    - 按 `build_prod_pool_2000.py` + `merge_pool_outcomes.py` 跑真实 `OpenEnv@be4c714` screening（`K=4`, `max_turns=20`, `16384/24576`），过滤 `0/4` 与 `4/4` 导出零重叠 + 15–18% boundary 的 `runs/pool_prod_2000.jsonl` 并备份 Drive；
