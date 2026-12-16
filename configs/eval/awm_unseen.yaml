@@ -29,6 +29,9 @@ max_parallel_calls: 1
 max_response_tokens: 16384
 max_context: 24576
 concurrency: 24
+# Optional Qwen3 hybrid template kwargs, e.g. {enable_thinking: false} for
+# Qwen3-1.7B non-thinking validation runs.
+apply_chat_template_kwargs: {}
 # Only cluster_ratio_task_weighted is accepted by the evaluator; other
 # estimator values fail closed.  paired comparisons use the optional
 # --paired-baseline-dir CLI against a baseline per_env.json.

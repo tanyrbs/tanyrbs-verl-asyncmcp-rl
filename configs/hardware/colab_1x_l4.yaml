@@ -1,0 +1,38 @@
+# Colab single-GPU hardware overlay: 1x NVIDIA L4 (22 GiB).
+# For Qwen3-1.7B validation of the locked 16384/24576 trajectory budget:
+# FSDP2 + bf16 + CPU offload enabled (L4 22 GiB needs offload), vLLM util 0.65.
+# Default main path is colocate_async (single-GPU pool; verl v1 async trainer).
+# CLI overrides are recorded in runs/<run_id>/manifest.json.
+trainer:
+  n_gpus_per_node: 1
+  total_training_steps: 80
+  experiment_name: gate5b_colab_l4
+  default_local_dir: runs/gate5b_colab_l4/checkpoints
+  v1:
+    trainer_mode: colocate_async
+    colocate_async:
+      watermark_batches: 1
+    sampler:
+      max_off_policy_threshold: 14
+      max_off_policy_strategy: drop
+      sync_refill_failed_groups: true
+      poll_interval: 2.0
+
+actor_rollout_ref:
+  actor:
+    strategy: fsdp2
+    ppo_mini_batch_size: 4
+    optim:
+      total_training_steps: 80
+    fsdp_config:
+      strategy: fsdp2
+      fsdp_size: 1
+      model_dtype: bf16
+      offload_policy: true
+      param_offload: true
+      optimizer_offload: true
+  rollout:
+    gpu_memory_utilization: 0.65
+
+data:
+  train_batch_size: 4

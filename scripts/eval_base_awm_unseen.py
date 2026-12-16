@@ -108,6 +108,7 @@ DEFAULT_CONFIG = {
     "max_response_tokens": 16384,
     "max_context": 24576,
     "concurrency": 24,
+    "apply_chat_template_kwargs": {},
     "bootstrap": dict(DEFAULT_BOOTSTRAP),
 }
 CONFIG_FIELDS = tuple(DEFAULT_CONFIG.keys())
@@ -186,6 +187,16 @@ def _validate_bootstrap(value):
     return {"n_boot": n_boot, "seed": seed, "estimator": estimator}
 
 
+def _validate_chat_template_kwargs(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise EvalConfigError(
+            f"apply_chat_template_kwargs must be a mapping, got {type(value).__name__}"
+        )
+    return copy.deepcopy(value)
+
+
 def _validate_config(cfg):
     if not isinstance(cfg, dict):
         raise EvalConfigError(f"eval config must be a mapping, got {type(cfg).__name__}")
@@ -211,6 +222,9 @@ def _validate_config(cfg):
         ),
         "max_context": _require_int(cfg.get("max_context"), "max_context", 1),
         "concurrency": _require_int(cfg.get("concurrency"), "concurrency", 1),
+        "apply_chat_template_kwargs": _validate_chat_template_kwargs(
+            cfg.get("apply_chat_template_kwargs")
+        ),
         "bootstrap": _validate_bootstrap(cfg.get("bootstrap")),
     }
     return out
@@ -636,11 +650,13 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": str(obs.task)},
         ]
+        template_kwargs = dict(getattr(args, "apply_chat_template_kwargs", {}) or {})
         init_prompt = tok.apply_chat_template(
             canonicalize_qwen3_messages(messages),
             tools=schemas,
             tokenize=False,
             add_generation_prompt=True,
+            **template_kwargs,
         )
         init_prompt_tokens = len(tok.encode(init_prompt, add_special_tokens=False))
         rec["init_prompt_tokens"] = int(init_prompt_tokens)
@@ -652,7 +668,11 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
                 init_prompt
                 if turn_idx == 0
                 else tok.apply_chat_template(
-                    canonical_messages, tools=schemas, tokenize=False, add_generation_prompt=True
+                    canonical_messages,
+                    tools=schemas,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    **template_kwargs,
                 )
             )
             n_prompt = (
@@ -874,6 +894,7 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
                 tools=schemas,
                 tokenize=False,
                 add_generation_prompt=True,
+                **template_kwargs,
             )
             n_prompt_post = len(tok.encode(post_obs_prompt, add_special_tokens=False))
             post_obs_traj_tokens = max(0, int(n_prompt_post) - int(init_prompt_tokens))
@@ -1096,6 +1117,7 @@ def main():
         "max_context",
         "concurrency",
         "bootstrap",
+        "apply_chat_template_kwargs",
     ):
         setattr(args, key, resolved[key])
     args.csv = str(csv_path)
