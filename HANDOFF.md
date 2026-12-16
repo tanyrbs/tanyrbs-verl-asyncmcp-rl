@@ -73,9 +73,9 @@
   - **AWM-Unseen-250（Base W0，`Avg@4`，1,000 轨迹，`n_infra_errors=0`, `dev_shm_leak=0`）**：`awm_runs/base_avg4/summary.json`（SHA256 `e8edda215d878f36b2ec89a3de05462b97f7a59a696c18155ad28871ab4a0e8b`）、`manifest.json`（SHA256 `f71ccbb9278fd30dde874d83a7b60f3fb6f89b2fda1361fe12f9953652d53226`）。Task-weighted `Avg@4 = 21.60%`（95% cluster-ratio bootstrap CI `[16.21%, 27.35%]`，每种子 `21.6% / 20.0% / 21.6% / 23.2%`）。**口径注记**：该历史基线使用 `max_turns=6` 与旧版 `eval_base_awm_unseen.py`（SHA `a6d69a4d...`）；按 `PROTOCOL.md` 公平对比硬底线与 `DEC-018`，正式横向对比 `max_turns=20` 新脚本时需在 A100 上用当前脚本补跑一次 `max_turns=20` Base（约 10–15 分钟）以做严格配对 bootstrap。
 
 ### 1.3 尚未验证（禁止提前宣称）
-- 完整 `pool_prod_2000` 真实 rollout screening 构建（`16384/24576` 新口径）；
-- Arm 0 SFT 实际训练（`max_seq_len=24576`）与 merged checkpoint（`lora_alpha==32`）验证；
-- 80-step 正式 RL 训练与核心消融（`gvpo_taca` vs `group_centered`、`turn_metric`、`b_max=0.20`、`Arm 1/2a/2b/0-RL`）及配对 `AWM-Unseen-250` / `BFCL` / $\tau^2$-bench 对比；
+- `S1` Arm 0 SFT（655 条精选 Self-RFT，SHA `aff8df6e...`，训练进行中）与 `S2-Hybrid` 强教师 SFT（`DEC-024` 必做臂）的 `merged` checkpoint（`lora_alpha==32`）及配对 `AWM-Unseen-250` 净增益；
+- A100-80GB 专门 `2–3 step` `arm0_rl` `colocate_async` + `sync` 机制核验与 `batch=4/8/16` 吞吐探针；
+- 80-step 正式 RL 训练与核心消融（`gvpo_taca` vs `group_centered`、`turn_metric` vs `r_task`、`b_max=0.20`、`Arm 1/2a/2b/0-RL`）及配对 `AWM-Unseen-250` / `BFCL` / $\tau^2$-bench 对比；
 - `4×RTX 4090` 多卡吞吐实测。
 
 ---
@@ -92,20 +92,19 @@
   - **长程多轮预算与三分离原则（`DEC-018`，已实证锁定）**：① `max_assistant_turns=20` 是上限不是均值；② 训练 `data.max_response_length=16384`（`max_model_len=24576`）与评测 `max_response_tokens=16384`（`max_context=24576`）采用统一共享轨迹容器（`assistant + tool observation`，`manifest.json` 写明 `response_budget_scope=shared_assistant_plus_observation`，单轮 `max_tokens_per_turn=512`，实测 eval 计数比训练偏严 `+1 tok/turn`），按 `assistant_budget_exhausted`、`observation_over_budget`、`max_turns_reached` 与成功轨迹分位拆分统计，保持 `max_tool_response_length=1200` 字符与 `loss_scale_factor=512`；③ 下游 `BFCL v4` 与 $\tau^2$-bench 各自使用官方 step/context 预算，不混用。`arm0_sft.yaml` 同步 `max_seq_len=24576`。
   - 环境服务：维持单进程 `awm_env_server.py` + `--session-ttl-sec 600` + `SIGTERM`（`queue_wait_ms` p95 `0.021ms`，零 5xx），不做多进程分片。
   - 信用分配：**否决 GiGPO**（`nontrivial_anchor_rate=0.0%`），坚持 **GVPO-TACA** 主线（`0/8` 组恢复 `46.7%`，有效组 `4.5×`）。
-  - 数据池与组过滤：未筛选 Track A `0/8` 高达 `82.9%`，正式 80-step 必须先做 screening 构建 `pool_prod_2000` 并对比 `filter_groups.metric=turn_metric`。
+  - 数据池与组过滤：未筛选 Track A `0/8` 高达 `82.9%`，正式 80-step 使用经真实 screening 构建的高多样性主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`（SHA `b4a7bf62...`；另留存严格 mixed-only 对照池 `runs/pool_mixed_pure/pool_mixed_292.jsonl` SHA `b6ad357d...`），主对比采用方案 A（`filter_groups.enable=false`），消融采用方案 B（`turn_metric` vs `r_task`）。
 
 ### 阶段 3：Colab `A100-SXM4-40GB` 高效执行清单（按顺序连续推进）
 > **运行纪律**：启动任意训练或评测后，**严禁提前长休眠**——必须实时盯到 vLLM / FSDP2 完整拉起且观测到真实数据流动（`AWM_HEALTH` reset 增长、轨迹产出、GPU 利用率上升）后，才允许进入低频巡检；每步产物完成后立即 `rsync` 回 Drive。
 
 1. **同步代码 + 锁定口径 Base `AWM-Unseen-250` 复测（已完成 ✅，406.8s）**：
    - 已在 Colab `A100-SXM4-80GB` 同步 `11d7147` 并以独立 vLLM（`--max-model-len 24576 --gpu-memory-utilization 0.90 --dtype bfloat16 --enable-prefix-caching`）+ `--concurrency 48` 完成 `runs/base_awm_unseen_20t_16k`（`Avg@4=17.40%` `[13.13%, 21.81%]`，`infra=0`，`dev_shm_leak=0`，已备份 Drive；BFCL Base 直接复用 Drive Run 1 `66.55%`）。
-2. **高并发 Screening 构建 `pool_prod_2000.jsonl` + 提取 Arm 0 SFT 轨迹（复用同一独立 vLLM，推高 `--concurrency 48`）**：
-   - 因 A100 40GB 在 `concurrency=32` 下 KV cache 仅占 `9.2%`、prefix cache 命中 `94.9%`，可在 12 CPU / 83 GiB RAM 上将 screening 并发推至 **`48`**（监控 `awm_env_server` RAM `~810 MiB + 93 MiB × active` ≈ `5.3 GiB` 极安全）；
-   - 按 `build_prod_pool_2000.py` + `merge_pool_outcomes.py` 跑真实 `OpenEnv@be4c714` screening（`K=4`, `max_turns=20`, `16384/24576`），过滤 `0/4` 与 `4/4` 导出零重叠 + 15–18% boundary 的 `runs/pool_prod_2000.jsonl` 并备份 Drive；
-   - 同时将筛出的 Track-A verified 成功轨迹经 `export_arm0_messages.py` → `build_arm0_sft_dataset.py` 生成 `runs/arm0_sft/arm0_sft_train.jsonl`。
-3. **Arm 0 SFT 闭环（~15–25 分钟）**：
-   - 在 A100 40GB 上运行 `train_arm0_sft.py --config configs/arms/arm0_sft.yaml`（`max_seq_len=24576`, `bf16` + gradient checkpointing）产出 `runs/arm0_sft/model/merged`（核验 `gate5b_merge_meta.json` `lora_alpha==32`）；
-   - 备份 Drive 并用独立 vLLM（`24576`）测一次 `AWM-Unseen-250`（~7 分钟），确认 Arm 0 SFT 相对锁定 Base 的净增益。
+2. **高并发 Screening 构建 `pool_frontier_1200` + `pool_mixed_292` + 提取精选 `S1` SFT 数据集（已完成 ✅，5351.5s）**：
+   - 在 A100-80GB 上复用独立 vLLM（`util=0.90`）以 `concurrency=96, in_flight=48` 完成 3,000 候选（`12,000` 条 `OpenEnv@be4c714` 轨迹，`screening_run_manifest.json` SHA `89c744ad...`，`explicit_concurrent=11,716 / serialized_fallback=0 / reaped=0`）；
+   - 已产出并备份 Drive：**主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`**（SHA `b4a7bf62...`；`1,200` 题 / `721` env / `0% all_pass` / `16.5%` `66/66/66` boundary / `202` heavy）、**严格 mixed 对照池 `runs/pool_mixed_pure/pool_mixed_292.jsonl`**（SHA `b6ad357d...`；`292` 题，不替代主池），以及零 `dropped_5xx` 精选 `S1` SFT 数据集 **`runs/arm0_sft/arm0_sft_train.jsonl`**（`655` 条 = `354 mixed + 301 all_pass`，SHA `aff8df6e...`，`89` 条结构化错误恢复，`seq_tokens` max `10,024`）。
+3. **Arm 0 SFT 双轨：`S1`（Self-RFT）与 `S2-Hybrid`（强教师必做臂，`DEC-024`）**：
+   - **`S1`（进行中）**：在 A100-80GB 运行 `train_arm0_sft.py`（`bs=1×grad_accum=16`, `bf16`, `max_seq_len=24576`, `655/655` 零跳过）产出 `runs/arm0_sft/model/merged`（核验 `lora_alpha==32`），同步 Drive 并跑锁定 `16384/24576` 配对 `AWM-Unseen-250`（`runs/s1_sft_awm_unseen_20t_16k`）；永久保留 `runs/arm0_sft/`；
+   - **`S2-Hybrid`（必做）**：部署同家族开源教师 `Qwen/Qwen3-30B-A3B-Instruct-2507`（Apache-2.0，单卡 A100-80GB 复用），先在 `pool_frontier_1200` 的 Track A `all_fail (0/4)` 题上跑 `40` 题×`K=2` 诊断 pilot（`runs/s2_teacher_pilot/`），调优后扩至 `300–400` 题×`K=2`（`runs/s2_teacher_frontier/`），经同等 `arm0_sft.py` 严格校验与 `S1` 655 条组合成 `S2-Hybrid`（`runs/arm0_sft_s2/`），同超参训练合并、核验 `lora_alpha==32`、同步 Drive 并跑锁定口径配对 `AWM-Unseen-250`；最终选定唯一 `S*` 作为全部 RL 臂统一起点。
 4. **80-step 核心 RL 消融与主矩阵（最大化 A100-80GB 吞吐，`DEC-023`）**：
    - 先在 A100-80GB 上跑专门 `2–3 step` `arm0_rl` `colocate_async` + `sync` 对照（核验 `version_span` / `trajectory_spans` / `staleness` / `topk_check` / `sc_support_aligned` / `fallback=false` / `d_kl` / `rollout_is_eff_sample_size` / `adv_hook` 对齐 / 零泄漏）与 `batch_size=4/8/16, rollout.n=8, offload_policy=false, watermark_batches=1.25–1.5` 2-step 吞吐探针，选最稳最快配置全臂统一锁入；每 10 步存 checkpoint（`save_freq=10`）并同步 Drive；
    - **第一优先级（方案 A 核心算法证明，在 `runs/pool_frontier_1200/pool_frontier_1200.jsonl` 上设 `filter_groups.enable=false`）**：`Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，同步监控 `66.5% all_fail` 带来的 `zero_var_groups` / `zero_var_groups_with_signal` / `adv/net_group_adv_mass` / `hard_turn` 比例；

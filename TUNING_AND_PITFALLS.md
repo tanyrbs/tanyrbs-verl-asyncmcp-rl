@@ -115,7 +115,7 @@
      - 产出诚实命名的严格 `mixed-only` 对照/辅助池 **`runs/pool_mixed_pure/pool_mixed_292.jsonl`**（SHA256 `b6ad357d...`，`292` 题 = `244` normal + `48` boundary `16/16/16`，`16.44%`，`bucket_heavy=55`，不替代主池）；
      - 产出预登记正式 80-step RL 主池 **`runs/pool_frontier_1200/pool_frontier_1200.jsonl`**（SHA256 `b4a7bf62...`，`1,200` 题 = `1,002` normal + `198` boundary 精确 `66/66/66` (`16.5%`)，`0% all_pass`、`0% dropped_5xx`、`402` mixed (`33.5%`) + `798` frontier (`66.5%`)，覆盖 **`721` 个独立环境**、`bucket_heavy=202 (16.83%)`），并完整留存 3,000 候选全量 `all_candidate_outcomes.jsonl` 与 `MANIFEST.sha256`（`screening_run_manifest.json` SHA256 `89c744ad...`）。
   2. **解开 GVPO-TACA 与 `filter_groups` 冲突（`DEC-023`）**：参考 DAPO Dynamic Sampling（arXiv:2503.14476）与 Online Difficulty Filtering（EACL 2026），若主对比同时开启 `filter_groups.enable=true, metric=r_task`，`0/8` 全失败组会在进 `compute_advantage` 前被整组丢弃，导致 GVPO-TACA 在零方差组的 `hard` 轮恢复机制完全没有触发机会。因此明确分层：
-     - **第一优先级主对比（方案 A，旗舰立意）**：在 `pool_frontier_1280` 上设 **`algorithm.filter_groups.enable=false`** 对比 `Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，同时保留完整 `0/8` 零方差组恢复与 mixed 组内轮级重加权，且两臂无补采开销、wall-clock 公平；
+     - **第一优先级主对比（方案 A，旗舰立意）**：在 **`pool_frontier_1200`** 上设 **`algorithm.filter_groups.enable=false`** 对比 `Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，同时保留完整 `0/8` 零方差组恢复与 mixed 组内轮级重加权，且两臂无补采开销、wall-clock 公平；
      - **第二优先级消融（方案 B，DAPO 对齐）**：显式对照 `filter_groups.enable=true, metric=turn_metric`（保留含 hard 信号的 `0/8` 组、过滤纯死组与饱和 `8/8` 组）与 `metric=r_task`（纯 DAPO 终局过滤，TACA 仅作用于 mixed 组内重加权）；每步记录 `all_pass` / `0-pass` 组占比监控静态池老化（若 `all_pass` 迅速飙升则参考 SWE 长程 RL arXiv:2508.03501 在阶段间用新模型刷新难度分层）。
   3. **Arm 0 SFT 过程质量与每题去主导精选（`DEC-022`）**：参考 WebSailor RFT（arXiv:2507.02592）、TopoCurate（arXiv:2603.01714）、TQS（EMNLP 2026 Findings）与 WebSTAR（ACL 2026），实测原始 verified 成功轨迹约 70–75% 被简单 `4/4` 全对任务主导。在不引入 LLM judge 且不放松严格 verifier/schema/声明工具/零 unseen 检查的前提下，已在 `src/gate5b/arm0_sft.py` 与 `scripts/build_arm0_sft_dataset.py` 落地：
      - 关联 screening `outcomes.jsonl` 限制 **`all_pass (4/4)` 每题最多 `1` 条、`mixed (1..3/4)` 每题最多 `2` 条**；
@@ -130,10 +130,10 @@
   - `1×L4` Step 0（P1–P4）、Sync 1-step、Async 2-step、20-step Pilot；
   - `A100-40GB` `16384/24576 + offload_policy=false` 2-step 探针（`runs/a100_probe_16k_nooffload`）；
   - `A100-80GB` 锁定口径 Base `AWM-Unseen-250`（`runs/base_awm_unseen_20t_16k`，`Avg@4=17.40% [13.13%, 21.81%]`，`infra=0`，`dev_shm_leak=0`）及其 `protocol_error` 全量分解；
-  - `A100-80GB` 3,000 候选 `K=4` Screening 进行中（已完成 `4,000/12,000` 轨迹，`arm0_ok=567`，中间报告与增量快照已 `rsync` 至 Drive）。
+  - `A100-80GB` 3,000 候选 `12,000` 条真实 OpenEnv Screening 全部完结（`screening_run_manifest.json` SHA `89c744ad...`），已产出并备份 Drive：**主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl`**（SHA `b4a7bf62...`）、**严格 mixed 对照池 `runs/pool_mixed_pure/pool_mixed_292.jsonl`**（SHA `b6ad357d...`）及零 `dropped_5xx` 精选 `S1` SFT 数据集 **`runs/arm0_sft/arm0_sft_train.jsonl`**（`655` 条 = `354 mixed + 301 all_pass`，SHA `aff8df6e...`，`outcomes_sha256` `fef38e52...`）；`S1` SFT 训练进行中。
 - **尚未验证（后续阶段逐项实测并补充至本文档）**：
-  - 完整 12,000 条 screening 完结与 `pool_mixed_pure` / `pool_frontier_640` 最终 SHA256；
-  - Arm 0 SFT（`max_seq_len=24576`）实际训练、`lora_alpha==32` 合并校验与配对 `AWM-Unseen-250` 净增益；
-  - **`A100-80GB` 2-step 吞吐探针**（实测 `batch_size=4/8/16, rollout.n=8, watermark_batches=1.25–1.5, offload_policy=false` + 单卡异步 `version_span`/staleness 与 stale 轨迹上 RSC/TIS `sc_support_aligned`/`rollout_is_eff_sample_size` 实证）；
+  - `S1` SFT 训练完结、`lora_alpha==32` 合并校验与配对 `AWM-Unseen-250` 净增益；
+  - **`S2-Hybrid` 强教师 SFT（`DEC-024` 必做臂）**：`Qwen/Qwen3-30B-A3B-Instruct-2507` 40 题×K=2 pilot → 300–400 题×K=2 frontier 采集 → `S2-Hybrid` 训练合并与配对 `AWM-Unseen-250` 评测；
+  - **`A100-80GB` 2–3 step 异步/同步机制核验与 `batch=4/8/16` 吞吐探针**（实测 `version_span`/staleness 与 stale 轨迹上 RSC/TIS `sc_support_aligned`/`rollout_is_eff_sample_size`）；
   - 80-step 核心 RL 训练与消融（`gvpo_taca` vs `group_centered`、`turn_metric`、`b_max=0.20`、`Arm 1/2a/0-RL`）及配对 `AWM-Unseen-250` / `BFCL v4 Path B` / $\tau^2$-bench 最终结果；
   - `4×RTX 4090` 多卡扩展性实测。
