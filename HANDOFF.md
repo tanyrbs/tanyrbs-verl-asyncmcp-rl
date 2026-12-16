@@ -32,30 +32,10 @@
   - `Qwen/Qwen3-30B-A3B-Thinking-2507` 独立 vLLM（PID `159630`，`127.0.0.1:8000`，`--max-model-len 24576 --gpu-memory-utilization 0.92 --dtype bfloat16 --enable-prefix-caching --reasoning-parser deepseek_r1 --trust-remote-code`，日志 `/tmp/vllm_teacher_think_30b.log`）
 
 ### 接手后立即执行清单（按用户与独立监督窗口 `DEC-025` 拍板顺序）
-1. **第一步（立刻执行）：运行 `Qwen3-30B-A3B-Thinking-2507` 同 40 题 `K=2` 对照 Pilot**
-   - 独立采集脚本已落地并验证：`scripts/run_teacher_thinking_rollouts.py`（严禁污染 `run_screening_k4.py`；已实现 fail-closed `</think>` 严格剥离、绝不将 thinking 写入 `messages`/下一轮 history/送入 `parse_hermes_tool_calls`、真实 `Qwen3-4B-Instruct-2507` tokenizer 逐轮核验 visible assistant `<=512` 与共享容器 `<=16384/24576`、`finish_reason=="length"` 直接拒绝零截断）。
-   - 在 Colab 先 `git fetch origin main && git reset --hard origin/main`，核验 `http://127.0.0.1:18900/health` 与 `http://127.0.0.1:8000/v1/models` 均为 200 后，用后台 `subprocess.Popen` 启动：
-     ```bash
-     /root/.venvs/gate5b-openenv/bin/python scripts/run_teacher_thinking_rollouts.py \
-       --candidates runs/s2_teacher_pilot/candidates.jsonl \
-       --out-dir runs/s2_teacher_pilot_think \
-       --teacher-model-path /content/hf_models/Qwen3-30B-A3B-Thinking-2507 \
-       --student-tokenizer-path /content/hf_models/Qwen3-4B-Instruct-2507 \
-       --model Qwen/Qwen3-30B-A3B-Thinking-2507 \
-       --model-revision 144afc2f379b542fdd4e85a1fcd5e1f79112d95d \
-       --vllm-url http://127.0.0.1:8000 --env-url http://127.0.0.1:18900 \
-       --k-rollouts 2 --seed-base 2026 --concurrency 20 --in-flight-candidates 16 \
-       --temperature 0.6 --top-p 0.95 --top-k 20 \
-       --max-turns 20 --teacher-max-tokens 2048 --visible-max-tokens 512 \
-       --visible-max-response-tokens 16384 --max-context 24576
-     ```
-   - 实时盯住 `AWM_HEALTH` reset 增长、GPU 100%、KV cache/Waiting 稳定；跑完后立刻对 `runs/s2_teacher_pilot_think/arm0_candidates.jsonl` 跑 `export_arm0_messages.py` + `build_arm0_sft_dataset.py`（`--max-per-task-all-fail 1 --max-dup-tool-calls 2 --exclude-dropped-5xx --tokenizer-path /content/hf_models/Qwen3-4B-Instruct-2507 --max-seq-len 24576`）并 `rsync` 到 Drive。
-   - **对照决策口径**（对比 `Instruct-2507` `4/40=10%` 题、`6/80=7.5%` 轨迹）：
-     - 若 `teacher_turn_length_truncated` 过高（如 >15–20%），可先升 `--teacher-max-tokens 4096` 复核（记录独立目录 `runs/s2_teacher_pilot_think_4k`）；
-     - 若同题解出率明显提升（约 ≥1.5–2× 即 `≥6–8/40`，rollout `≥~11%`，`export+arm0_sft` 合格率 `≥90–95%`，拒绝率可控、80 条耗时 ≤~10 分钟）→ 选 Thinking-2507 扩量 `runs/s2_teacher_frontier/candidates_all758.jsonl`（SHA `49f97b1b...`）前 `300–400` 题×`K=2`（或扫完 758 题），输出至独立目录 `runs/s2_teacher_frontier_think/`；
-     - 若仍不达标 → **第二步**立刻切 **`Qwen/Qwen3-32B`**（`enable_thinking=False` 非思考；BF16 ~61 GiB / 必要时固定版本 AWQ Int4，注意若磁盘不足先删本地不用的 `Qwen3-30B-A3B-Thinking-2507` 释放 57 GiB）在同 40 题 `K=2` 复测；可选并列测 `zai-org/GLM-4.7-Flash`（仅环境/parser 无阻塞时，否则果断跳过）；
-     - 若三者均无明显优势 → 停止继续追教师，直接用已有最干净教师前沿轨迹按 ~15–20% 配比与 `S1` 655 条组 **`S2-Hybrid`**。
-   - 完成后用 `orca orchestration reply --id msg_7b0a821cc427 --from orca_session_id:171fb206-699a-41ab-a261-c8a45d0d185b --body "..."` 把 pilot 参数、对比表、SHA 与决策发回独立监督窗口。
+1. **第一步：`Qwen3-30B-A3B-Thinking-2507` 同 40 题 `K=2` 对照 Pilot（`2048` & `4096` 均已完结验收，未达标 → 已按 `DEC-025` 切 `Qwen/Qwen3-32B`）**
+   - **`2048` 实测（`runs/s2_teacher_pilot_think`，Drive `245K`，manifest SHA `2265003d...`）**：`416.6s`，`tasks_solved=2/40 (5.0%)`、`rollouts_passed=2/80 (2.5%)`、`teacher_turn_length_truncated=51/80 (63.75%)`、`too_many_tool_calls=2/80`、`n_infra=0`、`export+arm0_sft=2/2`；
+   - **`4096` 复核（`runs/s2_teacher_pilot_think_4k`，Drive `414K`，manifest SHA `302bf826...`、`rollouts` `f0fadf5d...`、`arm0_candidates` `c5c78a80...`）**：`802.3s`，`teacher_turn_length_truncated` 降至 `7/80 (8.75%)`（`reasoning` p50 `958`/p90 `2509`/p95 `3019`），但同题解出仅 **`4/40 (10.0%)`**、rollout **`4/80 (5.0%)`**（低于 `Instruct-2507` 的 `6/80=7.5%` 且耗时 7×），`too_many_tool_calls=6/80`、`n_infra=0`、`export+arm0_sft=4/4 (100%, zero_unseen=true, dup_tool_calls=0.0, max_seq=9078)`、`AWM_HEALTH explicit_concurrent=160, fallback=0, reaped=0`、`/dev/shm` `4.0K/83G`。
+   - **当前动作（`DEC-025` 第二步）**：已释放 `Thinking-2507` 权重（`/` 空余 `131 GiB`），正在 Colab 下载 **`Qwen/Qwen3-32B`**（BF16，非思考 `--disable-thinking`）并在同 40 题 `K=2` 复测（输出 `runs/s2_teacher_pilot_32b/`）。若显著优于 `Instruct-2507`（≥6–8/40）则扩量；否则直接用已有最干净教师前沿轨迹（如 Drive `s2_teacher_frontier_instruct_partial` `122/986=12.4%` 或补完）组 **`S2-Hybrid`**。
 2. **第二步：`S2-Hybrid` 训练（`runs/arm0_sft_s2/`）+ 锁定配对 `AWM-Unseen-250` + 选定 `S*`**
    - 合并 `S1` 原始 exported 轨迹 + 胜出教师前沿 exported 轨迹，统一走 `build_arm0_sft_dataset.py`（`--outcomes-jsonl runs/pool_screening_rollouts/outcomes.jsonl --max-per-task-all-pass 1 --max-per-task-mixed 2 --max-per-task-all-fail 1 --max-dup-tool-calls 2 --exclude-dropped-5xx --tokenizer-path /content/hf_models/Qwen3-4B-Instruct-2507 --max-seq-len 24576`）；
    - 同 `S1` 超参训练 `scripts/train_arm0_sft.py`（`bs=1×grad_accum=16, bf16, LoRA r=32/alpha=32, lr=1e-5, 1.2 epochs, seed=2026, max_seq_len=24576`，注意在汇报 `S2−S1` 时注明 `1.2 epochs` 下 S2 实际优化步数多 ~15–20%），核验 `lora_alpha==32` 并跑锁定 `16384/24576` 配对 `AWM-Unseen-250`（`--paired-baseline-dir runs/base_awm_unseen_20t_16k`），对比 `Base (17.40%) → S1 (19.20%) → S2-Hybrid` 后锁定唯一 **`S*`**。

@@ -172,11 +172,16 @@ async def run_one_rollout(
             ]
 
             def _render(msgs: list[dict[str, Any]], tls: list[dict[str, Any]]) -> str:
+                kwargs: dict[str, Any] = {
+                    "tools": tls,
+                    "tokenize": False,
+                    "add_generation_prompt": True,
+                }
+                if getattr(args, "disable_thinking", False):
+                    kwargs["enable_thinking"] = False
                 return tok.apply_chat_template(
                     canonicalize_qwen3_messages(msgs),
-                    tools=tls,
-                    tokenize=False,
-                    add_generation_prompt=True,
+                    **kwargs,
                 )
 
             init_prompt = _render(messages, tools)
@@ -420,6 +425,7 @@ async def main_async(args: argparse.Namespace) -> None:
         "response_budget_includes_obs": True,
         "response_budget_scope": "shared_assistant_plus_observation",
         "protocol_error_policy": "option_a_normal_fail_not_infra",
+        "disable_thinking": bool(getattr(args, "disable_thinking", False)),
     }
     (out_dir / "screening_run_manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -514,6 +520,7 @@ def main() -> int:
     ap.add_argument("--k-rollouts", type=int, default=4, help="Rollouts per candidate (default 4; e.g. 2 for S2 teacher collection)")
     ap.add_argument("--seed-base", type=int, default=2026)
     ap.add_argument("--skip-interleave", action="store_true", help="Preserve candidate order from JSONL without normal/boundary interleaving")
+    ap.add_argument("--disable-thinking", action="store_true", help="Pass enable_thinking=False to apply_chat_template (e.g. for Qwen/Qwen3-32B non-thinking mode)")
     ap.add_argument("--vllm-url", default="http://127.0.0.1:8000")
     ap.add_argument("--env-url", default="http://127.0.0.1:18900")
     ap.add_argument("--concurrency", type=int, default=96)
