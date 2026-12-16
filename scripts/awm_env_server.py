@@ -29,9 +29,11 @@ import inspect
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -373,7 +375,14 @@ def _explicit_session_dir(env: Any) -> Path | None:
 
 
 class AWMServerState:
-    def __init__(self, *, openenv_dir: Path, awm_data_dir: Path, shm_root: Path) -> None:
+    def __init__(
+        self,
+        *,
+        openenv_dir: Path,
+        awm_data_dir: Path,
+        shm_root: Path,
+        session_ttl_sec: float = 600.0,
+    ) -> None:
         for extra in (openenv_dir / "envs", openenv_dir / "src", openenv_dir):
             if extra.is_dir() and str(extra) not in sys.path:
                 sys.path.insert(0, str(extra))
@@ -402,7 +411,68 @@ class AWMServerState:
             "serialized_fallback": 0,
         }
         self.pending_resets = 0
+        self.session_ttl_sec = max(0.0, float(session_ttl_sec))
+        self.reaped_sessions = 0
+        self._reaper_stop = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
         self.error_classifier_version = ERROR_CLASSIFIER_VERSION
+
+    def _touch(self, session: dict[str, Any]) -> None:
+        session["last_activity"] = time.time()
+
+    def reap_expired_sessions(self, *, now: float | None = None) -> int:
+        """Close idle sessions past ``session_ttl_sec`` without blocking active requests."""
+        if self.session_ttl_sec <= 0.0:
+            return 0
+        cutoff = (time.time() if now is None else float(now)) - self.session_ttl_sec
+        with self.lock:
+            snapshot = list(self.sessions.items())
+        reaped = 0
+        for sid, session in snapshot:
+            lock = session.get("lock")
+            if lock is None:
+                continue
+            if not lock.acquire(blocking=False):
+                continue
+            try:
+                if session.get("closed") or session.get("kept"):
+                    continue
+                last_ts = float(
+                    session.get("last_activity", session.get("created_at", 0.0))
+                )
+                if last_ts > cutoff:
+                    continue
+                self._cleanup_session_locked(session, sid)
+                reaped += 1
+            finally:
+                lock.release()
+        if reaped:
+            with self.lock:
+                self.reaped_sessions += reaped
+        return reaped
+
+    def start_reaper(self, *, interval_sec: float = 30.0) -> None:
+        if self.session_ttl_sec <= 0.0 or self._reaper_thread is not None:
+            return
+        poll_sec = max(1.0, min(float(interval_sec), self.session_ttl_sec / 2.0 or 1.0))
+
+        def _loop() -> None:
+            while not self._reaper_stop.wait(poll_sec):
+                try:
+                    self.reap_expired_sessions()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        self._reaper_thread = threading.Thread(
+            target=_loop, name="awm-session-reaper", daemon=True
+        )
+        self._reaper_thread.start()
+
+    def stop_reaper(self) -> None:
+        self._reaper_stop.set()
+        if self._reaper_thread is not None:
+            self._reaper_thread.join(timeout=2.0)
+            self._reaper_thread = None
 
     def _count(self, endpoint: str) -> None:
         with self.lock:
@@ -707,6 +777,7 @@ class AWMServerState:
                         if str((t.get("function") or {}).get("name") or "") in keep
                     ]
                     boundary_spec["runtime_applied_tool_filter"] = sorted(keep)
+            now_ts = time.time()
             session = {
                 "session_id": session_id,
                 "env": env,
@@ -721,7 +792,8 @@ class AWMServerState:
                 "ever_mutated_db": False,
                 "had_hallucinated_tool": False,
                 "last_db_hash": init_hash,
-                "created_at": __import__("time").time(),
+                "created_at": now_ts,
+                "last_activity": now_ts,
                 "lock": threading.RLock(),
                 "closed": False,
             }
@@ -768,6 +840,7 @@ class AWMServerState:
         with lock:
             if session.get("closed"):
                 return 404, {"error": "unknown/closed session_id"}
+            self._touch(session)
             return 200, {"tools": [json.loads(json.dumps(t)) for t in session["tools"]]}
 
     def _infra_tool_response(
@@ -824,6 +897,7 @@ class AWMServerState:
         with lock:
             if session.get("closed"):
                 return 404, {"error": "unknown/closed session_id"}
+            self._touch(session)
             db_path = _discover_db_path(session["env"])
             if db_path is None or not db_path.is_file():
                 last_valid = session.get("last_db_hash")
@@ -1025,6 +1099,7 @@ class AWMServerState:
         with lock:
             if session.get("closed"):
                 return 404, {"error": "unknown/closed session_id"}
+            self._touch(session)
             return self._verify_locked(session, payload)
 
     def _verify_locked(
@@ -1133,6 +1208,7 @@ class AWMServerState:
         with lock:
             if session.get("closed"):
                 return 404, {"error": "unknown/closed session_id"}
+            self._touch(session)
             ever_mutated = bool(session.get("ever_mutated_db", False))
             had_halluc = bool(session.get("had_hallucinated_tool", False))
             db_path = _discover_db_path(session["env"])
@@ -1283,6 +1359,7 @@ class AWMServerState:
             if keep:
                 # Debug lifecycle: invoke pinned done(keep_session=True), keep
                 # env open and never remove the session directory.
+                self._touch(session)
                 done_error = self._invoke_env_done(session["env"], keep_session=True)
                 session["kept"] = True
                 resp: dict[str, Any] = {
@@ -1347,6 +1424,8 @@ class AWMServerState:
                 active_sessions = len(self.sessions)
                 pending_resets = int(self.pending_resets)
                 reset_modes = dict(self.reset_modes)
+                reaped_sessions = int(self.reaped_sessions)
+                session_ttl_sec = float(self.session_ttl_sec)
             return 200, {
                 "ok": True,
                 "service": "gate5b_awm_env_server",
@@ -1356,6 +1435,8 @@ class AWMServerState:
                 "base_shm_root": str(self.base_shm_root),
                 "active_sessions": active_sessions,
                 "pending_resets": pending_resets,
+                "reaped_sessions": reaped_sessions,
+                "session_ttl_sec": session_ttl_sec,
                 "reset_modes": reset_modes,
                 "endpoints": [
                     "/reset",
@@ -1449,6 +1530,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18900)
     ap.add_argument("--shm-root", type=Path, default=None, help="Session SQLite root (default GATE5B_SHM_DIR or /dev/shm)")
+    ap.add_argument(
+        "--session-ttl-sec",
+        type=float,
+        default=600.0,
+        help="Reap idle unclosed sessions after this many seconds (0 disables; protects against orphaned async rollout sessions)",
+    )
     return ap.parse_args(argv)
 
 
@@ -1472,9 +1559,16 @@ def main(argv: list[str] | None = None) -> int:
         openenv_dir=args.openenv_dir,
         awm_data_dir=args.awm_data_dir,
         shm_root=shm_root,
+        session_ttl_sec=float(args.session_ttl_sec),
     )
     server = _ThreadedHTTPServer((args.host, int(args.port)), _Handler)
     server.state = state  # type: ignore[attr-defined]
+    state.start_reaper()
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(signum: int, frame: Any) -> None:
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     bound_host, bound_port = server.server_address[:2]
     print(
         json.dumps(
@@ -1488,6 +1582,7 @@ def main(argv: list[str] | None = None) -> int:
                 "shm_root": str(shm_root),
                 "owned_shm_root": str(state.shm_root),
                 "base_shm_root": str(state.base_shm_root),
+                "session_ttl_sec": float(state.session_ttl_sec),
                 "error_classifier_version": ERROR_CLASSIFIER_VERSION,
             },
             ensure_ascii=False,
@@ -1499,6 +1594,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        state.stop_reaper()
         with state.lock:
             session_ids = list(state.sessions.keys())
         for sid in session_ids:
