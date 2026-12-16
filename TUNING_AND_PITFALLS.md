@@ -31,9 +31,9 @@
 - **真实症状**：`gate5b-openenv` 刻意不装 `torch`（避免与 `mcp/fastmcp/sqlalchemy` 冲突），但 `awm_env_server.py` 导入 `gate5b.reward` 时链式导入了 `gvpo_taca.py`，触发 `No module named 'torch'`。
 - **修复**：`gvpo_taca.py` 改为惰性导入 `torch`，`awm_env_server.py` 显式将 `openenv_dir/envs` 加入 `sys.path`。
 
-### 6. `transformers==5.18.0` 移除 `TrainingArguments(warmup_ratio=...)`（Arm 0 SFT 启动实测）
-- **真实症状**：在 A100-80GB 上启动 `scripts/train_arm0_sft.py` 时，全部 664 条样本通过严格 `assistant_only_loss=True` offset 校验后，在构建 `TrainingArguments` 抛 `TypeError: TrainingArguments.__init__() got an unexpected keyword argument 'warmup_ratio'`，且 `torch_dtype` 报 deprecated。
-- **修复**：在 `scripts/train_arm0_sft.py` 中通过 `inspect.signature` 动态兼容 `transformers` 4.x/5.x（5.x 自动换算 `warmup_steps = max(1, round(est_steps * 0.03))` 与 `dtype=torch.bfloat16`）。
+### 6. `transformers==5.18.0` 移除 `TrainingArguments(warmup_ratio=...)` + Qwen3 大词表长序列 SFT `bs=4` 触发 80GB OOM（Arm 0 SFT 启动实测）
+- **坑 6a（API 变更）**：在 A100-80GB 启动 `scripts/train_arm0_sft.py` 时，全部样本通过严格 `assistant_only_loss=True` offset 校验后，在构建 `TrainingArguments` 抛 `TypeError: unexpected keyword argument 'warmup_ratio'`。实测 `transformers==5.18.0` 的 `TrainingArguments(warmup_steps=0.03)` 原生接受 `<1.0` 浮点比例（`get_warmup_steps(50)==2`），与 4.x `warmup_ratio=0.03` **完全参数等价**；已通过 `inspect.signature` 自适应并在 `gate5b_merge_meta.json` 显式记录。
+- **坑 6b（Qwen3 大词表 `vocab_size=151,936` 长序列 OOM）**：在 `seq_len ≈ 5,300–10,024` 上用 `per_device_train_batch_size=4, grad_accum=4` 启动时，Step 0 立即 OOM（`trying to allocate 21.07 GiB`）。根因：HF `Trainer` 计算 fp32 cross-entropy logits 单张量即 `4 × 9,000 × 151,936 × 4B ≈ 21.8 GiB`（叠加梯度即超 80 GiB），且同批 padding 浪费算力。改用 **`per_device_train_batch_size=1, gradient_accumulation_steps=16`**（完全等价有效批大小 `16`、**零 padding 浪费**、单张 logits ≤ `6 GiB`）+ `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 即可稳定高速训练。
 
 ---
 
@@ -112,8 +112,8 @@
   - 若永久只保留 `mixed (1..3/4)`、彻底扔掉全部 `0/4` 组，会产生两个结构性缺陷：① **STaR/Arm 0 SFT 之后能力提升**，大量 Base `0/4` 题会变成 RL 可解前沿（DAPO Dynamic Sampling 正是在线过滤而非离线永久丢弃前沿难题）；② **GVPO-TACA 的核心机制证据**（Pilot 中在 `0/8` 零方差组恢复 `14/30 = 46.7%` 含 `hard` 轮梯度，使有效学习组从 `4/40` 增至 `18/40`，注意这是**机制梯度恢复信号，不是最终指标提升 4.5×**）恰恰作用于 `0/8` 失败组；全扔 `0/4` 会削弱 `Arm 2b (gvpo_taca)` vs `Arm 2b (group_centered)` 与 `filter_groups.metric=turn_metric` 的对照检验力。
 - **最终拍板（诚实命名、零静默放宽、对齐外部成熟研究、同一批 3,000 outcomes 零额外 GPU 成本）**：
   1. **对齐 AWM 多样性与重工具覆盖（`DEC-021`）**：AWM 原论文（arXiv:2602.10090v2）在 526 env / 3,315 tasks 上训练，环境多样性 10→100→526 单调提升泛化且约 27% 任务始终未解出；静态 270 题小池在 80-step 下会高频重复且易丢弃 `bucket_heavy`（`>42 tools`）难题。因此在 `pool_builder.py` 修正 `MAX_MODEL_LEN=24576`、保留默认 `selection_policy="mixed_only"` fail-closed 契约不变的同时，将 `mixed_plus_frontier` 补齐逻辑升级为 **`bucket_heavy` 保比例 + 跨 scenario 轮询最大化环境多样性**：
-     - 产出诚实命名的 **`runs/pool_mixed_pure/pool_mixed_<N>.jsonl`**（100% `0<pass<4` 最大可行规模，绝不冒充 2000）；
-     - 产出预登记正式 80-step RL 池 **`runs/pool_frontier_1280/pool_frontier_1280.jsonl`**（`1,280` 题 = `batch_size=16 × 80 steps` 精确 1.0 epoch，`0% all_pass`、`0% dropped_5xx`、`16.5%` 三子类均衡 boundary，包含全部 `~235` 条 `mixed` normal + 多样性抽样的 `0/4` 非 infra frontier normal），并完整留存 3,000 候选全量 `all_candidate_outcomes.jsonl` 与 `MANIFEST.sha256`。
+     - 产出诚实命名的严格 `mixed-only` 对照/辅助池 **`runs/pool_mixed_pure/pool_mixed_292.jsonl`**（SHA256 `b6ad357d...`，`292` 题 = `244` normal + `48` boundary `16/16/16`，`16.44%`，`bucket_heavy=55`，不替代主池）；
+     - 产出预登记正式 80-step RL 主池 **`runs/pool_frontier_1200/pool_frontier_1200.jsonl`**（SHA256 `b4a7bf62...`，`1,200` 题 = `1,002` normal + `198` boundary 精确 `66/66/66` (`16.5%`)，`0% all_pass`、`0% dropped_5xx`、`402` mixed (`33.5%`) + `798` frontier (`66.5%`)，覆盖 **`721` 个独立环境**、`bucket_heavy=202 (16.83%)`），并完整留存 3,000 候选全量 `all_candidate_outcomes.jsonl` 与 `MANIFEST.sha256`（`screening_run_manifest.json` SHA256 `89c744ad...`）。
   2. **解开 GVPO-TACA 与 `filter_groups` 冲突（`DEC-023`）**：参考 DAPO Dynamic Sampling（arXiv:2503.14476）与 Online Difficulty Filtering（EACL 2026），若主对比同时开启 `filter_groups.enable=true, metric=r_task`，`0/8` 全失败组会在进 `compute_advantage` 前被整组丢弃，导致 GVPO-TACA 在零方差组的 `hard` 轮恢复机制完全没有触发机会。因此明确分层：
      - **第一优先级主对比（方案 A，旗舰立意）**：在 `pool_frontier_1280` 上设 **`algorithm.filter_groups.enable=false`** 对比 `Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，同时保留完整 `0/8` 零方差组恢复与 mixed 组内轮级重加权，且两臂无补采开销、wall-clock 公平；
      - **第二优先级消融（方案 B，DAPO 对齐）**：显式对照 `filter_groups.enable=true, metric=turn_metric`（保留含 hard 信号的 `0/8` 组、过滤纯死组与饱和 `8/8` 组）与 `metric=r_task`（纯 DAPO 终局过滤，TACA 仅作用于 mixed 组内重加权）；每步记录 `all_pass` / `0-pass` 组占比监控静态池老化（若 `all_pass` 迅速飙升则参考 SWE 长程 RL arXiv:2508.03501 在阶段间用新模型刷新难度分层）。

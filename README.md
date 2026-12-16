@@ -115,6 +115,9 @@ MyDrive/AsyncMCP-RL/
 │   ├── pilot_20step_n8_fsdp2/               # 1×L4 Stage 2 20-step n=8 Pilot（pilot_summary.json SHA 20954d1c...）
 │   ├── base_awm_unseen_20t/                 # A100 Base AWM-Unseen-250 过渡 8192/16384 口径（Avg@4=18.20%，summary.json SHA de9a9d10...）
 │   ├── base_awm_unseen_20t_16k/             # A100-80GB Base AWM-Unseen-250 锁定 16384/24576 配对基线（Avg@4=17.40%，summary.json SHA d72e5571...）
+│   ├── pool_screening_rollouts/             # A100-80GB 3,000 候选 12,000 轨迹真实 OpenEnv screening（manifest SHA 89c744ad...）
+│   ├── pool_frontier_1200/                  # 正式 80-step 高多样性主池（1,200 题 / 721 环境 / 16.5% 66/66/66 boundary，SHA b4a7bf62...）
+│   ├── pool_mixed_pure/                     # 严格 mixed-only 对照/辅助池（292 题，SHA b6ad357d...）
 │   └── a100_probe_16k_nooffload/            # A100 40GB 16384/24576 + offload_policy=false 2-step 实证（manifest.json SHA c52a4dcc...）
 ├── audit_logs/                        # 历史 BFCL / vLLM 审计日志
 ├── repos/                             # OpenEnv.tar.gz、verl_src.tar.gz（历史快照；新流程优先 GitHub）

@@ -294,8 +294,25 @@ def _structural_quality(sample: Mapping[str, Any]) -> dict[str, Any]:
                 args_s = str(fn.get("arguments", "") or "")
                 tool_calls.append((name, args_s))
         elif role == "tool":
-            low = str(m.get("content", "") or "").lower()
-            if any(tok in low for tok in ('"error"', "error calling", "status code: 4", "status code: 5", "validation error", "not found")):
+            raw_c = str(m.get("content", "") or "").strip()
+            if raw_c.startswith("{"):
+                try:
+                    parsed_obs = json.loads(raw_c)
+                except Exception:  # noqa: BLE001
+                    parsed_obs = None
+                if isinstance(parsed_obs, Mapping):
+                    rt = str(parsed_obs.get("reward_type", "") or "").strip().lower()
+                    if parsed_obs.get("error") or rt in {
+                        "invalid_args",
+                        "server_error",
+                        "http_404",
+                        "http_4xx",
+                        "http_500_app",
+                    }:
+                        had_tool_error = True
+                        continue
+            low = raw_c.lower()
+            if "error calling " in low and "status code:" in low:
                 had_tool_error = True
     seen_calls: set[tuple[str, str]] = set()
     dup_calls = 0
@@ -373,6 +390,7 @@ def build_arm0_sft_dataset(
     max_per_task_all_pass: int | None = None,
     max_per_task_mixed: int | None = None,
     max_dup_tool_calls: int | None = None,
+    exclude_dropped_5xx: bool = False,
     tokenizer_path: str | Path | None = None,
     max_seq_len: int | None = None,
 ) -> dict[str, Any]:
@@ -472,10 +490,18 @@ def build_arm0_sft_dataset(
         num_tools = int(src_row.get("num_tools") or sample["tools_schema_count"] or 0)
         bucket = "bucket_std" if num_tools <= 42 else "bucket_heavy"
         out_info = outcomes_map.get(pair, {})
+        c_class = out_info.get("candidate_class") or "unknown"
+        if exclude_dropped_5xx and c_class == "dropped_5xx":
+            _reject(
+                i,
+                "candidate_dropped_5xx",
+                f"candidate ({pair[0]}, {pair[1]}) marked dropped_5xx in screening outcomes",
+            )
+            continue
         sample["quality"] = qual
         sample["seq_tokens"] = seq_tokens
         sample["bucket"] = out_info.get("bucket") or bucket
-        sample["candidate_class"] = out_info.get("candidate_class") or "unknown"
+        sample["candidate_class"] = c_class
         sample["pass_count"] = out_info.get("pass_count")
         sample["_input_index"] = i
         sample["_dedup_key"] = key
@@ -563,6 +589,8 @@ def build_arm0_sft_dataset(
 
     curation_stats = {
         "outcomes_path": str(outcomes_path) if outcomes_path is not None else None,
+        "outcomes_sha256": sha256_file(outcomes_path) if outcomes_path is not None else None,
+        "exclude_dropped_5xx": bool(exclude_dropped_5xx),
         "max_per_task_all_pass": max_per_task_all_pass,
         "max_per_task_mixed": max_per_task_mixed,
         "max_dup_tool_calls": max_dup_tool_calls,

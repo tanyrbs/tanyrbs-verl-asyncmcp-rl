@@ -413,6 +413,13 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     ta_kwargs: dict[str, Any] = {
         "output_dir": str(out_dir / "checkpoints"),
         "num_train_epochs": float(cfg["num_train_epochs"]),
+        "max_seq_len": int(cfg["max_seq_len"]),
+        "per_device_train_batch_size": int(args.per_device_train_batch_size),
+        "gradient_accumulation_steps": int(args.gradient_accumulation_steps),
+        "effective_batch_size": int(args.per_device_train_batch_size) * int(args.gradient_accumulation_steps),
+        "learning_rate": float(args.learning_rate),
+        "bf16": bool(args.bf16),
+        "warmup": warmup_param_used,
         "seed": int(cfg["seed"]),
         "data_seed": int(cfg["seed"]),
         "per_device_train_batch_size": int(args.per_device_train_batch_size),
@@ -428,10 +435,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     ta_params = inspect.signature(TrainingArguments.__init__).parameters
     if "warmup_ratio" in ta_params:
         ta_kwargs["warmup_ratio"] = 0.03
+        warmup_param_used = {"param": "warmup_ratio", "value": 0.03}
     else:
-        eff_bs = max(1, int(args.per_device_train_batch_size) * int(args.gradient_accumulation_steps))
-        est_steps = max(1, math.ceil(len(dataset) * float(cfg["num_train_epochs"]) / eff_bs))
-        ta_kwargs["warmup_steps"] = max(1, int(round(est_steps * 0.03)))
+        # transformers >=5.x accepts float < 1.0 in warmup_steps as exact warmup ratio.
+        ta_kwargs["warmup_steps"] = 0.03
+        warmup_param_used = {"param": "warmup_steps", "value": 0.03}
     training_args = TrainingArguments(**ta_kwargs)
     pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
 
@@ -473,6 +481,13 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "merged_export": True,
         "merge_on_export": True,
         "num_train_epochs": float(cfg["num_train_epochs"]),
+        "max_seq_len": int(cfg["max_seq_len"]),
+        "per_device_train_batch_size": int(args.per_device_train_batch_size),
+        "gradient_accumulation_steps": int(args.gradient_accumulation_steps),
+        "effective_batch_size": int(args.per_device_train_batch_size) * int(args.gradient_accumulation_steps),
+        "learning_rate": float(args.learning_rate),
+        "bf16": bool(args.bf16),
+        "warmup": warmup_param_used,
         "seed": int(cfg["seed"]),
         "dataset_path": str(dataset_path),
         "dataset_rows": len(rows),
