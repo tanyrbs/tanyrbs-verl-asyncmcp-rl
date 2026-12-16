@@ -1,6 +1,6 @@
 # AsyncMCP-RL-v2
 
-> **当前状态（2026-12-16，代码提交 `ddb1d12` 已推 `origin/main`）**：已完成 Colab `1×L4` 真实环境 **Step 0 探针（P1–P4）**、全量 `Qwen3-4B-Instruct-2507` **GPU Sync 1-step**（`runs/gpu_sync_1step_fsdp2`）与 **`colocate_async` 2-step**（`runs/gpu_async_2step_fsdp2`）闭环验证（采用 `fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65`，全部证据已备份至 Drive），并落地 `awm_env_server.py` 空闲会话 TTL 回收与 `SIGTERM` 清理（`ddb1d12`）。当前按 [HANDOFF.md](HANDOFF.md) 推进 **Stage 2（20-step pilot）→ 正式实验与评测**；80-step 训练、`4×4090` 多卡、Arm 0 SFT 与完整 AWM-Unseen / BFCL 评测尚未完成。
+> **当前状态（2026-12-16，代码提交 `ddb1d12` 已推 `origin/main`）**：已完成 Colab `1×L4` 真实环境 **Step 0 探针（P1–P4）**、全量 `Qwen3-4B-Instruct-2507` **GPU Sync 1-step**（`runs/gpu_sync_1step_fsdp2`）、**`colocate_async` 2-step**（`runs/gpu_async_2step_fsdp2`）与 **Stage 2 20-step `n=8` Pilot**（`runs/pilot_20step_n8_fsdp2`）闭环验证（采用 `fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65`，全部证据已备份至 Drive），并依据 Pilot 数据完成 4 项工程拍板（维持 `2048`、单进程 + TTL reaper、保留 GVPO-TACA、归档 GiGPO 负结论）。下一步按 [HANDOFF.md](HANDOFF.md) 推进 **Stage 3（筛选池构建、正式 80-step 训练与 AWM-Unseen / BFCL 评测）**；80-step 训练、`4×4090` 多卡、Arm 0 SFT 与完整评测尚未完成。
 
 多轮有状态 MCP 工具智能体 RL（`Qwen3-4B-Instruct-2507` + `verl@9cd40aa` v1 + Ray + TransferQueue + `OpenEnv@be4c714` AWM-1K）。
 

@@ -36,9 +36,16 @@
   - `trainer_mode=colocate_async, watermark_batches=1, steps=2`（同 FSDP2 配方）：`rc=0`，Step 1 `162.5s`（`gen=29.0s, update_actor=120.1s, update_weights=13.1s`）、Step 2 `169.3s`（`gen=46.7s, update_actor=109.5s, update_weights=13.0s`），峰值 VRAM FSDP2 `6.48/7.18 GB`、vLLM `15.80 GB`，零 OOM/零死锁；34/34 `topk_check` `rank64_neginf=1.0, q_mass=1.000000, max_unaligned=0, infra_leak_count=0, budget_truncation=0/34`、`env_metrics` 34/34 完整（`max_queue_wait_ms=0.633ms`）；实测跨版本轨迹：Step 2 共 6 条 `version_span=1`、`trajectory_spans/mean=1.25, max=2`、`trajectory_staleness_worst/max=1`、`critic/score/max=1.0`（Track A 真实 verifier 通过）、`rollout_is_eff_sample_size=0.99799`、`sc_support_aligned=1.0`。
   - **关键发现（已修 `ddb1d12`）**：`colocate_async` 退出时 Ray 强杀在途 `AgentLoopWorkerTQ` 遗留 14 个孤儿会话，现已通过 `--session-ttl-sec` + `SIGTERM` 清理闭环。
   - **Linux 冻结 CSV 换行注记**：Git 检出 `data/frozen/*.csv` 为 LF，而 `EXPECTED_SHA256.txt` 对应原始 CRLF 字节（Drive `artifacts/awm_*.csv` 保留原字节）；Linux/Colab 侧请拷贝 Drive `artifacts/awm_*.csv` 至 `/content/frozen_csv/` 并显式传 `--train-csv`/`--unseen-csv`，不触碰 `data/frozen/`。
+- **Stage 2 20-step Pilot 全通（`runs/pilot_20step_n8_fsdp2`，已备份至 Drive）**：
+  - 证据 SHA256：`pilot_summary.json` `20954d1cbf7a50052d5bdd800138ab2954683dd4f49ab1c5eac7a5c32960bba8`、`manifest.json` `0ed28e20f1b9a1c55f8b47c8362843c7143eb6f8c0bb31b6ec793a23243d0ce7`、`verl_run.log` `b4dc912b4088e5af3310f52c85964eafa2d7df2ca54813aabcc2bf4ffceaf12e`、`adv_hook.jsonl` `a16df353db3c7bd3151058d0b8d3625ea8cf471e14e080e6ed3906a38c8136c6`、`actor_metrics.jsonl` `df62188c155024d81181eeb235cbb84e362d60a18523bb892605a2fb2e0e4f1c`、`trajectories.jsonl` `18dc7c51cc111dfe5cf57af78c9d7689a0186dae8d26e0553cba2aaedaac2dfb`。
+  - 配置：全量 `Qwen3-4B-Instruct-2507` on `1×L4`（`arm0_rl`, `colocate_async`, `watermark_batches=1`, `fsdp2 + bf16 + offload_policy=true + util=0.65`, `batch_size=2, mini_batch=2, rollout.n=8`, `filter_groups.enable=false`, `steps=20`, 128 题真实未筛选混合池 `sha256=a80acdf5...`）；`rc=0`，总耗时 `52m28s`（均 `156.9s/step`，`gen=31.5s, update_actor=111.8s, update_weights=12.1s`），326/326 `topk_check` `rank64_neginf=1.0, q_mass=1.000000, max_unaligned=0`，`sc_support_aligned>=0.99999994, sc_support_unknown=0.0, fallback=false`，`rollout_is_eff_sample_size` 均 `0.9972`，`kl` 均 `0.00197`，`grad_norm` 均 `0.0242`（最大 `0.1270`），`infra_5xx=0/326 (0.0%)`，跨版本异步轨迹 `version_span=0/1/2` 分别为 `219/95/12`（`trajectory_spans/mean=1.3719`）。
+  - **4 项拍板指标实测结论**：
+    1. **`budget_truncation` 率**：总计 **`5.52%`（18/326）**（Track A `5.63%` 16/284，Track B `4.76%` 2/42），`response_len` 均 `778.5` / p50 `529` / p90 `1786` / max `2048`，`tool_calls/traj` 均 `2.50` → `< 10%`，**维持 `max_response_length=2048` 与 `max_tool_response_length=1200`**。
+    2. **Server 并发**：`explicit_concurrent=336, serialized_fallback=0, infra_5xx=0%`，`env_metrics.queue_wait_ms_max` p50 `0.008ms` / p95 `0.021ms` / max `7.236ms`，`tool_calls` 均 `0.565s/traj` 对比 `generate_sequences` `123.54s/traj` → 单进程 + TTL reaper 远未饱和，**不做多进程 N 端口分片或异步 httpx 改写**。
+    3. **`0/8` 零方差组与 GVPO-TACA 恢复率**（40 个 `n=8` 训练组，Track A 35 / Track B 5）：`0/8` 全失败 **`75.0%`（30/40）**（Track A `29/35`, Track B `1/5`），`8/8` 全通过 `15.0%`（6/40），混合 `var>0` 仅 `10.0%`（4/40）；Track A 通过率 `15.36%`（43/280），Track B 合规拒答率 `47.50%`（19/40）。**在 30 个 `0/8` 全失败组中，`14/30（46.67%）` 含 `hard` 轮并由 GVPO-TACA 恢复出非零梯度**（有效学习组从纯 Dr.GRPO 的 `4/40` 增至 `18/40` = **`4.5×`**；`8/8` 全通过组 `0/6` 含 `hard` 轮）；`adv/hard_turn_tok_ratio` 均 `0.1065`、`adv/exec_recovered_turn_ratio` 均 `0.0762`、`adv/mean_group_A_token` 均 `+0.0073`、`adv/net_group_adv_mass` 均 `-81.33`。→ **证实正式训练应启用真实筛选池（`pool_prod_2000`）并优先做 `gvpo_taca` vs `group_centered` 及 `filter_groups.metric=turn_metric` 对照**。
+    4. **离线 GiGPO 状态锚点率**：在 326 轨迹（162 条改库轨迹、165 次非初始工具调用、134 个独立 `(prompt_id, db_hash_before)` 锚点，排除 `init_db_hash`、不含 `turn_idx`）上，被 `>=2` 轨迹重访的锚点数为 **`0/134`（`nontrivial_anchor_rate = 0.0% << 15%`）** → **正式归档为负结论，不实现 GiGPO 主线**。
 
 ### 1.3 尚未验证（禁止提前宣称）
-- Stage 2 20–30 step pilot 统计收口（`budget_truncation`、`0/8` 零方差组占比、GiGPO 状态锚点率、长时并发稳态）；
 - 80-step 正式训练与 `4×RTX 4090` 多卡扩展；
 - Arm 0 SFT 实际训练与 merged checkpoint（`lora_alpha==32`）验证；
 - 完整 `pool_prod_2000` 筛选构建；
@@ -46,21 +53,18 @@
 
 ---
 
-## 2. 接下来推进路线（已按 Step 0 / 1-step / 2-step 实证更新）
+## 2. 接下来推进路线（已按 Step 0 / 1-step / 2-step / 20-step Pilot 实证更新）
 
 > 所有实验目录写到 `runs/<run_id>/` 并定期 `rsync` 回 Google Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/`（`README.md` 有完整挂载/拷贝命令）。
 
-### 阶段 0 & 阶段 1（已完成 ✅）
-- Step 0 探针（P1–P4）与 Colab `1×L4` 全量 4B Sync 1-step / Async 2-step 闭环已全部通过。
-- **`1×L4` 实证显存配方**（替代旧文档 FSDP1 `fp32` + `util=0.40–0.45` 假设）：单卡 FSDP1（`NO_SHARD`）无法卸载权重，**必须切 `strategy=fsdp2` + `offload_policy=true` + `model_dtype=bf16` + `gpu_memory_utilization=0.65`**（`lora.merge=true` 正常可用，无需退回 1.7B 或禁用 LoRA merge）。
-
-### 阶段 2：20-step Pilot（当前推进中，用真实数据决定后续工程）
-在 `1×L4`（`batch_size=2, mini_batch=2, rollout.n=8`, 16 trajs/step, 40 个完整 8-rollout 组，未筛选混合池 `filter_groups.enable=false`）或 `4×4090` 跑 20–30 step，**强制收集以下 4 组指标再拍板**：
-1. **`budget_truncation` 率**（训练 `max_response_length=2048` 含 obs；1-step/2-step 暂为 `0/50`，待 20-step 320 轨迹统计）：若 `> 10%`，直接升 `max_response_length=4096`（`8192+4096=12288 <= 16384`），保持 `loss_scale_factor=512`，监控 `actor/grad_norm`；**不要**盲缩 `max_tool_response_length` 低于 1200 字符。
-2. **Server 并发瓶颈**：监控 `GET /health`（含 `active_sessions`/`reaped_sessions`）、reset 耗时、CPU/GIL、`env_metrics.queue_wait_ms`（2-step 实测 `max=0.633ms`）。若单进程在目标并发下打满，再补多进程 `N=4..8` 独立端口分片；否则保持单进程 + TTL reaper。
-3. **`0/8` 零方差全失败组占比（及其中含 `hard` 轮比例）**：1-step/2-step 未筛选子集零方差组偏高（3/4 与 4/4），pilot 统计 40 个 `n=8` 组占比后，决定筛选池阈值及是否切 `--override algorithm.filter_groups.metric=turn_metric` 对照。
-4. **GiGPO 状态锚点率（20 行离线脚本）**：基于 pilot 日志的 `(prompt_id, db_hash_before)`（排除 `init_db_hash`、不含 `turn_idx`）统计 `nontrivial_anchor_rate`（同锚点 `>=2` 轨迹且 `var(R|s)>0`）。若 `< 15%`，归档为负结论，不实现 GiGPO 主线。
-- 同时监控：`r_task`（Track A/B 分开）、`tool_calls/traj`、`response_len`、拒答率、`adv/hard_turn_tok_ratio`、`adv/exec_recovered_turn_ratio`、`adv/mean_group_A_token`、`adv/net_group_adv_mass`、`actor/rollout_is_eff_sample_size`、`actor/kl*`、`infra_5xx` 率。
+### 阶段 0、阶段 1 & 阶段 2（已完成 ✅）
+- Step 0 探针（P1–P4）、Colab `1×L4` 全量 4B Sync 1-step / Async 2-step 与 Stage 2 20-step `n=8` Pilot 已全部通过并归档至 Drive。
+- **已拍板的实证工程/超参结论**：
+  - `1×L4` 显存配方：`strategy=fsdp2 + offload_policy=true + model_dtype=bf16 + gpu_memory_utilization=0.65`（全量 4B + `lora.merge=true` 零 OOM）。
+  - 长度预算：维持 `max_response_length=2048`（截断率 `5.52% < 10%`）与 `max_tool_response_length=1200`。
+  - 环境服务：维持单进程 `awm_env_server.py` + `--session-ttl-sec 600` + `SIGTERM`（`queue_wait_ms` p95 `0.021ms`，零 5xx），不做多进程分片。
+  - 信用分配：**否决 GiGPO**（`nontrivial_anchor_rate=0.0%`），坚持 **GVPO-TACA** 主线（`0/8` 组恢复 `46.7%`，有效组 `4.5×`）。
+  - 数据池与组过滤：未筛选 Track A `0/8` 高达 `82.9%`，正式 80-step 必须先做 screening 构建 `pool_prod_2000` 并对比 `filter_groups.metric=turn_metric`。
 
 ### 阶段 3：正式实验与评测收口（按预算与 Pilot 结果自由排优先级）
 - **推荐优先消融**（信息量最高）：`Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，以及 `b_max=0.20` 单变量消融（及必要时的 `filter_groups.metric=turn_metric`）。

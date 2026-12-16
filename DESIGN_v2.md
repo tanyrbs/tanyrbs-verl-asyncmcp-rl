@@ -78,7 +78,7 @@ verl 源码（baseline `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4` + 以下 
 | `verl/trainer/ppo/v1/agent_loop_tq.py` | `GATE5B_ENABLE_PLUGIN=1` 时，`_compute_score` 后检查 `reward_extra_info`：`infra_5xx` 或缺失 `r_task` 即 raise，使 session/prompt 进入失败路径（`failure_keys`），不进入 finished；并同步前序 outputs 的 `reward_score/reward_extra_info`。 |
 | `verl/trainer/ppo/v1/trainer_base.py` | `GATE5B_ENABLE_PLUGIN=1` 时导入 `gate5b.register`；`_compute_advantage` 调用 `v1_advantage_hook(..., metrics_out=hook_metrics)`，将 `advantages/returns` 写回并把 `adv/*` 合并进 `metrics`（`a22ff4e` 新增 4 行，LF-only 2094 行）；无 hook 时走 verl 原生路径。 |
 
-**验证边界**：内置 `verl/` 源自真实干净 `verl@9cd40aa` checkout（`95c8be0` 已恢复此前被根 `.gitignore` 忽略的上游 `models/` 与 `envs/` 目录，`environment.lock` 5 文件哈希精确匹配）。当前已在 Colab `1×L4` 实证通过 **Step 0（P1–P4）+ 全量 4B Sync 1-step (`runs/gpu_sync_1step_fsdp2`) + Async 2-step (`runs/gpu_async_2step_fsdp2`)**（`rsc_tis` support 对齐、`gvpo_taca` 优势回传、跨版本轨迹、真实 `OpenEnv@be4c714` 与 `Qwen3` tokenizer）；**20–30 step pilot 收口、80-step 正式训练、`4×4090` 多卡、Arm 0 SFT 训练及 AWM-Unseen / BFCL 真实评测仍未完成**。拉取命令见 [README.md](README.md)「拉取与环境准备」。
+**验证边界**：内置 `verl/` 源自真实干净 `verl@9cd40aa` checkout（`95c8be0` 已恢复此前被根 `.gitignore` 忽略的上游 `models/` 与 `envs/` 目录，`environment.lock` 5 文件哈希精确匹配）。当前已在 Colab `1×L4` 实证通过 **Step 0（P1–P4）+ 全量 4B Sync 1-step + Async 2-step + Stage 2 20-step `n=8` Pilot (`runs/pilot_20step_n8_fsdp2`)**（326/326 `rsc_tis` support 对齐、`gvpo_taca` 4.5× 有效组恢复、跨版本轨迹、真实 `OpenEnv@be4c714` 与 `Qwen3` tokenizer）；**80-step 正式训练、`4×4090` 多卡、Arm 0 SFT 训练、完整 `pool_prod_2000` 构建及 AWM-Unseen / BFCL 真实评测仍未完成**。拉取命令见 [README.md](README.md)「拉取与环境准备」。
 
 ---
 
@@ -104,7 +104,7 @@ verl 源码（baseline `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4` + 以下 
 
 ## 5. 诚实边界、当前状态与后续队列
 
-- **当前已完成（均已 push 至 `origin/main`，代码提交 `ddb1d12`）**：M1–M12 核心代码 + Step 0/GPU/Async 最小三修复（`539f23d` / `95c8be0` / `ddb1d12`），并在 Colab `1×L4` 通过 Step 0 探针（P1–P4）、全量 `Qwen3-4B-Instruct-2507` Sync 1-step 与 `colocate_async` 2-step 闭环（全部证据路径与 SHA256 见 [HANDOFF.md](HANDOFF.md) §1.2）。
-- **验证边界**：`environment.lock` 5 文件哈希与内置 `verl/` 精确匹配，`data/frozen/` 零改动。**仍未验证项**：Stage 2 20-step pilot 统计收口、80-step 正式训练、`4×RTX 4090` 多卡、Arm 0 SFT 训练、完整 `pool_prod_2000` 构建及真实 AWM-Unseen / BFCL 评测；任何未实测项绝不提前宣称。
-- **下一步与延后项**：统一按 [HANDOFF.md](HANDOFF.md) §2 执行（当前推进 20-step pilot 收集 4 组关键指标，再进入正式实验）。`awm_env_server.py` 轻量 TTL reaper + `SIGTERM` 清理已因 2-step 实证提前落地（`ddb1d12`）；`eval_fault_boundary.py`、`eval` 接入 `ToolEnv`、直方图 `/metrics`、`/cancel`、`request_id`、`score_centering.py` 改动、多进程 N 端口 server、M3 改名与 GiGPO 均由 pilot 数据决定。
+- **当前已完成（均已 push 至 `origin/main`，代码提交 `ddb1d12`）**：M1–M12 核心代码 + Step 0/GPU/Async 最小三修复（`539f23d` / `95c8be0` / `ddb1d12`），并在 Colab `1×L4` 通过 Step 0（P1–P4）、全量 `Qwen3-4B-Instruct-2507` Sync 1-step、`colocate_async` 2-step 与 Stage 2 20-step `n=8` Pilot（全部证据路径与 SHA256 见 [HANDOFF.md](HANDOFF.md) §1.2）。
+- **验证边界**：`environment.lock` 5 文件哈希与内置 `verl/` 精确匹配，`data/frozen/` 零改动。**仍未验证项**：80-step 正式训练、`4×RTX 4090` 多卡、Arm 0 SFT 训练、完整 `pool_prod_2000` 构建及真实 AWM-Unseen / BFCL 评测；任何未实测项绝不提前宣称。
+- **Pilot 拍板结果与下一步**：已依据 `runs/pilot_20step_n8_fsdp2` 拍板：维持 `max_response_length=2048`（截断率 `5.52%`）、维持单进程 `awm_env_server.py` + `--session-ttl-sec`（`queue_wait_ms` p95 `0.021ms`，零 5xx）、**归档 GiGPO 负结论**（锚点率 `0.0%`）；下一步进入 [HANDOFF.md](HANDOFF.md) §2 阶段 3（筛选构建 `pool_prod_2000` 与核心消融 `gvpo_taca` vs `group_centered` / `b_max=0.20` / `turn_metric`）。
 - **文档迭代**：后续可在 [HANDOFF.md](HANDOFF.md)、[DECISIONS.md](DECISIONS.md) 与本文件直接同步增量，不强制另建 `DESIGN_v3.md`；`DESIGN_v1.md` / `SFT_RL_DESIGN_v1.md` 继续保持只读快照。
