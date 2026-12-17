@@ -1,0 +1,41 @@
+# Colab single-GPU hardware overlay: 1x A100-SXM4-40GB.
+# Single-GPU RL recipe for the 16384/24576 shared trajectory container:
+# fsdp2 bf16 with offload disabled (param/optimizer/offload_policy) and
+# rollout gpu_memory_utilization=0.55 (probe can override to 0.60).
+# Default main path is colocate_async (single GPU pool; verl v1 async trainer).
+# Steps/batch/watermark can be overridden via CLI and are recorded in
+# runs/<run_id>/manifest.json.
+trainer:
+  n_gpus_per_node: 1
+  total_training_steps: 80
+  experiment_name: gate5b_colab_a100_40g
+  default_local_dir: runs/gate5b_colab_a100_40g/checkpoints
+  v1:
+    trainer_mode: colocate_async
+    colocate_async:
+      # Day-1 safe; raise to 1.25 after Step 0 probe if stable
+      watermark_batches: 1
+    sampler:
+      max_off_policy_threshold: 14
+      max_off_policy_strategy: drop
+      sync_refill_failed_groups: true
+      poll_interval: 2.0
+
+actor_rollout_ref:
+  actor:
+    strategy: fsdp2
+    ppo_mini_batch_size: 16
+    optim:
+      total_training_steps: 80
+    fsdp_config:
+      strategy: fsdp2
+      fsdp_size: 1
+      model_dtype: bf16
+      offload_policy: false
+      param_offload: false
+      optimizer_offload: false
+  rollout:
+    gpu_memory_utilization: 0.55
+
+data:
+  train_batch_size: 16
