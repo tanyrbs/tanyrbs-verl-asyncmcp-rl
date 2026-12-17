@@ -273,9 +273,11 @@ def _summarize_adv_hook(rows: list[dict[str, Any]] | None) -> dict[str, Any] | N
         "rows_adv_nonzero_indices_abs_sum": None,
         "rows_adv_nonzero_kept_records": None,
         "rows_adv_nonzero_indices_kept_records": None,
+        "rows_kept_records_positive": None,
         "strict_zero_rows_abs_sum": None,
         "strict_zero_rows_kept_records": None,
         "nonzero_cross_check_consistent": None,
+        "nonzero_cross_check_exact_match": None,
     }
     idx_abs: list[int] = []
     idx_kept: list[int] = []
@@ -294,8 +296,14 @@ def _summarize_adv_hook(rows: list[dict[str, Any]] | None) -> dict[str, Any] | N
     ):
         out["rows_adv_nonzero_indices_kept_records"] = idx_kept
         out["rows_adv_nonzero_kept_records"] = len(idx_kept)
+        out["rows_kept_records_positive"] = len(idx_kept)
         out["strict_zero_rows_kept_records"] = len(rows) - len(idx_kept)
-        out["nonzero_cross_check_consistent"] = idx_abs == idx_kept
+        # Independent cross-check: adv-nonzero rows must have kept_records>0.
+        # TACA can keep zero-advantage records (kept_records>0 with abs_sum==0),
+        # so exact index equality is reported separately and need not hold.
+        subset_ok = set(idx_abs).issubset(set(idx_kept))
+        out["nonzero_cross_check_consistent"] = subset_ok
+        out["nonzero_cross_check_exact_match"] = idx_abs == idx_kept
 
     for field, op in [
         ("adv_nonzero_frac", "mean"),
