@@ -3,6 +3,7 @@
 > 更新日期：2026-12-16 21:55｜基准分支：`master`（远端 `origin/main`）｜核心配置锁定：**`max_turns=20 / max_tokens_per_turn=512 / max_response_length=16384 / max_model_len=24576`**
 > 仓库：`https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git`（单仓库：根目录为项目代码，`verl/` 为内置固定源码，无 patch 文件）。
 > 必读：`PROTOCOL.md`（硬底线与默认方案）、`DECISIONS.md`（已生效与数据驱动决策，含最新 `DEC-024`/`DEC-025`）、`DESIGN_v2.md`（配置字段与架构详情）、[`TUNING_AND_PITFALLS.md`](TUNING_AND_PITFALLS.md)（独立工程提速、调优经验与踩坑实录）。`DESIGN_v1.md` 与 `SFT_RL_DESIGN_v1.md` 为冻结历史快照。
+> **当前热交接单（2026-12-17 00:56 UTC，本地跨会话）**：项目根目录 `.handoff.md`（gitignored）——L4 阶段已关闭归档、独立评审 H1/H2/H3/M1/M2/M4/M5/L1/L2 全部修复并 push（`b8c66c1` + 文档 `8675117`/`e457744`）；当前阻塞为 Colab 运行时已重置为无 GPU 新环境，等待用户/主会话切换 **A100 40GB/80GB**（或提供新 A100 runtime）后执行 1.7B 打磨：A100 2-step probe → K=8 标定 `pool_1p7b_mixed` → A/B/C/D/G/E/F 消融 → 1.7B AWM-Unseen-250 评测预演 → 冻结配置卡再上 4B S*。**新窗口每次动作前先用中文说明将要做什么。**
 
 ---
 
