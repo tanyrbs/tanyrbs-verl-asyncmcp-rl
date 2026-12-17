@@ -1,8 +1,8 @@
 # AsyncMCP-RL-v2：Qwen3-1.7B 实验分析、机制排查与数据验证报告
 
-> **窗口归属**：1.7B 打磨窗口（`colab-mcp-2`，A100-SXM4-40GB）｜**审查基准时间**：2026-12-17 05:14 UTC｜**窗口续记更新时间**：2026-12-17 07:45 UTC（已在新 A100-40GB 运行时 `33bdd610d693` 恢复并完成 Stage 1 summary 重算）  
+> **窗口归属**：1.7B 打磨窗口（`colab-mcp-2`，A100-SXM4-40GB）｜**审查基准时间**：2026-12-17 05:14 UTC｜**窗口续记更新时间**：2026-12-17 09:35 UTC（Stage 1 重算 + E2 完成，E1↔E2 H2 对照已验证）  
 > **阶段定位**：**算法机制验证、消融排坑与工程闭环预演**（Base `Qwen3-1.7B`，无 SFT，`enable_thinking=false`）。所有 L4 与 A100 1.7B 结果均为 preliminary / 排坑证据，**不替代 4B，不写入论文主表**。  
-> **使用说明**：本文件由独立审查窗口底稿落盘至仓库并随后续实验更新；当前已完成 A/B/C、Arm1/2a、E1（含 summary 重算）、pool 构建与 merger 测试；E2/G/D/resume/eval 待继续。
+> **使用说明**：本文件由独立审查窗口底稿落盘至仓库并随后续实验更新；当前已完成 A/B/C、Arm1/2a、E1/E2（含 summary 重算）、pool 构建与 merger 测试；G/D/resume/eval 待继续。
 
 ---
 
@@ -20,7 +20,8 @@
 | `a100_qwen17_rl_arm1_ppo_clip_s2026` | **完整（summary 已重算）** | Drive `runs/a100_qwen17_rl_arm1_ppo_clip_s2026/` | **val_summary `7963db9eadb75e41...`**（旧 `5651c921...`） | `arm1_dapo` / `ppo_clip`, `frontier_1200` / 2026, 3 steps | `rc=0`, wall `505.9s`；`loss_modes=['ppo_clip']`、`native_ppo_clip_loss`、`tis_cap=None`、`rsc_beta=None`、`fallback=false`、`l_norm=512`、`topk 238/238`、`with_signal=16`、1 次可恢复 zero-schema `evicted=1` |
 | `a100_qwen17_rl_arm2a_sfc_kl_s2026` | **完整（summary 已重算）** | Drive `runs/a100_qwen17_rl_arm2a_sfc_kl_s2026/` | **val_summary `bfd9f55f5841eb36...`**（旧 `bff0dcd0...`） | `arm2a_sfc` / `sfc_kl`, `frontier_1200` / 2026, 3 steps | `rc=0`, wall `500.9s`；`loss_modes=['sfc_kl']`、`sfc_beta_0/t=0.08`、`tis_cap=None`、`rsc_beta=None`、`fallback=false`、`l_norm=512`、`topk 223/223`、`with_signal=17`、0 错误 |
 | `a100_qwen17_rl_E1_filter_turnmetric_s2026` | **完整（summary 已生成）** | Drive `runs/a100_qwen17_rl_E1_filter_turnmetric_s2026/` | **val_summary `08630802a98aa6fc...`**（首次生成） | `filter_groups.enable=true, metric=turn_metric`, `frontier_1200` / 2026, 10 steps | `rc=0`, wall `1345.1s`；`topk 885/885`；`total/kept=80/80`、`zero_var=73/80`、`with_signal=73/73`、10/10 非零、`adv_nonzero_frac=0.5310`、`adv_abs_sum_total=46300.14`、`net_total_sum=-35368.76`、hard 1109 轮 100% 非零；`filter_groups/evicted_samples` 触发于步 1/2/3/4/5/7/8/10；cross-check consistent/exact=true；`evicted=1`、`infra_5xx_true=2`（可恢复 zero-schema） |
-| E2 (`r_task`) / G (`b_max=0.20`, mixed) / D (`b_exec=false`, mixed) / resume 2+2 / AWM-Unseen sanity | **待跑** | — | — | — | 按 §4 清单继续 |
+| `a100_qwen17_rl_E2_filter_rtask_s2026` | **完整（summary 已生成）** | Drive `runs/a100_qwen17_rl_E2_filter_rtask_s2026/` | **val_summary `097e8d97d2dcddcb...`**（首次生成） | `filter_groups.enable=true, metric=r_task`, `frontier_1200` / 2026, 10 steps（与 E1 仅 metric 不同，dry-run diff 确认） | `rc=0`, wall `5580.7s`（mean 534.1s/step）；`topk 8221/8221`；`total/kept=80/80`、`zero_var=0/80`、`with_signal=0`、10/10 非零、`adv_nonzero_frac=0.9365`、`adv_abs_sum_total=234611.4`、`net_total_sum=-132294.0`；日志 `filter_groups/evicted_samples` 每步 `88/57/108/116/181/62/109/53/107/59`（合计 **940** 个零方差组被丢弃）；`trajectories=8221`；`infra_5xx_true=4`、`log_error_lines=10`；cross-check consistent/exact=true；checkpoints/global_step_10 已同步 Drive |
+| G (`b_max=0.20`, mixed) / D (`b_exec=false`, mixed) / resume 2+2 / AWM-Unseen sanity | **待跑** | — | — | — | 按 §4 清单继续 |
 
 ### 1.2 历史 1×L4 阶段归档（仅作前期初筛，不与 A100 混算）
 
@@ -53,6 +54,7 @@
   - `actor_metrics` & 异步：176/176 行 `rsc_tis, fallback=0, sc_support_aligned_min=0.99999994, unknown=0, l_norm=512`；697/697 `topk_check` 通过；`version_span` 分布 `0:445 / 1:188 / 2:44 / 3:20`（`staleness mean=0.482, max=3`）；`ESS=0.9990, ppo_kl=0.00077, grad_norm=0.0131`。
 - **Arm B（10 步完整，summary `bf90051e...`）**：`total_groups=80, kept_groups=6, kept_records=48, zero_var_groups=74, dropped_zero_var_groups=74, zero_var_groups_with_signal=0, adv_nonzero_frac=0.6, advantages_abs_sum_total=19094.0, net_group_adv_mass_total_sum=-12179.25`；`rows_adv_nonzero=6/10`（indices `[2,3,4,5,6,7]`），严格零优势 4/10；turn_diag：hard 807 轮 nonzero 2.7%（mean `-0.0056`）、exec 2385 轮 positive 1.26%、good 1314 轮 positive 8.5%；TACA 缺失字段 `null`；交叉核验 consistent/exact=true。H1 源码修复在 A100 真实生效（不再补 0、不误报 `b_exec_enabled`）。
 - **E1 `filter_groups.enable=true, metric=turn_metric`（10 步完整，summary `08630802...`）**：`total/kept=80/80`、`zero_var=73/80`、`with_signal=73/73`、`dropped_zero_var=0`、10/10 步非零、`adv_nonzero_frac=0.5310`、`advantages_abs_sum_total=46300.14`、`net_group_adv_mass_total_sum=-35368.76`；turn_diag：hard 1109 轮 100% 非零（mean `-0.259`）、exec 1687 轮 nonzero 4.5%（positive 0）、good 1247 轮 positive 13.3%；日志 `training/filter_groups/evicted_samples` 非零步 1/2/3/4/5/7/8/10 = 2/4/1/1/5/2/4/4，且每步 `kept_groups=8/8`；`topk 885/885`、`infra_5xx_true=2`（含可恢复 zero-schema 单 prompt 错误）、`evicted_samples=1`、cross-check consistent/exact=true → H2 `turn_metric` 保留含 hard 信号零方差组在 A100 GPU 生效。
+- **E2 `filter_groups.enable=true, metric=r_task`（10 步完整，summary `097e8d97...`）与 E1 对照（dry-run 仅 `algorithm.filter_groups.metric` 差异）**：`total/kept=80/80`、`zero_var=0/80`、`with_signal=0`、10/10 步非零、`adv_nonzero_frac=0.9365`、`advantages_abs_sum_total=234611.4`、`net_group_adv_mass_total_sum=-132294.0`；turn_diag：hard 238 轮 100% 非零（mean `-0.737`）、exec 3242 轮 nonzero 85.1%（positive 0）、good 2306 轮 positive 45.6%（mean `+0.072`）；日志 `filter_groups/evicted_samples` 每步 `88/57/108/116/181/62/109/53/107/59`（合计 **940** 个零方差组被丢弃），每步仍 `kept_groups=8/8`；`topk 8221/8221`、`infra_5xx_true=4`、`log_error_lines=10`（可恢复 per-prompt 错误）、cross-check consistent/exact=true；wall `5580.7s`（`trajectories=8221` vs E1 `885`，平均 ~5.9× 轨迹/步时，r_task 过滤重采样开销）→ **H2 对照成立**：`turn_metric` 保留含 hard 零方差组（E1 kept 73 个零方差组且全部含 hard 信号），`r_task` 全部丢弃（E2 仅保留 80 个 mixed 组）。
 
 ---
 
@@ -73,14 +75,14 @@
 - [x] **Stage 1 已完成（2026-12-17 07:45 UTC）**：新 A100-40GB 运行时 `33bdd610d693` 恢复资产/venv/AWM；用最新 `summarize_run.py` 重算 A/B/C/Arm1/Arm2a/E1 六份 summary 并同步 Drive，新 SHA 见 §1.1/§5.1；E1 首次生成 `validation_summary.json`。
 - [x] **继续完成**：`a100_qwen17_rl_B_group_centered_s2026`（10 步）**已完成并汇总**（wall 1220.2s；`kept_groups=6/80`、`kept_records=48`、`zero_var=74/80` 全部丢弃、`with_signal=0`、6/10 步非零 indices `[2,3,4,5,6,7]`、4 步严格零优势；TACA 字段为 `null`；summary 重算 `bf90051e...`）。
 - [x] **P0 排坑 1（Arm 1 & Arm 2a）**：**已完成**：Arm 1 `arm1_dapo`/ppo_clip 3 步 rc0（wall 505.9s，`loss_modes=['ppo_clip']`、native_ppo_clip_loss、tis_cap=None、fallback=false、topk 238/238，1 次可恢复 zero-schema 错误）；Arm 2a `arm2a_sfc`/sfc_kl 3 步 rc0（wall 500.9s，`loss_modes=['sfc_kl']`、sfc_beta_0=0.08、tis_cap=None、fallback=false、topk 223/223、0 日志错误）。M1/M5 GPU 实测通过。
-- [x] **P0 排坑 2（Scheme B H2）部分完成**：E1 `turn_metric` 10 步已完成并生成 summary（`08630802...`）：`kept_groups=8/8`、`zero_var=73/80`、`with_signal=73/73`、10/10 非零、`adv_nonzero_frac=0.5310`、`net_total_sum=-35368.76`；`filter_groups/evicted_samples` 非零步 1/2/3/4/5/7/8/10；含 1 次可恢复 zero-schema 错误；**E2 `r_task` 尚未跑**。
+- [x] **P0 排坑 2（Scheme B H2）已完成**：E1 `turn_metric` 10 步已完成并生成 summary（`08630802...`）：`kept_groups=8/8`、`zero_var=73/80`、`with_signal=73/73`、10/10 非零、`adv_nonzero_frac=0.5310`、`net_total_sum=-35368.76`；`filter_groups/evicted_samples` 非零步 1/2/3/4/5/7/8/10；含 1 次可恢复 zero-schema 错误。**E2 `r_task` 10 步已完成**（summary `097e8d97...`）：每步日志过滤零方差组 `88/57/108/116/181/62/109/53/107/59`（合计 940），仅保留 80 个 mixed 组、`zero_var=0/80`、`with_signal=0`、10/10 非零、`adv_nonzero_frac=0.9365`、`net_total_sum=-132294.0`、`trajectories=8221`、wall `5580.7s`；H2 对照成立。
 - [x] **P0 排坑 3（mixed 池）部分完成**：已由 898 满 K=8 候选构建 `pool_1p7b_mixed`（300 题，normal255+boundary45；mixed146/48.7%、frontier154、all_pass0、dropped0、zero_unseen verified；`pool_jsonl_sha256=4c6a080b...`，已同步 Drive）；**G `b_max=0.20` 与 D `b_exec_enabled=false` 10 步尚未跑（暂停）**。
 - [x] **P0 排坑 4（工程闭环）部分完成**：`verl.model_merger --backend fsdp` 对 Arm A `global_step_10` 导出成功（`merged_global_step_10` 3.3G；`lora_adapter/adapter_config.json` `r=32, lora_alpha=32`，adapter 392 keys / base 311 keys）；**坑点：输出为 base model + 独立 lora_adapter，未自动合入 `model.safetensors`**，vLLM 前需 PEFT merge 或显式加载 adapter。`resume_mode=auto` 2+2 步测试尚未跑（暂停）；`summarize_run.py` 两缺陷已修（`a23e54c`/`3883e08`）并单测通过，旧 summary 待重算。
 - **裁剪项（不做/暂停）**：不再在 frontier_1200 扩跑 40–60 步或双 seed C/D/F；1.7B AWM-Unseen-250 Base+A sanity 仅在 merger 跑通且有余量时进行（当前暂停）；E2/G/D/resume 待恢复。
 
 ---
 
-## 5. 窗口续记（2026-12-17 07:45 UTC，新运行时恢复与 Stage 1 重算）
+## 5. 窗口续记（2026-12-17 09:35 UTC，Stage 1 重算 + E2 完成）
 
 ### 5.1 已完成并同步 Drive 的 run
 
@@ -92,6 +94,7 @@
 | `a100_qwen17_rl_arm1_ppo_clip_s2026` | completed rc0 | 3 | 505.9 | `7963db9eadb75e41...`（旧 `5651c921...`） | ppo_clip：actor loss_modes=['ppo_clip']、native_ppo_clip_loss、tis_cap=None、fallback=false、l_norm512、topk238/238、with_signal16、support aligned；1 次可恢复 zero-schema evicted |
 | `a100_qwen17_rl_arm2a_sfc_kl_s2026` | completed rc0 | 3 | 500.9 | `bfd9f55f5841eb36...`（旧 `bff0dcd0...`） | sfc_kl：loss_modes=['sfc_kl']、sfc_beta_0/t=0.08、tis_cap=None、rsc_beta=None、fallback=false、topk223/223、with_signal17、0 错误 |
 | `a100_qwen17_rl_E1_filter_turnmetric_s2026` | completed rc0 | 10 | 1345.1 | `08630802a98aa6fc...`（首次生成） | E1 turn_metric：kept_groups 8/8、total/kept 80/80、zero_var 73/80、with_signal 73/73、10/10 非零、adv_nonzero_frac .5310、net_total -35368.76、hard 1109 轮 100% 非零；`filter_groups/evicted_samples` 步 1/2/3/4/5/7/8/10；cross-check consistent/exact=true；`evicted=1`、`infra_5xx_true=2` |
+| `a100_qwen17_rl_E2_filter_rtask_s2026` | completed rc0 | 10 | 5580.7 | `097e8d97d2dcddcb...`（首次生成） | E2 r_task：total/kept 80/80、zero_var 0/80、with_signal 0、10/10 非零、adv_nonzero_frac .9365、net_total -132294.0；日志 filter_groups 过滤 940 个零方差组（每步 88/57/108/116/181/62/109/53/107/59）；trajectories 8221、topk 8221/8221、infra_5xx_true 4、wall 5580.7s（约 E1 4.15×）；H2 对照成立 |
 
 ### 5.2 产物与边界
 
@@ -103,7 +106,7 @@
 ### 5.3 恢复后的待做清单（严格按审查优先级）
 
 1. [x] 新运行时已恢复；已用最新 `summarize_run.py` 重算 A/B/C/Arm1/Arm2a/E1 六份 summary，新 SHA 已回填本报告/`HANDOFF_A100_1P7B.md` 并同步 Drive。
-2. E2（`filter_groups.enable=true, metric=r_task`，10 步）与 E1 对照，验证 H2 丢弃零方差组 vs turn_metric 保留 hard 组。
+2. [x] E2（`filter_groups.enable=true, metric=r_task`，10 步）与 E1 对照已完成：E2 summary `097e8d97...`，日志过滤 940 个零方差组、仅保留 80 个 mixed 组（`zero_var=0/80`、`adv_nonzero_frac=.9365`），E1 保留含 hard 信号零方差组 73/73；H2 语义验证通过。
 3. 在 `pool_1p7b_mixed` 上跑 G（`b_max=0.20`）与 D（`b_exec_enabled=false`）各 10 步，检验 `taca_b_x_z > 0`、`b_x_applied_groups > 0` 与 exec 轮优势分布变化。
 4. `resume_mode=auto` 2+2 步测试：先备份 `verl_run.log` 到 `_runtime_evidence_superseded/<ts>/`，确认 `evidence_segments` 合并去重、steps=4 完整、无重复证据。
 5. 若有 Ab 余量：1.7B AWM-Unseen-250 Base + A checkpoint sanity（先做 PEFT merge 或显式 adapter 加载，禁止把未合并 base 当 merged 结果）。
