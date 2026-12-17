@@ -1,6 +1,6 @@
 # AsyncMCP-RL-v2：Qwen3-1.7B 实验分析、机制排查与数据验证报告
 
-> **窗口归属**：1.7B 打磨窗口（`colab-mcp-2`，A100-SXM4-40GB）｜**审查基准时间**：2026-12-17 05:14 UTC｜**窗口续记更新时间**：2026-12-17 11:36 UTC（Stage 1 重算 + E2/G 已完成；自动化剩余流水线 D/resume/eval 已于 10:45 UTC 全部完成并在 Drive 核验回填）  
+> **窗口归属**：1.7B 打磨窗口（`colab-mcp-2`，A100-SXM4-40GB）｜**审查基准时间**：2026-12-17 05:14 UTC｜**窗口续记更新时间**：2026-12-17 13:36 UTC（Stage 1 重算 + E2/G/D/resume/eval/merge 全部完成并核验；无 4×4090 实机 → 单卡 Colab 使命收束；4B Arm B 在跑 step 38/80，自动化接管后续 merge/eval）  
 > **阶段定位**：**算法机制验证、消融排坑与工程闭环预演**（Base `Qwen3-1.7B`，无 SFT，`enable_thinking=false`）。所有 L4 与 A100 1.7B 结果均为 preliminary / 排坑证据，**不替代 4B，不写入论文主表**。  
 > **使用说明**：本文件由独立审查窗口底稿落盘至仓库并随后续实验更新；当前已完成 A/B/C、Arm1/2a、E1/E2（含 summary 重算）、G、D、resume 2+2、PEFT merge 与 Base/ArmA AWM-Unseen-250 sanity 预演；全自动流水线最终结果与 SHA 见 §5.5，1.7B 配置卡与 4B S* 路线建议见 §6。
 
@@ -166,3 +166,22 @@
 3. **正式 80-step 主对比（优先级 1，方案 A）**：`Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，`pool_frontier_1200`，`algorithm.filter_groups.enable=false`（`metric=r_task` 默认），`save_freq=10`、`watch_run.py --sync-every-steps 10`、`resume_mode=auto`；完结即用锁定 `16384/24576`、`concurrency=48`、`enable_thinking=false`、`T=0.6`、4 seeds 跑配对 `AWM-Unseen-250`（`--paired-baseline-dir runs/base_awm_unseen_20t_16k`）。关键两臂同硬件配对。
 4. **方案 B / 机制消融（优先级 2，按预算）**：`filter_groups.enable=true` 对照 `metric=turn_metric`（修复后 H2：仅编码 hard bits 0..19，仅过滤 r_task 零方差且全组 hard_mask==0 的组）vs `metric=r_task`；`b_max=0.20`、`c_hard=0`、`b_exec_enabled=false`；`Arm 1 (ppo_clip)` / `Arm 2a (sfc_kl)` 短跑验证后按预算扩展；所有变体保留锁定预算/种子记录到 manifest。
 5. **评测与文档**：AWM-Unseen-250 配对主证后，finalist 增测 BFCL v4 Path B（20 类 raw accuracy，不冒充官方加权 Overall）与 τ²-bench；并行 4B 结束后按 `HANDOFF_A100_1P7B.md §6` 合并主文档并新增 `DEC-031`。**诚实门槛**：1.7B 已证明机制/工程链路可用（A 保留零方差组 hard 信号、D 改变 exec 分布、E1/E2 验证 H2、resume/PEFT/eval 全通），但 1.7B 10 步 eval 无质量增益；4B 主证须靠正式 80-step 与配对评测给出，不能引用 1.7B 数字替代。
+
+---
+
+## 7. 单卡 Colab 使命收束与正收益判断（2026-12-17 13:36 UTC）
+
+- **用户决策/边界**：当前**没有 4×4090 实机**；先把单卡能检验的都检验完、确认算法机制对待即可，**Colab 单卡使命收束**，4×4090 正式主矩阵暂缓（待硬件到位且 B1/B3/B5 清零后再做 P0-0 2-step probe）。
+- **单卡已完成范围**：
+  - **1.7B（`colab-mcp-2`）**：9 次 2-step probe、10 步 A/B/C/E1/E2/G/D、3 步 Arm1/Arm2a、`resume_mode=auto` 2+2、Arm A `global_step_10` `verl.model_merger` + PEFT `merge_and_unload`（`lora_alpha=32,r=32`）、Base/ArmA AWM-Unseen-250 sanity（`concurrency=48, thinking=false`）全部已完成并同步 Drive；文档 SHA 与配置卡见 §1/§5.5/§6。**1.7B 没有待补单卡实验。**
+  - **4B（`colab-mcp-3`，A100-40GB host `3dfb81fe639e`）**：Arm A `qwen4b_arm2b_gvpo_80step` 已 80/80 `rc=0` 完成（`validation_summary.json` SHA `6b2f4331359d7fb3...`，wall `13772.7s`；`adv_hook` 80/80 aligned，`total/kept=640/640`、`zero_var=395`、`with_signal=107`、`adv_nonzero_frac=0.4106`、`hard` 919 轮 mean `-0.524`/`exec` 3,072 轮 positive 0%/`good` 21,013 轮 positive 19.8%；`topk 5163/5163`、`infra_5xx_true=2`（未入 advantage）、`fallback=0`、`sc_support_aligned_min≈1.0`、actor peak `17.65 GB`、GPU 心跳峰值 `38,961/40,960 MiB`）。Arm B `qwen4b_arm2b_group_centered_80step` 已按 §10.2 恢复并**干净重跑**（旧启动残留归档 `_aborted_runtime_reset`，仅 1 adv_hook/13 actor/116 traj 无 checkpoint）：11:48:35 UTC 启动，**13:36 UTC 为 step 38/80（0 ERROR/OOM，GPU 100%，`global_step_10/20/30` 与证据已同步 Drive）**，manifest 核验 `init_model=S*`、仅 `advantage_mode=group_centered` 与 Arm A 不同；预计 ~15:30 UTC 完成。
+- **根据数据还想要什么（剩余唯一动作）**：
+  1. 等 Arm B 80/80 完成后，由后台 `/content/automation_4b_remaining.py` 自动执行 `summarize_run.py` + Drive 校验 → Arm A/B `global_step_80` 的 `verl.model_merger` + PEFT merge（核验 `lora_alpha=32`）→ 两臂配对 `AWM-Unseen-250` 评测（`configs/eval/awm_unseen.yaml`、`--paired-baseline-dir runs/base_awm_unseen_20t_16k`、`concurrency=24`、`16384/24576`、`T=0.6`、4 seeds）→ 写 Drive `runs/qwen4b_stage3_4_automation_summary.json`；
+  2. 审阅 Arm A/B 的 `Avg@4`、paired CI、`protocol_error`、`non_protocol_error_pass_rate`、`n_infra_errors`、`dev_shm_leak` 以及与 Base `17.40%` / `S*` `20.70%` 对照，作为单卡正收益的最终判定；
+  3. **不再新增单卡训练臂**（1.7B 已全部完成；不在 A100-40GB 扩跑 4B C/D/E/F/G；也不补跑 G 的 `b_x_z`——`bar_A_good_tool>0` 属机制如实记录）；4×4090 需待实机与 B3/B5 清零。
+- **正收益现状（诚实口径，截至 13:36 UTC）**：
+  - **已有明确正收益**：**S2-Hybrid（`S*`）SFT 相对 Base `+3.30 pp` `[+1.77,+5.00]`（`17.40%→20.70%`，强统计显著；`S1 +1.80 pp`）**，这是 4B 路线的正收益锚点（SFT 阶段）。
+  - **1.7B RL sanity 无统计显著增益**：Base `11.20%` vs ArmA step10 `11.10%`，paired diff `-0.10 pp` CI `[-0.71,+0.49]`；10 步 RL 仅用于机制/工程闭环，不能据此说 RL 正收益。
+  - **4B RL Arm A/B 最终增益待评测**：Arm A 训练机制稳定且 `adv_hook` 80/80 对齐；Arm B 38/80 进行中（机制侧 `group_centered` 只保留 mixed 组、`kept_groups` 约 3.1/8、`ppo_kl≈0.0019`、`ESS≈0.9968`、`grad_norm≈0.043` 稳定）；**在配对 AWM-Unseen-250 出分前不预判 RL 正收益，待自动化完成后回填真实数字**。
+  - **4×4090 放行门槛状态**：B2（1.7B 四路径 GPU 冒烟）、B4（summarize 修复 + resume 2+2 实测）已清零；**B1 未清零**（等 4B Arm B + A/B merge/eval）、**B3 未清零**（`autodl_4x4090.yaml` 仍缺显式 `fsdp2+bf16` 覆盖，且无 4×4090 实机/P0-0 probe）、**B5 未清零**（`environment.lock` 仍缺 `streaming_dataloader.py` 哈希，需干净 commit `git_dirty=false`）。因此当前明确 **NO-GO 4×4090，单卡收束。**
+- **文档维护**：本次仅更新 `EXP_1P7B_REPORT.md`、`HANDOFF_A100_1P7B.md`（及 gitignored `.handoff.md`）；未触碰 `EXP_4B_REPORT.md` / `HANDOFF_4B.md` / `PLAN_4X4090_MATRIX_AND_BUDGET.md` 或主 `HANDOFF.md` / `DECISIONS.md` / `TUNING_AND_PITFALLS.md`（并行 4B 文档待 4B 最终结果或明确授权后合并）。
