@@ -188,3 +188,63 @@ A、B 两臂必须在同一台 A100-40GB runtime、顺序执行、使用同一 p
   - **轨迹证据**：`5163` 行（含异步预取/退出在途）；`boundary_modes normal 4285 / state_deficient 323 / param_missing 250 / tool_missing 305`；`topk_check 5163/5163` 通过、`infra_5xx_true=2`（`scr_2026_02400_operations_management_3_0_normal` step37、`scr_2026_01441_billing_and_invoicing_2_3_normal` step75，均 `r_task=null`/未进入 advantage，`adv/dropped_5xx=0`）、`max_turns_reached=50`、`verified_true=770`、`had_hallucinated_tool=99`；`version_span 0:1995/1:2457/2:587/3:111/4:11/5:1/6:1`，`trajectory_spans 1:1995/2:2457/3:587/4:111/5:11/6:1/7:1`，`staleness mean=0.7784/max=6.0`；`log_error_line_count=4`（2 次可恢复 per-prompt 错误：04:17:54 uid `79bc1c1c…`、06:16:27 uid `5ccb9081…`，对应 step 39/79 `evicted_samples=1.0`；watchdog `recoverable_log_error_ignored` 各 2 条，未中断训练）。
   - **训练批 reward 10 步块**：`-0.623 / -0.687 / -0.726 / -0.405 / -0.531 / -0.578 / -0.491 / -0.527`（前 30 步 mean -0.679，31-80 步 mean -0.511；非单调，仅作训练侧曲线，不等于 AWM-Unseen 提升）。
 - **Arm B 已启动**：`qwen4b_arm2b_group_centered_80step`（2026-12-17 06:29:57 UTC，AWM 新 PID `179356`、health ok/`active_sessions=0`；watchdog PID `179500`，sync daemon PID `179501`）；与 Arm A 的 composed config 除输出/默认目录外**唯一差异为 `gate5b.advantage_mode: gvpo_taca → group_centered`**；`manifest` 已核验：`resume_mode=auto`、`steps=80`、`batch/mini=8/8`、`n=8`、`util=0.70`、`init_model=S*`、`gate5b.loss_mode=rsc_tis`、`b_max=0.0`、`c_hard=0.25`、`b_exec_enabled=true`、`filter_groups.enable=false`、`seed=2026`、`lora_alpha=32`。
+
+---
+
+## 10. 暂停交接（2026-12-17 06:35 UTC，用户指示“先不跑了”，等待重新分配 A100 runtime）
+
+### 10.1 当前状态与已完成资产
+- **用户指示暂停**；不再启动任何训练/评测/同步任务。当前 **无任何运行中的训练、AWM server、同步守护进程**。
+- **关键事件**：Arm B 于 06:29:57 UTC 启动后约 1–3 分钟，原 A100-40GB runtime（host `aaa5182cde08`）被 Colab 回收/替换为 **CPU-only runtime**（新 host `6975a6d08621`，`COLAB_IMAGE_TYPE=cpu`、`COLAB_GPU=''`、无 `/dev/nvidia*`、无 `nvidia-smi`、Python 3.13、`/content` 为空盘、`/root/.venvs` 与 `/content/AsyncMCP-RL-v2` 消失）。**Arm B 未完成任何训练步，无有效 Arm B 结果**；旧 runtime 上的本地文件（含 Arm B 启动证据）不可访问，不得将其计入实验。
+- **Arm A 已完整完成并安全落盘 Drive**（唯一有效 4B RL 结果）：
+  - `runs/qwen4b_arm2b_gvpo_80step/`（Drive）：`validation_summary.json` SHA256 `6b2f4331359d7fb37a7af473808287072faf118bce44045be93c80e579bc0527`、`manifest.json`、`composed_config.yaml`、`verl_run.log`、`watchdog_summary.json`、`_runtime_evidence/`、`checkpoints/global_step_10..80`、`latest_checkpointed_iteration.txt`；80/80、`rc=0`、wall `13772.72s`、0 OOM/0 fatal、2 次可恢复 per-prompt 错误（step 39/79 `evicted_samples=1.0`）。
+  - 其他已完成证据：`runs/qwen4b_preflight_dryrun/`、`runs/qwen4b_a100_probe_n8/`、`runs/qwen4b_a100_probe_n8_b8_util70/`；aborted 归档 `runs/qwen4b_arm2b_gvpo_80step_aborted_lowmem_start/`。
+  - Drive 恢复资产：`runs/arm0_sft_s2/model/merged`（`S*`）、`hf_cache/Qwen3-4B-Instruct-2507`、`runs/pool_frontier_1200/pool_frontier_1200.jsonl`、`runs/pool_mixed_pure/pool_mixed_292.jsonl`、`awm_data/`、`repos/OpenEnv.tar.gz`、`runs/base_awm_unseen_20t_16k/`、`artifacts/awm_unseen_250.csv` + `awm_train_candidates.csv`。
+- **文档已 push**：`EXP_4B_REPORT.md`、`PLAN_4X4090_MATRIX_AND_BUDGET.md`、`HANDOFF_4B.md`（commit `bc511a7`，1.7B 窗口后续 commit `f74cf30` 已在远端 `main`）；未触碰 `EXP_1P7B_REPORT.md` / `HANDOFF_A100_1P7B.md`。
+- **未完成（待恢复）**：Arm B 80 步、Arm A/B `global_step_80` 的 `verl.model_merger` 导出 + `lora_alpha==32` 核验、两臂配对 `AWM-Unseen-250` 评测（Base 17.40% / S* 20.70% 对照）与 A vs B 最终汇总。**4×4090 放行 P0 门槛 B1 仍未清零**。
+
+### 10.2 下一窗口恢复步骤（必须严格隔离 colab-mcp-3，不得使用 colab-mcp-2 / 1.7B 窗口）
+1. **重新获取 A100**：请用户/总控给 `colab-mcp-3` 重新分配独立 A100 runtime（40GB 或 80GB；若 80GB 如实记录，不与 40GB 混算）。先核验 `nvidia-smi --query-gpu=name,memory.total`、hostname、uptime、`/content`、Drive 挂载；若仍 CPU-only 立即报告，不开跑。
+2. **挂载/环境/资产恢复**：
+   - `from google.colab import drive; drive.mount('/content/drive', force_remount=True)`；`git clone https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git /content/AsyncMCP-RL-v2`（HEAD 至少含 `f74cf30`/`bc511a7`）。
+   - 用 `uv` 建 `/root/.venvs/gate5b-verl` 与 `gate5b-openenv`（参考 §9.1 与 `scripts/bootstrap_repro_env.py --print-install-commands` + `TUNING_AND_PITFALLS.md` §1；装 vllm 等非 `--no-deps` 步骤必须带 `--extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match` 并锁 `torch==2.14.0+cu130`；flash_attn 用 `v0.10.0` 预编译 wheel）；跑 `bootstrap_repro_env.py --check-env --profile verl/openenv` 与 live import。
+   - 恢复资产到 `/content`：S* → `/content/AsyncMCP-RL-v2/runs/arm0_sft_s2/model/merged`；4B base → `/content/hf_models/Qwen3-4B-Instruct-2507`；`pool_frontier_1200.jsonl` → `/content/runs/pool_frontier_1200/`；`pool_mixed_292.jsonl` → `/content/runs/pool_mixed_pure/`；`awm_data` → `/content/awm_data`；`OpenEnv.tar.gz` 解压到 `/content`（得 `/content/OpenEnv`，验证 `git rev-parse HEAD = be4c71432b20570e2748c1c940ab942850a5ee60`）；`base_awm_unseen_20t_16k` → `/content/runs/base_awm_unseen_20t_16k`；冻结 CSV → `/content/frozen_csv/`（`awm_unseen_250.csv` SHA `546c4634…`、`awm_train_candidates.csv` SHA `f590c265…`）。
+   - 为后续 merge/eval，把 Drive `runs/qwen4b_arm2b_gvpo_80step/`（至少 `checkpoints/global_step_80/`、`manifest.json`、`composed_config.yaml`、`validation_summary.json`、`_runtime_evidence/`）拷回 `/content/runs/qwen4b_arm2b_gvpo_80step/`。
+3. **启动干净 AWM server**（`gate5b-openenv`）：`scripts/awm_env_server.py --openenv-dir /content/OpenEnv --awm-data-dir /content/awm_data --host 127.0.0.1 --port 18900 --shm-root /dev/shm --session-ttl-sec 600`，等 `/health` `ok=true`、`active_sessions=0`。
+4. **重跑 Arm B（同锁参，仅 `group_centered`）**：先检查 Drive `runs/qwen4b_arm2b_group_centered_80step` 是否残留 06:29 启动的配置文件；若只有 manifest/config/watchdog 且无任何步数/checkpoint（预计），归档为 `qwen4b_arm2b_group_centered_80step_aborted_runtime_reset`（本地/Drive），避免与新一轮混淆。
+   - 命令（`cwd=/content/AsyncMCP-RL-v2`，环境变量 `GATE5B_AWM_SERVER_URL=http://127.0.0.1:18900 GATE5B_SHM_DIR=/dev/shm PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES=0`）：
+     ```text
+     /root/.venvs/gate5b-verl/bin/python scripts/watch_run.py \
+       --run-id qwen4b_arm2b_group_centered_80step \
+       --run-dir /content/runs/qwen4b_arm2b_group_centered_80step \
+       --drive-dir /content/drive/MyDrive/AsyncMCP-RL/runs/qwen4b_arm2b_group_centered_80step \
+       --awm-url http://127.0.0.1:18900 --gpu-index 0 --sync-every-steps 10 \
+       --startup-timeout 600 --stall-timeout 900 --gpu-idle-timeout 600 \
+       --health-interval 20 --poll-interval 2 -- \
+       /root/.venvs/gate5b-verl/bin/python scripts/train_verl.py \
+         --hardware colab_1x_a100_40g --arm arm2b_rsc --steps 80 \
+         --verl-dir /content/AsyncMCP-RL-v2/verl \
+         --train-files /content/runs/pool_frontier_1200/pool_frontier_1200.jsonl \
+         --val-files /content/runs/pool_mixed_pure/pool_mixed_292.jsonl \
+         --out-dir /content/runs/qwen4b_arm2b_group_centered_80step \
+         --override data.train_batch_size=8 \
+         --override actor_rollout_ref.actor.ppo_mini_batch_size=8 \
+         --override actor_rollout_ref.rollout.gpu_memory_utilization=0.70 \
+         --override trainer.default_local_dir=/content/runs/qwen4b_arm2b_group_centered_80step/checkpoints \
+         --override trainer.resume_mode=auto --override trainer.save_freq=10 \
+         --override gate5b.advantage_mode=group_centered --override gate5b.b_max=0.0 \
+         --override gate5b.c_hard=0.25 --override gate5b.b_exec_enabled=true \
+         --override algorithm.filter_groups.enable=false \
+         --override gate5b.loss_mode=rsc_tis --override gate5b.beta=0.01 --override gate5b.lambda_leak=0.5
+     ```
+   - **必须另起独立 rsync 守护**（45s 一次 `rsync -a --timeout=300 <run_dir>/ <drive_dir>/`）：`watch_run.py` 的 progress 以 `max_step_marker` 优先，首段行数进度会提前占用 bucket 1，导致 `global_step_10` 等 checkpoint 可能延迟到 step 20 才自动 sync；另请持续监控显存峰值（Arm A 实测 38,961/40,960 MiB = 95.1%）。
+   - 启动后立即核验 manifest：`init_model.path` 为 S*、`trainer_mode=colocate_async`、`batch/mini=8/8`、`rollout_n=8`、`util=0.70`、`offload=false`、`gate5b.advantage_mode=group_centered`、其余与 Arm A 一致（composed config 全字段 diff 仅 `gate5b.advantage_mode` 与输出目录）；预估 ~3.5–4h。
+5. **Arm B 完成后汇总**：`summarize_run.py --run-dir /content/runs/qwen4b_arm2b_group_centered_80step --hardware colab_1x_a100_40g`，同步 Drive。若中途触发 `resume_mode=auto`：当前 `scripts/summarize_run.py` 未合并 `_runtime_evidence_superseded/`（见 `PLAN_4X4090_MATRIX_AND_BUDGET.md` B4），须先修复或在汇总时跨段按 `step/uid` 去重合并后核验（否则会丢前半段证据）。
+6. **导出合并 + lora_alpha 核验（Arm A & B 各自 `global_step_80`）**：
+   - 先 `python -m verl.model_merger merge --help` 确认参数；预期：`/root/.venvs/gate5b-verl/bin/python -m verl.model_merger merge --backend fsdp --local_dir /content/runs/<run>/checkpoints/global_step_80/actor --target_dir /content/runs/<run>/merged_global_step_80`（Arm A 需先从 Drive 拷回 `global_step_80`）。
+   - 清点输出权重/tokenizer/config，核验 `lora_alpha==32`/meta（`lora_train_meta.json`、合并后 config、如有 `gate5b_merge_meta.json`）并记录每个输出文件 SHA256、同步 Drive。
+7. **配对 AWM-Unseen-250 评测（Arm A & B，锁定 16384/24576、T=0.6、4 seeds）**：
+   - 在独立 vLLM（`gate5b-verl`：`vllm serve <merged_dir> --served-model-name <eval_model_name> --host 127.0.0.1 --port 8000 --max-model-len 24576 --dtype bfloat16 --enable-prefix-caching --gpu-memory-utilization 0.80`，40GB 可用；记录实际 util/concurrency；base 实测曾用 util0.90/concurrency48 on 80GB，40GB 建议先 concurrency 24–48 并观察显存）。
+   - 用 `gate5b-openenv` python 跑：`scripts/eval_base_awm_unseen.py --config /content/AsyncMCP-RL-v2/configs/eval/awm_unseen.yaml --csv /content/frozen_csv/awm_unseen_250.csv --out-dir /content/runs/<eval_run_id> --model <eval_model_name> --local-model-path <merged_dir> --server http://127.0.0.1:8000 --openenv-dir /content/OpenEnv --awm-data-dir /content/awm_data --paired-baseline-dir /content/AsyncMCP-RL-v2/runs/base_awm_unseen_20t_16k`（Seed/TopK/预算走 config 默认；如需要显式 `--concurrency`）。记录 `avg_at_4`（`Avg@4`）、`paired_cluster_ratio_bootstrap` CI、`protocol_error_count`、`non_protocol_error_pass_rate`、`n_infra_errors`、`dev_shm_leak`、`wall_sec`，以及相对 S* `20.70%`（`runs/s2_sft_awm_unseen_20t_16k/summary.json`）对照；同步 Drive。
+8. **收尾**：更新 `EXP_4B_REPORT.md`/`HANDOFF_4B.md`（A vs B 机制 + 配对评测分，作为 4×4090 前是否调参决策依据），同步证据 Drive；`git fetch https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git main` → 只暂存本窗口三份文档（**绝不提交/修改 1.7B 窗口的 `EXP_1P7B_REPORT.md`、`HANDOFF_A100_1P7B.md`**）→ HTTPS push `HEAD:main`（SSH 偶发 connection closed，勿用 SSH）。
+- **禁止项提醒**：不在 A100-40GB 扩跑 C/D/E/F/G；不把 A100-40GB 结果混入 4×4090 论文主表；上 4×4090 前必须修复 `configs/hardware/autodl_4x4090.yaml` 的 `fsdp+fp32+offload=true` 默认并重做 2-step probe；继续只用 `colab-mcp-3`。
