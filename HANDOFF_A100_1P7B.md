@@ -8,7 +8,9 @@
 
 - **已完成**：A100-40GB 运行时/Drive 恢复；9 个 Qwen3-1.7B Base `colocate_async` 2-step probe（4 组 batch×watermark 矩阵 + 2 个 actor token 预算 + 3 个显存/批 token 利用率测试）；全部 `rc=0`、`watchdog=success`、0 OOM、0 preempt、`topk_check` 全通过；阶段总表已同步 Drive。
 - **RL 配置已锁定**：`batch/mini=8 / n=8 / watermark=1 / util=0.65 / ppo_max_token_len_per_gpu=24576 / rollout.max_num_batched_tokens=24576`，其余锁定项不变（见 §2）。
-- **下一阶段待执行**：① 用 1.7B Base 真实 **K=8** screening 标定并构建 `pool_1p7b_mixed`（独立 vLLM 采用高 util≈0.88–0.90 + 高并发，把 A100 吃满）；② frontier + `pool_1p7b_mixed` 上跑 A/B/C/D（A/B ≥2 seeds）、G/E/F；③ 1.7B Base + 关键 checkpoint AWM-Unseen-250 评测预演；④ 冻结 1.7B 配置卡。
+- **K=8 标定 screening 已按用户优先级调整暂停**：`pool_1p7b_mixed_screening` 已落盘 **7184 条有效 rollout（898 个满 K=8 候选）** 并同步 Drive；已用该 898 题直接 merge/build 出 **`pool_1p7b_mixed`（300 题：normal 255/boundary 45，mixed 146、frontier(all_fail)154、all_pass=0、zero_unseen verified）** 并同步 Drive `runs/pool_1p7b_mixed`（`pool_jsonl_sha256=4c6a080b...`，`pool_meta_sha256=7747b1d5...`）；未补完剩余 368 候选（未改动 `data/frozen/`）。当前专注 **1.7B RL 机制验证与排坑**（见 §7）。
+- **下一阶段待执行**：① ✅ Arm 1（ppo_clip）/Arm 2a（sfc_kl）3 步 GPU 实测已完成；② E1 `turn_metric` 已在 1.7B 运行时完成 10 步并同步证据到 Drive（待重连后生成 validation_summary），E2 `r_task` 尚未跑；③ 在 `pool_1p7b_mixed` 上跑 G `b_max=0.20` 与 D `b_exec_enabled=false`（各 10 步）尚未跑；④ model_merger 已实测通过（见 §7.2），`resume_mode=auto` 2+2 步测试尚未跑；⑤ 按余量做 1.7B Base+A checkpoint AWM-Unseen-250 sanity（未跑）。
+- **暂停状态（2026-12-17 06:35 UTC 用户指示“先不跑了”）**：1.7B 侧目前无活跃训练/GPU 进程；E2/G/D/resume/eval 暂停等待恢复。完整文档已落盘 `EXP_1P7B_REPORT.md`（待最终合并）。
 
 ## 1. 已完成资产与环境（Colab A100-40GB）
 
@@ -67,6 +69,42 @@
 - **操作注意**：watchdog `watchdog.lock` 已验证能阻止同一 run_dir 重复启动（误触发第二次 `b8_w125` 时第二个 watchdog 立即以 `another watchdog is alive for this run_dir` 退出，首个运行不受影响）；每次只允许一个 probe 占用 GPU。
 
 ## 5. 下一步（按交接顺序）
+
+> **优先级更新（2026-12-17 04:xx UTC）**：用户指示暂停 1.7B K=8 全量 screening（已保留 7184 条有效 rollout 于 Drive `runs/pool_1p7b_mixed_screening`），当前专注 **1.7B RL 算法机制验证与排坑**（验证后如需再补建 `pool_1p7b_mixed`）。以下保留原计划供后续恢复。
+
+## 7. 1.7B RL 机制验证与排坑实验（A100-40GB，锁定配置）
+
+公共配置：Base Qwen3-1.7B、`arm0_rl`、`colocate_async`、batch/mini=8、n=8、watermark=1、util=0.65、offload 全 false、`fsdp2+bf16+lora.merge=true`、`enable_thinking=false`、`16384/24576`、`ppo_max_token_len_per_gpu=24576`、`rollout.max_num_batched_tokens=24576`、`save_freq=10`、`resume_mode=auto`、`watch_run.py --sync-every-steps 10` + Drive 同步。
+
+| 臂 | run_id | 池/seed | steps | 状态 | wall s | 关键机制结果 | summary_sha |
+|:--|:--|:--|--:|:--|--:|:--|:--|
+| A 默认 `gvpo_taca` | `a100_qwen17_rl_A_default_s2026` | frontier_1200 / 2026 | 10 | **completed rc0** | 1230.2（~105.8s/step；median 107.6s） | `topk 697/697`、0 OOM/preempt、`adv_hook 10/10` aligned、`total/kept=80/80`、`zero_var=75/80 (93.75%)`、`with_signal=56/75 (74.7%)`、`rows_adv_nonzero=10/10`、交叉核验一致、`adv_nonzero_frac=0.3103`、`net_mass_mean=-280.4`、`net_mass_total_sum=-22432.3`、hard 788 轮 100% 非零 (mean −0.256)、exec 2744 轮 nonzero 4.66%/positive 0、good 1124 轮 positive 7.1%、`taca_b_x_z=0`、`support_aligned_min≥0.99999994`、`fallback=false`、`l_norm=512`、`evicted_samples=1`（step10 可恢复 `_run_prompt` 错误）、跨版本 span max 4、staleness mean 0.482/max 3 | `b04c7675427d3732...` |
+| B `group_centered` | `a100_qwen17_rl_B_group_centered_s2026` | frontier_1200 / 2026 | 10 | **completed rc0** | 1220.2（~104.7s/step；median 105.8s） | `topk 689/689`、0 OOM/infra、`adv_hook 10/10` aligned；`total_groups=80`、**`kept_groups=6`（仅 mixed 组）**、`kept_records=48`、`zero_var=74/80` 全部 `dropped_zero_var=74`、`with_signal=0`、`rows_adv_nonzero=6/10`（indices `[2,3,4,5,6,7]`）、严格零优势 4/10、`advantages_abs_sum_total=19094.0`、`adv_nonzero_frac=0.6`、`net_group_adv_mass_mean=-1217.9`、`total_sum=-12179.25`；turn_diag：hard 807 轮 nonzero 2.7%（mean −0.0056，A 为 100%）、exec 2385 轮 positive 1.26%、good 1314 轮 positive 8.5%；TACA 缺失字段为 `null`（`taca_b_x_z_max/b_x_applied_groups=None`，不补 0）；`support_aligned_min≥0.99999994`、`fallback=false`、`l_norm=512`；跨版本 span max 4、staleness mean 0.507/max3；`evicted=0`、0 日志错误 | `1b65865a40138fa7...` |
+| C `c_hard=0` | `a100_qwen17_rl_C_chard0_s2026` | frontier_1200 / 2026 | 10 | **completed rc0** | 1227.0（~105.3s/step；median 110.2s） | `topk 695/695`、0 OOM、`adv_hook 10/10` aligned；`zero_var=76/80`、**`with_signal=0`**、`rows_adv_nonzero=3/10`（indices `[3,5,9]`）、严格零优势 7/10、`advantages_abs_sum_total=3508.35`、`adv_nonzero_frac=0.0273`、`net_mass_total_sum=-1311.97`（A 为 -22432.3）；turn_diag：hard 786 轮 nonzero 0.64%（A 为 100%）、exec 2495 轮 positive 0、good 1277 轮 positive 1.4%；`evicted_max=2`（可恢复 `_run_prompt` 错误）、`log_error_lines=6`；`support_aligned_min≥0.99999994`、`fallback=false`、`l_norm=512`；跨版本 span max 4、staleness mean 0.505/max3；关键口径注记：TACA 保留无信号零方差组时 kept_records>0 但 advantages_abs_sum 可为 0，独立交叉核验应验证 `adv_nonzero ⇒ kept_records>0` 并单报 exact_match（见 summarizer 修复 `a23e54c`/`3883e08`） | `95aebcc5c662b621...`（旧摘要脚本口径；最终重算后更新） |
+| Arm 1 `ppo_clip` | `a100_qwen17_rl_arm1_ppo_clip_s2026` | `arm1_dapo` / frontier_1200 / 2026 | 3 | **completed rc0** | 505.9（~110.7s/step） | M1/M5 GPU 实测通过：`loss_modes=['ppo_clip']`、actor evidence 有 `native_ppo_clip_loss`/`reverse_kl_zero`、`tis_cap=None`、`rsc_beta=None`、`fallback=false`、`l_norm=512`；`topk 238/238`、`infra=0`、`support_aligned_min≥0.99999994`；adv 3/3 非零（kept24/24, zero_var24, with_signal17, adv_nonzero_frac 0.2875）；1 次可恢复 `list_tools/reset returned zero real AWM tool schemas`（`evicted=1`，watchdog success，未中断） | `5651c92139d573b9...` |
+| Arm 2a `sfc_kl` | `a100_qwen17_rl_arm2a_sfc_kl_s2026` | `arm2a_sfc` / frontier_1200 / 2026 | 3 | **completed rc0** | 500.9（~108.6s/step） | M1/M5 GPU 实测通过：`loss_modes=['sfc_kl']`、`sfc_beta_0=0.08`/`sfc_beta_t=0.08`、`tis_cap=None`、`rsc_beta=None`、`fallback=false`、`l_norm=512`；`topk 223/223`、`infra=0`、`support_aligned_min≥0.99999994`；adv 3/3 非零（kept24/24, zero_var24, with_signal17, adv_nonzero_frac 0.3238）；`evicted=0`、0 日志错误 | `bff0dcd0bec70c2d...` |
+| E1 `filter_groups.enable=true, metric=turn_metric` | `a100_qwen17_rl_E1_filter_turnmetric_s2026` | frontier_1200 / 2026 | 10 | **completed（Drive manifest completed；待重算 validation_summary）** | 1345.1 | Drive 证据 10 adv_hook + 日志完整 10 步；前 5 步已观察 `training/filter_groups/evicted_samples` 1–5 且 `kept_groups=8/8`、零方差组含 hard 信号被保留（`zero_var_groups_with_signal` 如 step3 7/7），H2 过滤路径在 GPU 触发；出现可恢复 `list_tools/reset zero schemas` 单 prompt 错误但训练完成；summary 待重连 1.7B runtime 后生成 | — |
+| E2 `filter_groups.enable=true, metric=r_task` | 待跑 | frontier_1200 / 2026 | 10 | paused（用户停止） | — | — | — |
+| G `b_max=0.20` | 待跑 | **pool_1p7b_mixed** / 2026 | 10 | paused（用户停止） | — | — | — |
+| D `b_exec_enabled=false` | 待跑 | **pool_1p7b_mixed** / 2026 | 10 | paused（用户停止） | — | — | — |
+| F `sync` | 不跑（审查裁剪） | frontier_1200 / 2026 | — | deferred | — | L4 已有 20-step sync 对照 | — |
+
+### 7.2 工程闭环：model_merger 与 resume（截至暂停）
+
+- **model_merger（已实测通过）**：对 `a100_qwen17_rl_A_default_s2026/checkpoints/global_step_10/actor` 执行 `/content/.venvs/gate5b-verl/bin/python -m verl.model_merger merge --backend fsdp --local_dir .../actor --target_dir /content/runs/a100_qwen17_rl_A_default_s2026/merged_global_step_10` 成功（3.3G）。核验：`lora_adapter/adapter_config.json` `{r:32, lora_alpha:32, peft_type:LORA, target_modules:[q/k/v/o/gate/up/down_proj]}`；adapter 392 个 `lora_A/B` 键；`model.safetensors` 311 个基础模型键（has_lora=0）。**坑点**：`verl.model_merger` FSDP 导出为 **base model + 独立 lora_adapter**，不是自动把 adapter 合并进 `model.safetensors` 的单目录；供 vLLM 评测前需用 PEFT `merge_and_unload` 或显式加载 adapter（不能误把 `merged_global_step_10/model.safetensors` 当作已合并 RL 权重）。
+- **`summarize_run.py` 修复（已提交 a23e54c / 3883e08，本地单测 `SUMMARIZER_PATCH_UNIT_OK`）**：① 自动合并 `_runtime_evidence_superseded/*` 与当前 `_runtime_evidence` 三流、按行内容/轨迹 `(uid,traj_id)` 去重，并在 summary 记录 `evidence_segments`；② `idx_kept` 独立按 `kept_records>0` 判定，与 `advantages_abs_sum>0` 交叉核验 `adv_nonzero ⊆ kept_records_positive`（`nonzero_cross_check_consistent`），另报 `nonzero_cross_check_exact_match`（TACA 保留无信号零方差组时 kept>0 而 abs_sum=0 属正常）；③ 发现并记录：`run_logged_command` 在 resume 时以 `"wb"` 覆盖 `verl_run.log`，resume 前需备份旧 log（否则 summary steps 只统计新段）。
+- **resume_mode=auto（未跑，paused）**：计划 2+2 步独立 run_id 测试，续跑前备份旧 log 到 superseded 目录，验证 `_runtime_evidence_superseded` 合并去重与 4 步完整汇总。
+
+### 7.1 `pool_1p7b_mixed` 构建（2026-12-17 06:00 UTC）
+
+- 来源：`/content/runs/pool_1p7b_mixed_screening` 已落盘 898 个满 K=8 候选（7184 条 rollout；normal 745: all_fail536/all_pass100/mixed109；boundary 153: all_fail110/all_pass2/mixed41；dropped_5xx 7）；目标候选列表 `k8_pool_1p7b/targeted_candidates.jsonl` SHA `0440fb42...`（1266 候选；剩余 368 未筛，主要是 boundary342+normal26）。
+- 构建：`merge_pool_outcomes.py --k-rollouts 8` → `build_prod_pool_2000.py --build-from-outcomes --k-rollouts 8 --target-pool-size 300 --boundary-share 0.15 --selection-policy mixed_plus_frontier --pool-name pool_1p7b_mixed`，`--train-csv /content/frozen_csv/awm_train_candidates.csv --unseen-csv /content/frozen_csv/awm_unseen_250.csv`（未改 `data/frozen/`）。
+- 结果：`pool_size=300`（normal255 + boundary45，boundary 15%/15/15 三类均衡）、选中 `mixed=146 (48.7%)`、`frontier all_fail=154 (51.3%)`、`all_pass=0`、`dropped_5xx=0`、`zero_unseen_overlap_verified=true`、`MANIFEST.sha256` 4/4 校验通过；`pool_1p7b_mixed.jsonl` SHA `4c6a080b7e1a10e2...`，`pool_meta.json` SHA `7747b1d59a8c50a8...`，已同步 `/content/drive/MyDrive/AsyncMCP-RL/runs/pool_1p7b_mixed/`。
+- 诚实边界：1.7B Base 较弱导致 mixed 比例低于原 60–70% 目标（48.7%），但 146 个 mixed 组足以在 10 步 G/D 中提供 A_term>0 group 验证 `b_x_z` 与 `b_exec`；frontier 154 用于 0/8 hard 组对照；若后续需要 60–70% mixed 需补筛更多干净候选。
+
+**Arm A 排坑确认**：step10 出现的 `Error in _run_prompt` + `evicted_samples=1.0` 被 watchdog 正确豁免（`status=success`、训练完成、无孤儿/死锁）；`adv_hook` 缺失指标未补 0、`taca_b_x_z_mean/max=0` 与 `b_max=0.0` 一致；跨版本 span/staleness 真实出现（async 生效）；Drive final sync OK、`/dev/shm` 无泄漏（baseline/after 均只有 AWM owned dir）。
+
+## 5. 下一步（原交接顺序保留）
 
 1. **K=8 标定 `pool_1p7b_mixed`**：
    - 用 1.7B Base 真实 K=8 rollout（`run_screening_k4.py --k-rollouts 8 --disable-thinking --temperature 1.0 --top-k 63` + `merge_pool_outcomes.py --k-rollouts 8` + 修复版 `build_prod_pool_2000.py --k-rollouts 8`），候选来源为既有 `pool_screening_cand`/`pool_mixed_pure`/`pool_frontier_1200` 等真实训练候选，**严格零 unseen 重叠、不改 `data/frozen/`、不碰 AWM-Unseen 题、不合成数据**；
