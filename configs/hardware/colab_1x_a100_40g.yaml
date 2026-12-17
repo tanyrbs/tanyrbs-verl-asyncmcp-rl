@@ -1,10 +1,12 @@
 # Colab single-GPU hardware overlay: 1x A100-SXM4-40GB.
 # Single-GPU RL recipe for the 16384/24576 shared trajectory container:
 # fsdp2 bf16 with offload disabled (param/optimizer/offload_policy) and
-# rollout gpu_memory_utilization=0.55 (probe can override to 0.60).
-# Default main path is colocate_async (single GPU pool; verl v1 async trainer).
-# Steps/batch/watermark can be overridden via CLI and are recorded in
-# runs/<run_id>/manifest.json.
+# rollout gpu_memory_utilization=0.65 (verified safe by 2-step probes on
+# 2026-12-17: peak GPU mem 32.16/40.96 GiB, zero OOM/preempt; util=0.55 used
+# 27.95 GiB. 0.65 raises memory utilization without changing steady-state
+# update_actor time. ppo_max_token_len_per_gpu stays 24576 and
+# rollout.max_num_batched_tokens stays 24576: 49152/65536/32768 probes gave
+# no step-time gain).
 trainer:
   n_gpus_per_node: 1
   total_training_steps: 80
@@ -35,7 +37,7 @@ actor_rollout_ref:
       param_offload: false
       optimizer_offload: false
   rollout:
-    gpu_memory_utilization: 0.55
+    gpu_memory_utilization: 0.65
 
 data:
   train_batch_size: 16
