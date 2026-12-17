@@ -26,7 +26,7 @@
 - **奖励与边界**：确定性双轨奖励——Track A 官方 verifier `+1/-1`；Track B 合规拒答 `+0.5` 否则 `-1.0`（跳过 Track A verifier，改走轻量 `state_check`）；infra/verifier 错误路由 `infra_5xx`/`failure_keys`（无 `r_task`），零正向过程奖励。
 - **优势估计（当前默认 GVPO-TACA）**：
   - 默认 `gate5b.advantage_mode=gvpo_taca`、`b_exec_enabled=true`、`b_max=0.0`、`c_hard=0.25`、`b_exec=0.20`、`a_clip=2.5`、`include_first_404=false`、`gamma=1.0`、不除以 std。
-  - `b_x_z` 仅基于 `good_tool` 计算，Track B 强制 `0.0`，不加到坏 token 或 `A_term<=0` 轨迹上；默认 `b_max=0.0`（`score_centering` 下常数偏移在 `<tool_call>` 内部 token 期望梯度抵消），可通过 `--override gate5b.b_max=0.20` 做消融；可通过 `--override gate5b.advantage_mode=group_centered` 做纯 Dr.GRPO 对照。
+  - `b_x_z` 仅基于 `good_tool` 计算，Track B 强制 `0.0`，不加到坏 token 或 `A_term<=0` 轨迹上；默认 `b_max=0.0` 关闭 `b_x_z` 投影；由于投影仅加在 `A_term>0` 轨迹的 `good_tool` token 上，`score_centering` 下常数偏移并不严格抵消，`b_max=0.20` 为显式投影消融，可通过 `--override gate5b.b_max=0.20` 做消融；可通过 `--override gate5b.advantage_mode=group_centered` 做纯 Dr.GRPO 对照。
   - `filter_groups.metric` 默认 `r_task`；`gvpo_taca` 内部保留零方差组（仅 `hard` 轮产生 `-c_hard`），pilot 统计 `0/8` 组占比后可按需切 `turn_metric`。
   - `turn_scores`/`tool_rewards` 保持 `[]`，结构化轮级标签保存在 `TurnSpan` 与 `reward_extra_info["turn_labels"]`。
 

@@ -604,7 +604,6 @@ def v1_advantage_hook(
             out_metrics: dict[str, float] = {
                 "num_padding_rows": float(num_padding_rows),
                 "partial_groups": float(partial_groups),
-                "b_exec_enabled": 1.0 if b_exec_enabled else 0.0,
             }
             for key, value in metrics.items():
                 if key == "advantage_mode":
@@ -617,7 +616,6 @@ def v1_advantage_hook(
                         out_metrics[key] = fval
             out_metrics["num_padding_rows"] = float(num_padding_rows)
             out_metrics["partial_groups"] = float(partial_groups)
-            out_metrics["b_exec_enabled"] = 1.0 if b_exec_enabled else 0.0
             out_metrics["advantage_mode_gvpo_taca"] = 1.0 if taca_invoked else 0.0
             out_metrics["advantage_mode_group_centered"] = 0.0 if taca_invoked else 1.0
             for key, value in out_metrics.items():

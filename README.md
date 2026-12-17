@@ -4,7 +4,7 @@
 
 多轮有状态 MCP 工具智能体 RL（`Qwen3-4B-Instruct-2507` + `verl@9cd40aa` v1 + Ray + TransferQueue + `OpenEnv@be4c714` AWM-1K）。
 
-> **算法口径（诚实表述）**：默认 `gate5b.advantage_mode=gvpo_taca`、`b_max=0.0`、`loss_scale_factor=512`（全臂固定）、`algorithm.filter_groups.enable=false`（Scheme A，保留 `0/8` 零方差组）。默认 `b_max=0.0` 检验的是确定性 `hard`/`exec` 轮级重加权 + 零方差组恢复；`b_max=0.20` 为可选 TACA `b_x_z` 投影消融，`c_hard=0` / `b_exec_enabled=false` 分别消融 `hard` / `exec` 重加权，`group_centered` 为纯 Dr.GRPO 对照；Scheme B 消融显式 `filter_groups.enable=true` 并对照 `turn_metric`（同时编码 `hard`/`exec` 轮）与 `r_task`。
+> **算法口径（诚实表述）**：默认 `gate5b.advantage_mode=gvpo_taca`、`b_max=0.0`、`loss_scale_factor=512`（全臂固定）、`algorithm.filter_groups.enable=false`（Scheme A，保留 `0/8` 零方差组）。默认 `b_max=0.0` 检验的是确定性 `hard`/`exec` 轮级重加权 + 零方差组恢复；`b_max=0.20` 为可选 TACA `b_x_z` 投影消融，`c_hard=0` / `b_exec_enabled=false` 分别消融 `hard` / `exec` 重加权，`group_centered` 为纯 Dr.GRPO 对照；Scheme B 消融显式 `filter_groups.enable=true` 并对照 `turn_metric`（仅编码 `r_task` 类别 + `hard` 轮掩码；`exec` 位已移除）与 `r_task`。
 
 - 目标、核心思想与硬约束：[PROTOCOL.md](PROTOCOL.md)
 - 当前设计 / 实验矩阵 / 真实配置与验证边界：[DESIGN_v2.md](DESIGN_v2.md)

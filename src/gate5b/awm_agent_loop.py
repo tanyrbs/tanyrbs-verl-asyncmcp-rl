@@ -387,6 +387,12 @@ class AWMMCPAgentLoop(_Base):
             return False
         return bool(_cfg_get(gate5b, "inject_fault_5xx", False))
 
+    def _gate5b_include_first_404(self) -> bool:
+        gate5b = _cfg_get(self.config, "gate5b", None)
+        if gate5b is None:
+            return False
+        return bool(_cfg_get(gate5b, "include_first_404", False))
+
     def _require_tokenizer(self, where: str) -> Any:
         tok = self.tokenizer
         if tok is None:
@@ -2136,6 +2142,7 @@ class AWMMCPAgentLoop(_Base):
                 "max_turns_reached": bool(max_turns_reached),
                 "truncation_receipt": copy.deepcopy(truncation_receipt),
                 "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+                "include_first_404": bool(self._gate5b_include_first_404()),
                 "gate5b_traj": trajectory_to_dict(traj),
                 # Structured turn labels live in TurnSpan and reward_extra_info["turn_labels"]; keep legacy lists empty to avoid dual-source ambiguity.
                 "turn_scores": [],

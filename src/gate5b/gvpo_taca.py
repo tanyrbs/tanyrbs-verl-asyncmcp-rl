@@ -10,9 +10,10 @@ never receive a positive token.
 
 Contract locks:
 - gamma = 1.0, no standard-deviation normalization (group centering only);
-- default ``b_max=0.0`` under ``score_centering`` (a constant shift is cancelled
-  in expectation on interior tool tokens); override ``gate5b.b_max=0.20`` for
-  the bounded-projection ablation;
+- default ``b_max=0.0`` disables the bounded TACA ``b_x_z`` projection; override
+  ``gate5b.b_max=0.20`` for the projection ablation. Under ``score_centering``
+  the projection is added only on good-tool tokens of ``A_term > 0``
+  trajectories, so a constant shift is NOT strictly cancelled in expectation;
 - turn 3-way split: hard / exec / good;
 - hard turns (incl. protocol_error / budget_truncated): ``min(0, A_term) - c_hard``
   with c_hard=0.25, never raised positive;
@@ -481,6 +482,7 @@ def compute_group_centered_advantages(
         "budget_turn_tok_ratio": budget_turn_toks / turn_denom,
         "mean_group_A_token": a_token_sum / denom_toks,
         "net_group_adv_mass": group_adv_mass_sum / max(kept_groups, 1),
+        "net_group_adv_mass_total": float(group_adv_mass_sum),
         "adv_final_sq_mean": float(adv_final_sq_mean),
         "adv_terminal_sq_mean": float(adv_terminal_sq_mean),
         "adv_var_ratio": float(adv_var_ratio),
@@ -806,6 +808,7 @@ def compute_gvpo_taca_advantages(
         "bar_A_tool": tool_adv_sum / max(tool_tok_count, 1),
         "mean_group_A_token": a_token_sum / denom_toks,
         "net_group_adv_mass": group_adv_mass_sum / max(kept_groups, 1),
+        "net_group_adv_mass_total": float(group_adv_mass_sum),
         "adv_final_sq_mean": float(adv_final_sq_mean),
         "adv_terminal_sq_mean": float(adv_terminal_sq_mean),
         "adv_var_ratio": float(adv_var_ratio),

@@ -49,7 +49,7 @@ class RolloutCorrectionConfig(BaseConfig):
             - "sequence": Per-sequence IS weights (unbiased, high variance)
             Default: "sequence"
 
-        rollout_is_threshold (str | float): Threshold specification for IS weighting.
+        rollout_is_threshold (Optional[str | float]): Threshold specification for IS weighting.
             Typical range: 1.5-5.0 for token level, 2.0-10.0 for sequence level.
             - Single float or float-like string (e.g. ``2.0``): TIS, clamp weights to the upper bound
             - ``"lower_upper"`` string (e.g. ``"0.5_5.0"``): IcePop, zero weights outside [lower, upper]
@@ -156,7 +156,7 @@ class RolloutCorrectionConfig(BaseConfig):
     """
 
     rollout_is: Optional[str] = "sequence"
-    rollout_is_threshold: str | float = 2.0
+    rollout_is_threshold: Optional[str | float] = 2.0
     rollout_is_batch_normalize: bool = False
     rollout_rs: Optional[str] = None
     rollout_rs_threshold: Optional[str | float] = None

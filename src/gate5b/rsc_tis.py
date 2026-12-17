@@ -954,61 +954,17 @@ def mount_support_guarded_kl(
 
     metric_aggregation = _metric_agg()
 
-    if mode == "ppo_clip":
-        zero_kl = float(0.0)
-        try:
-            from verl.utils.logger.metric import AggregationType, Metric
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(
-                "gate5b fail-closed: mount_support_guarded_kl cannot import verl metric internals "
-                f"({type(exc).__name__}: {exc}); refusing to silently skip KL metric wiring"
-            ) from exc
-        if metric_aggregation is None:
-            if data is None:
-                metric_aggregation = AggregationType.MEAN
-            else:
-                metric_aggregation = (
-                    AggregationType.SUM
-                    if (
-                        (data["dp_size"] if "dp_size" in data else 1) > 1
-                        or (data["batch_num_tokens"] if "batch_num_tokens" in data else None) is not None
-                        or (data["global_batch_size"] if "global_batch_size" in data else None) is not None
-                        or _cfg_get(actor_cfg, "loss_scale_factor", None) is not None
-                    )
-                    else AggregationType.MEAN
-                )
-        metrics["actor/gate5b_kl_loss"] = Metric(value=0.0, aggregation=metric_aggregation)
-        metrics["actor/gate5b_kl_loss_zero"] = 1.0
-        metrics["actor/gate5b_loss_mode_ppo_clip"] = Metric(value=1.0, aggregation=AggregationType.MEAN)
-        _emit_actor_metrics(
-            mode=mode,
-            model_output=m_out,
-            d_kl_ps_q=0.0,
-            kl_loss_value=zero_kl,
-            step_wall_sec=time.perf_counter() - t0,
-            fallback=False,
-            extra={
-                "reverse_kl_zero": True,
-                "l_norm": l_norm_val,
-                "native_ppo_clip_loss": True,
-                "loss_type": "ppo_clip",
-            },
-        )
-        return pg_loss, metrics
-
     if mode == "rsc_tis":
         if "sc_d_kl_rev_in" not in m_out:
             raise ValueError("gate5b fail-closed: rsc_tis requires exact sc_d_kl_rev_in in model_output")
-        if "sc_log_support_mass" not in m_out:
-            raise ValueError("gate5b fail-closed: rsc_tis requires sc_log_support_mass in model_output")
-    else:  # sfc_kl
+    elif mode == "sfc_kl":
         if "sc_d_kl_fwd_in" not in m_out:
             raise ValueError(
                 "gate5b fail-closed: sfc_kl requires exact sc_d_kl_fwd_in in model_output; "
                 "refusing silent fallback to -log_support"
             )
-        if "sc_log_support_mass" not in m_out:
-            raise ValueError("gate5b fail-closed: sfc_kl requires sc_log_support_mass in model_output")
+    if "sc_log_support_mass" not in m_out:
+        raise ValueError(f"gate5b fail-closed: {mode} requires sc_log_support_mass in model_output")
     try:
         from verl.utils.tensor.padding import no_padding_2_padding
         from verl.trainer.ppo.core_algos import agg_loss
@@ -1084,6 +1040,27 @@ def mount_support_guarded_kl(
             )
             else AggregationType.MEAN
         )
+    if mode == "ppo_clip":
+        zero_kl = float(0.0)
+        metrics["actor/gate5b_kl_loss"] = Metric(value=0.0, aggregation=metric_aggregation)
+        metrics["actor/gate5b_kl_loss_zero"] = Metric(value=1.0, aggregation=AggregationType.MEAN)
+        metrics["actor/gate5b_loss_mode_ppo_clip"] = Metric(value=1.0, aggregation=AggregationType.MEAN)
+        _emit_actor_metrics(
+            mode=mode,
+            model_output=m_out,
+            d_kl_ps_q=0.0,
+            kl_loss_value=zero_kl,
+            step_wall_sec=time.perf_counter() - t0,
+            fallback=False,
+            extra={
+                "reverse_kl_zero": True,
+                "l_norm": l_norm_val,
+                "native_ppo_clip_loss": True,
+                "loss_type": "ppo_clip",
+            },
+        )
+        return pg_loss, metrics
+
     leak_mean = agg_loss(
         loss_mat=-log_support, loss_mask=response_mask, loss_agg_mode="token-mean", **global_batch_info
     )

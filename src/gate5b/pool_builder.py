@@ -254,7 +254,10 @@ def emit_screening_candidates(
     max_num_tools_std: int = STD_MAX_NUM_TOOLS,
     verify_frozen_sha: bool = True,
     require_exact_counts: bool = True,
+    k_rollouts: int = DEFAULT_K_ROLLOUTS,
 ) -> dict[str, Any]:
+    if isinstance(k_rollouts, bool) or not isinstance(k_rollouts, int) or k_rollouts <= 0:
+        raise PoolBuildError(f"k_rollouts must be a positive integer, got {k_rollouts!r}")
     kwargs: dict[str, Any] = {
         "verify_frozen_sha": verify_frozen_sha,
         "require_exact_counts": require_exact_counts,
@@ -387,7 +390,7 @@ def emit_screening_candidates(
         "git_dirty": prov["git_dirty"],
         "git_error": prov["git_error"],
         "seed": int(seed),
-        "k_rollouts": DEFAULT_K_ROLLOUTS,
+        "k_rollouts": int(k_rollouts),
         "source_csv": str(train_path_eff),
         "source_csv_sha256": sha256_file(train_path_eff),
         "unseen_csv": str(unseen_path),
@@ -473,7 +476,14 @@ def _normalize_class_name(raw: Any) -> str:
     return str(raw).strip().lower().replace("-", "_").replace(" ", "_")
 
 
-def _parse_outcome_row(row: Mapping[str, Any], idx: int) -> dict[str, Any]:
+def _parse_outcome_row(
+    row: Mapping[str, Any],
+    idx: int,
+    *,
+    expected_k: int = DEFAULT_K_ROLLOUTS,
+) -> dict[str, Any]:
+    if isinstance(expected_k, bool) or not isinstance(expected_k, int) or expected_k <= 0:
+        raise PoolBuildError(f"expected_k must be a positive integer, got {expected_k!r}")
     if not isinstance(row, Mapping):
         raise PoolBuildError(f"outcome[{idx}] is not a JSON object")
     prompt_id = str(row.get("prompt_id", "") or "")
@@ -498,9 +508,9 @@ def _parse_outcome_row(row: Mapping[str, Any], idx: int) -> dict[str, Any]:
     if len(set(k_values)) > 1:
         raise PoolBuildError(f"outcome[{idx}] conflicting k_rollouts aliases: {k_values!r}")
     k = k_values[0]
-    if k != DEFAULT_K_ROLLOUTS:
+    if k != expected_k:
         raise PoolBuildError(
-            f"outcome[{idx}] prompt={prompt_id} k_rollouts={k!r} != locked K={DEFAULT_K_ROLLOUTS}"
+            f"outcome[{idx}] prompt={prompt_id} k_rollouts={k!r} != expected K={expected_k}"
         )
 
     pass_values: list[int] = []
@@ -509,9 +519,9 @@ def _parse_outcome_row(row: Mapping[str, Any], idx: int) -> dict[str, Any]:
             val = _strict_int(row.get(key))
             if val is None:
                 raise PoolBuildError(f"outcome[{idx}] invalid {key}={row.get(key)!r}")
-            if not (0 <= val <= DEFAULT_K_ROLLOUTS):
+            if not (0 <= val <= expected_k):
                 raise PoolBuildError(
-                    f"outcome[{idx}] {key}={val} outside [0,{DEFAULT_K_ROLLOUTS}]"
+                    f"outcome[{idx}] {key}={val} outside [0,{expected_k}]"
                 )
             pass_values.append(val)
     if len(set(pass_values)) > 1:
@@ -557,7 +567,7 @@ def _parse_outcome_row(row: Mapping[str, Any], idx: int) -> dict[str, Any]:
     if declared:
         cls = declared
     elif pass_count is not None:
-        if pass_count == 4:
+        if pass_count == expected_k:
             cls = "all_pass"
         elif pass_count == 0:
             cls = "all_fail"
@@ -571,17 +581,17 @@ def _parse_outcome_row(row: Mapping[str, Any], idx: int) -> dict[str, Any]:
     if cls == "mixed":
         if pass_count is None:
             raise PoolBuildError(f"outcome[{idx}] prompt={prompt_id} mixed missing pass_count")
-        if not (0 < pass_count < DEFAULT_K_ROLLOUTS):
+        if not (0 < pass_count < expected_k):
             raise PoolBuildError(
                 f"outcome[{idx}] prompt={prompt_id} pseudo-mixed pass_count={pass_count}/{k} "
-                "violates 0 < pass_count < 4"
+                f"violates 0 < pass_count < {expected_k}"
             )
     elif cls == "all_pass":
-        if pass_count is not None and pass_count != 4:
+        if pass_count is not None and pass_count != expected_k:
             raise PoolBuildError(
                 f"outcome[{idx}] prompt={prompt_id} class=all_pass inconsistent pass_count={pass_count}"
             )
-        pass_count = 4 if pass_count is None else pass_count
+        pass_count = expected_k if pass_count is None else pass_count
     elif cls == "all_fail":
         if pass_count is not None and pass_count != 0:
             raise PoolBuildError(
@@ -801,7 +811,10 @@ def build_from_outcomes(
     require_exact_counts: bool = True,
     selection_policy: str = "mixed_only",
     pool_name: str | None = None,
+    k_rollouts: int = DEFAULT_K_ROLLOUTS,
 ) -> dict[str, Any]:
+    if isinstance(k_rollouts, bool) or not isinstance(k_rollouts, int) or k_rollouts <= 0:
+        raise PoolBuildError(f"k_rollouts must be a positive integer, got {k_rollouts!r}")
     outcomes_p = Path(outcomes_path)
     if not outcomes_p.exists():
         raise PoolBuildError(f"outcomes file not found: {outcomes_p}")
@@ -840,7 +853,9 @@ def build_from_outcomes(
     if not raw_outcomes:
         raise PoolBuildError("outcomes file is empty")
 
-    normalized_outcomes = [_parse_outcome_row(row, i) for i, row in enumerate(raw_outcomes)]
+    normalized_outcomes = [
+        _parse_outcome_row(row, i, expected_k=k_rollouts) for i, row in enumerate(raw_outcomes)
+    ]
     if len({r["prompt_id"] for r in normalized_outcomes}) != len(normalized_outcomes):
         raise PoolBuildError("duplicate prompt_id in outcomes")
     # Validate every input candidate belongs to the 735 clean training pairs and
@@ -988,7 +1003,7 @@ def build_from_outcomes(
     pool_meta_pre: dict[str, Any] = {
         "source_csv_sha256": source_sha,
         "zero_unseen_overlap_verified": True,
-        "k_rollouts": DEFAULT_K_ROLLOUTS,
+        "k_rollouts": int(k_rollouts),
     }
     pool_rows: list[dict[str, Any]] = []
     for row in selected:
@@ -1057,7 +1072,7 @@ def build_from_outcomes(
                 "track": "A" if mode == "normal" else "B",
                 "candidate_class": str(row["normalized_class"]),
                 "pass_count": row["pass_count"],
-                "k_rollouts": DEFAULT_K_ROLLOUTS,
+                "k_rollouts": int(k_rollouts),
                 "bucket": bucket,
                 "schema_sig": str(row.get("schema_sig", "")),
                 "source_csv_sha256": source_sha,
@@ -1082,7 +1097,7 @@ def build_from_outcomes(
             "bucket": bucket,
             "candidate_class": str(row["normalized_class"]),
             "pass_count": int(row["pass_count"]),
-            "k_rollouts": DEFAULT_K_ROLLOUTS,
+            "k_rollouts": int(k_rollouts),
             "seed": int(seed),
             "source_csv_sha256": source_sha,
             "prompt": [{"role": "user", "content": task}],
@@ -1107,7 +1122,7 @@ def build_from_outcomes(
             min_per_subclass=1,
             unseen_envs=unseen_envs,
             pool_meta=pool_meta_pre,
-            expected_k=DEFAULT_K_ROLLOUTS,
+            expected_k=k_rollouts,
         )
         if not validation.get("ok"):
             raise PoolBuildError(f"validate_prod_pool_composition failed: {validation.get('errors')}")
@@ -1120,7 +1135,7 @@ def build_from_outcomes(
         bad_pass = [
             r["prompt_id"]
             for r in pool_rows
-            if not (0 <= int(r.get("pass_count", -1)) < DEFAULT_K_ROLLOUTS)
+            if not (0 <= int(r.get("pass_count", -1)) < k_rollouts)
         ]
         if bad_pass:
             raise PoolBuildError(f"frontier pool contains all_pass/invalid pass_count rows: {bad_pass[:5]}")
@@ -1204,7 +1219,7 @@ def build_from_outcomes(
         "zero_unseen_overlap_verified": True,
         "quarantined_rows": len(quarantined),
         "effective_source_rows": len(clean_rows),
-        "k_rollouts": DEFAULT_K_ROLLOUTS,
+        "k_rollouts": int(k_rollouts),
         "seed": int(seed),
         "target_pool_size": target_pool_size,
         "pool_size": len(pool_rows),
@@ -1249,7 +1264,7 @@ def build_from_outcomes(
         "zero_unseen_overlap_verified": True,
         "quarantined_rows": len(quarantined),
         "effective_source_rows": len(clean_rows),
-        "k_rollouts": DEFAULT_K_ROLLOUTS,
+        "k_rollouts": int(k_rollouts),
         "counts": {
             "total": len(pool_rows),
             "normal": len(normal_rows),

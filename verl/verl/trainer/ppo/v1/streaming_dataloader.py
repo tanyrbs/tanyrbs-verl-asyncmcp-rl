@@ -70,6 +70,8 @@ VERL_REPLAY_BUFFER_DEBUG_INTERVAL_SECONDS = int(os.getenv("VERL_REPLAY_BUFFER_DE
 
 DAPO_FILTERED_REWARD_COUNTS_KEY = "_dapo_filtered_reward_counts"
 FILTER_GROUPS_REWARD_METRIC = "reward"
+TURN_METRIC = "turn_metric"
+TURN_METRIC_HARD_MASK = (1 << 20) - 1
 
 
 # --------------------------------------------------------------------------- #
@@ -602,7 +604,14 @@ class StreamingDataloader:
             self._dapo_classification_cache[partition_id].pop(uid, None)
 
     def _dapo_filtered_keys(self, partition_id: str) -> tuple[set[str], Counter]:
-        """Return finished groups whose DAPO metric has zero variance across trajectories."""
+        """Return finished groups whose DAPO metric has zero variance across trajectories.
+
+        For ``metric == "turn_metric"`` zero terminal variance is not enough to
+        drop a group: groups carrying any hard-turn signal are kept even if all
+        rollouts share the same hard mask (e.g. all 0/8 hitting one hard turn),
+        while zero-variance groups with no hard turns (pure dead / saturated
+        groups) are filtered.
+        """
         if partition_id == "val" or self.filter_groups_metric is None:
             return set(), Counter()
 
@@ -614,7 +623,10 @@ class StreamingDataloader:
         new_uids = finished_uids - cache.keys()
         traj_keys = [k for k in self.partitions[partition_id] if tq_schema.uid_of(k) in new_uids]
         use_reward = self.filter_groups_metric == FILTER_GROUPS_REWARD_METRIC
+        use_turn_metric = self.filter_groups_metric == TURN_METRIC
         metrics_by_uid: dict[str, list[float]] = defaultdict(list)
+        rtask_by_uid: dict[str, list[float]] = defaultdict(list)
+        hard_by_uid: dict[str, list[int]] = defaultdict(list)
         missing_uids = new_uids - {tq_schema.uid_of(k) for k in traj_keys}
 
         if traj_keys:
@@ -630,7 +642,15 @@ class StreamingDataloader:
                     if self.filter_groups_metric not in info:
                         missing_uids.add(uid)
                     else:
-                        metrics_by_uid[uid].append(float(info[self.filter_groups_metric]))
+                        metric_value = float(info[self.filter_groups_metric])
+                        metrics_by_uid[uid].append(metric_value)
+                        if use_turn_metric:
+                            r_raw = info.get("r_task")
+                            if r_raw is None:
+                                missing_uids.add(uid)
+                            else:
+                                rtask_by_uid[uid].append(float(r_raw))
+                                hard_by_uid[uid].append(int(metric_value) & TURN_METRIC_HARD_MASK)
 
         if missing_uids:
             raise RuntimeError(
@@ -639,7 +659,20 @@ class StreamingDataloader:
 
         for uid in new_uids:
             values = metrics_by_uid[uid]
-            cache[uid] = float(values[0]) if len(values) > 1 and float(np.std(values)) == 0.0 else None
+            if len(values) > 1:
+                if use_turn_metric:
+                    r_vals = rtask_by_uid.get(uid, [])
+                    hard_vals = hard_by_uid.get(uid, [])
+                    if len(r_vals) == len(values) and len(hard_vals) == len(values):
+                        r_zero_var = float(np.std(r_vals)) == 0.0
+                        has_hard_signal = any(mask > 0 for mask in hard_vals)
+                        cache[uid] = float(values[0]) if (r_zero_var and not has_hard_signal) else None
+                    else:
+                        cache[uid] = float(values[0]) if float(np.std(values)) == 0.0 else None
+                else:
+                    cache[uid] = float(values[0]) if float(np.std(values)) == 0.0 else None
+            else:
+                cache[uid] = None
 
         filtered = {uid: reward for uid, reward in cache.items() if reward is not None}
         return set(filtered), Counter(filtered.values())

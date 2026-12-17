@@ -169,28 +169,55 @@ def read_evidence_jsonl(
     return rows
 
 
-def reset_runtime_evidence(out_dir: str | os.PathLike[str]) -> dict[str, Any]:
-    """Remove previous run's appended streams before launching a new run.
+def reset_runtime_evidence(
+    out_dir: str | os.PathLike[str],
+    *,
+    archive_existing: bool = False,
+    archive_label: str | None = None,
+) -> dict[str, Any]:
+    """Prepare ``<out_dir>/_runtime_evidence`` before launching a new run.
 
-    ``_runtime_evidence/*.jsonl`` is append-only during a run, so a reused
-    ``out_dir`` would otherwise mix stale trajectories/rewards/actor metrics
-    into the new evidence.  Only the four known stream files are removed;
-    unrelated artifacts are never deleted.
+    Non-resume runs delete previous append-only streams so stale
+    trajectories/rewards/actor metrics cannot mix into the new run.  Resume
+    runs archive previous streams under
+    ``<out_dir>/_runtime_evidence_superseded/<label>/`` so the resumed run
+    starts clean while the pre-resume evidence remains available for
+    deduplicated summaries.  Only the four known stream files are touched.
     """
     evidence_dir = Path(out_dir) / "_runtime_evidence"
     removed: list[str] = []
+    archived: list[str] = []
+    archived_to: str | None = None
     if evidence_dir.exists():
+        existing: list[tuple[str, Path]] = []
         for name in (_TRAJ_STREAM, _REWARD_STREAM, _ADV_STREAM, _ACTOR_STREAM):
             path = evidence_dir / name
+            if path.is_file() or path.is_symlink():
+                existing.append((name, path))
+        if archive_existing and existing:
+            label = archive_label or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            dest = Path(out_dir) / "_runtime_evidence_superseded" / label
             try:
-                if path.is_file() or path.is_symlink():
+                dest.mkdir(parents=True, exist_ok=True)
+                for name, path in existing:
+                    target = dest / name
+                    os.replace(path, target)
+                    archived.append(str(target))
+                archived_to = str(dest)
+            except OSError as exc:
+                raise RuntimeError(f"failed to archive stale runtime evidence stream: {exc}") from exc
+        else:
+            for name, path in existing:
+                try:
                     path.unlink()
                     removed.append(str(path))
-            except OSError:
-                raise RuntimeError(f"failed to reset stale runtime evidence stream: {path}")
+                except OSError as exc:
+                    raise RuntimeError(f"failed to reset stale runtime evidence stream: {path}") from exc
     return {
         "evidence_dir": str(evidence_dir),
         "removed": removed,
+        "archived": archived,
+        "archived_to": archived_to,
         "clean": not any((evidence_dir / name).exists() for name in (_TRAJ_STREAM, _REWARD_STREAM, _ADV_STREAM, _ACTOR_STREAM)),
     }
 

@@ -40,6 +40,7 @@ from gate5b.runner import (  # noqa: E402
     subprocess_env,
     write_run_manifest,
 )
+from gate5b.evidence_collector import reset_runtime_evidence  # noqa: E402
 
 
 def _parse_override(text: str) -> tuple[str, Any]:
@@ -108,6 +109,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
+    resume_mode = "disable"
+    evidence_reset: dict[str, Any] | None = None
+    if not args.dry_run:
+        try:
+            composed_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            trainer_cfg = composed_cfg.get("trainer") if isinstance(composed_cfg, dict) else None
+            resume_mode = str(
+                (trainer_cfg.get("resume_mode", "disable") if isinstance(trainer_cfg, dict) else "disable")
+                or "disable"
+            ).strip().lower()
+        except Exception:  # noqa: BLE001
+            resume_mode = "disable"
+        try:
+            evidence_reset = reset_runtime_evidence(
+                out_dir,
+                archive_existing=resume_mode in ("auto", "resume_path"),
+                archive_label=time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"ERROR: failed to prepare runtime evidence dir: {exc}", file=sys.stderr)
+            return 2
+
     manifest_path = write_run_manifest(
         out_dir,
         config_path=config_path,
@@ -116,6 +139,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "hardware": args.hardware,
             "arm": args.arm,
             "status": "dry_run" if args.dry_run else "running",
+            "resume_mode": resume_mode,
+            "evidence_reset": evidence_reset,
         },
     )
     cmd = build_main_ppo_cmd(config_path)
@@ -127,6 +152,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "hardware": args.hardware,
         "arm": args.arm,
         "dry_run": bool(args.dry_run),
+        "resume_mode": resume_mode,
+        "runtime_evidence_reset": evidence_reset,
     }
     if args.dry_run:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -153,6 +180,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "timed_out": bool(run["timed_out"]),
             "wall_seconds": float(run["elapsed_seconds"]),
             "logs": {"verl_run": run["log_path"]},
+            "resume_mode": resume_mode,
+            "evidence_reset": evidence_reset,
         },
     )
     summary.update(

@@ -32,6 +32,7 @@ from gate5b.boundary_gen import (  # noqa: E402
     UNSEEN_CSV_PATH,
 )
 from gate5b.pool_builder import (  # noqa: E402
+    DEFAULT_K_ROLLOUTS,
     DEFAULT_SCREENING_MULTIPLIER,
     DEFAULT_TARGET_POOL_SIZE,
     STD_MAX_NUM_TOOLS,
@@ -71,6 +72,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Pool selection rule: strict mixed_only (default) or pre-registered mixed_plus_frontier (0% all_pass, 0% dropped_5xx)",
     )
     ap.add_argument("--pool-name", default=None, help="Explicit output pool basename (defaults to honest size/policy name)")
+    ap.add_argument(
+        "--k-rollouts",
+        type=int,
+        default=DEFAULT_K_ROLLOUTS,
+        help="Expected K rollouts per candidate (default 4 for historical pools; use 8 for K=8 calibration)",
+    )
     ap.add_argument("--no-verify-frozen-sha", action="store_true")
     return ap.parse_args(argv)
 
@@ -102,6 +109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 screening_multiplier=args.screening_multiplier,
                 max_num_tools_std=args.max_num_tools_std,
                 verify_frozen_sha=verify,
+                k_rollouts=int(args.k_rollouts),
             )
         else:
             summary = build_from_outcomes(
@@ -116,6 +124,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verify_frozen_sha=verify,
                 selection_policy=args.selection_policy,
                 pool_name=args.pool_name,
+                k_rollouts=int(args.k_rollouts),
             )
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2), file=sys.stderr)
