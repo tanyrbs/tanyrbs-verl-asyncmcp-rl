@@ -2,7 +2,7 @@
 
 > **⚠️ 并行 4B 期间独立记录**：主会话正在本地仓库并行推进 4B S* 实验（见 `HANDOFF_4B.md`）。为避免冲突，本阶段记录暂存在本文件（显眼独立文件），**不修改** `HANDOFF.md` / `DECISIONS.md` / `TUNING_AND_PITFALLS.md` / `HANDOFF_4B.md`。全部完成后按文末合并清单统一并入主文档并新增 `DEC-031`。
 >
-> 更新时间：2026-12-17 03:20 UTC｜硬件：**NVIDIA A100-SXM4-40GB（40960 MiB，driver 580.82.07）**｜分支：`master @ bedef42` + 本文件/40GB overlay 更新提交｜Colab 实例 `hostname=908cbdc89001`，uptime ~1h，6 CPU cores（日志自适配 `target_num_threads 8 -> 6`）、83 GiB RAM、`/dev/shm 41G`、`/` 可用 236G。
+> 更新时间：2026-12-17 06:40 UTC（最终暂停交接）｜硬件：**NVIDIA A100-SXM4-40GB（40960 MiB，driver 580.82.07）**｜分支：`master @ f74cf30`（`EXP_1P7B_REPORT.md` 落盘 + 暂停记录；已 push `origin/main`）｜原 1.7B Colab 实例 `hostname=908cbdc89001`（连接恢复前请确认当前 `colab-mcp-2` 指向它而非 4B 运行时 `aaa5182cde08`）｜6 CPU cores、83 GiB RAM、`/dev/shm 41G`。
 
 ## 0. 当前一句话状态
 
@@ -113,6 +113,27 @@
 2. **A100 1.7B 消融**（使用 §2 锁定配置）：frontier + `pool_1p7b_mixed` 上 A 默认 `gvpo_taca`、B `group_centered`、C `c_hard=0`、D `b_exec_enabled=false`（A/B ≥2 seeds 如 2026/2027）；G `b_max=0.20`（mixed 池）；E `filter_groups.enable=true` 对照 `metric=turn_metric` vs `r_task`（10–15 步，修复版 H2）；F `sync` vs async；每臂独立 run 目录、`save_freq=10`、`watch_run.py --sync-every-steps 10`、`resume_mode=auto`；每臂完成汇总/Drive 同步/更新本文件。
 3. **1.7B 评测预演**：`eval_base_awm_unseen.py`（显式 `apply_chat_template_kwargs={"enable_thinking": false}`、`16384/24576`、`T=0.6`、4 seeds；记录 concurrency）先跑 1.7B Base 配对基线，再跑关键 checkpoint（FSDP2 分片先 `verl.model_merger` 导出并核验 `lora_alpha==32`）；仅作同模型内部 sanity check，不冒充 4B 最终主证。
 4. **冻结 1.7B 配置卡**并向用户汇报 A100 结果与 4B S* 80GB/40GB 路线（跨硬件不混比）。
+
+## 8. 下一窗口恢复命令骨架（先确认 runtime 已接回 1.7B）
+
+> 所有命令在 Colab 1.7B runtime `/content/AsyncMCP-RL-v2` 执行；先 `git pull --ff-only`（至少应含 `f74cf30` / `3883e08`）。每次动作前先用中文说明。
+
+1. **确认运行时/资产**：`hostname` 应为 `908cbdc89001`（或新 A100-40GB runtime），`/content/runs` 下有 `a100_qwen17_rl_*`、`pool_1p7b_mixed`、`pool_1p7b_mixed_screening`；Drive `/content/drive/MyDrive/AsyncMCP-RL/runs` 下全部在；`curl -s http://127.0.0.1:18900/health` 为 `ok:true`；若新 runtime 则按本文件 §1 恢复 assets/venv/AWM。
+2. **刷新已完成 run 的 summary（修复版脚本）**：
+   ```bash
+   PY=/content/.venvs/gate5b-verl/bin/python; REPO=/content/AsyncMCP-RL-v2
+   for r in a100_qwen17_rl_A_default_s2026 a100_qwen17_rl_B_group_centered_s2026 \
+            a100_qwen17_rl_C_chard0_s2026 a100_qwen17_rl_arm1_ppo_clip_s2026 \
+            a100_qwen17_rl_arm2a_sfc_kl_s2026 a100_qwen17_rl_E1_filter_turnmetric_s2026; do
+     $PY $REPO/scripts/summarize_run.py --run-dir /content/runs/$r --hardware colab_1x_a100_40g
+     cp /content/runs/$r/validation_summary.json /content/drive/MyDrive/AsyncMCP-RL/runs/$r/validation_summary.json
+   done
+   ```
+   E1 若 `/content/runs/a100_qwen17_rl_E1_filter_turnmetric_s2026` 在本机缺失，从 Drive 同路径拉回（含 `manifest.json`、`verl_run.log`、`_runtime_evidence/`、`checkpoints/`）再跑 summarizer；注意 E1 的 `validation_summary.json`/`watchdog_summary.json` 可能缺失，但 manifest 已 completed、日志 10 步、adv_hook 10 行。
+3. **E2（r_task 对照，10 步）**：复用 `/content/rl_arm_helper2.py` 或等价 CLI；`run_id=a100_qwen17_rl_E2_filter_rtask_s2026`，`arm=arm0_rl`，`steps=10`，`train_files=/content/runs/pool_frontier_1200/pool_frontier_1200.jsonl`，`extra_overrides=["algorithm.filter_groups.enable=true","algorithm.filter_groups.metric=r_task"]`，重启干净 AWM 后 `start_gpu_sampler` + `launch_arm`；完成后 `rl_finish.finish_arm(run_id)`（若 helper 不在，按每次 probe 的 `watch_run.py --sync-every-steps 10 -- <train_cmd>` 启动并同步）。
+4. **G / D（在 `pool_1p7b_mixed` 上各 10 步）**：`train_files=/content/runs/pool_1p7b_mixed/pool_1p7b_mixed.jsonl`；G `run_id=a100_qwen17_rl_G_bmax020_mixed_s2026` extra `gate5b.b_max=0.20`；D `run_id=a100_qwen17_rl_D_bexec_off_mixed_s2026` extra `gate5b.b_exec_enabled=false`；其余锁配置不变（b8/mini8/n8/wm1/util0.65/ppo_max24576/mbt24576/offload false/filter_groups false）。
+5. **resume 2+2 测试**：独立 `run_id=a100_qwen17_rl_resume_test`，先 `steps=2` 完成并保存 `checkpoints/global_step_2`，把 `verl_run.log` 复制到 `<out_dir>/_runtime_evidence_superseded/<ts>/verl_run.log`（因 `run_logged_command` 覆盖日志），再同 `out_dir` `resume_mode=auto` 跑 `steps=4`；完成后用新 summarizer 检查 `evidence_segments` 三段合并去重、`steps_completed=4`、adv_hook 不重计、`nonzero_cross_check_consistent=true`。
+6. **同步与 push**：每臂完成立即 `validation_summary.json` 复制 Drive、更新 `EXP_1P7B_REPORT.md` / `HANDOFF_A100_1P7B.md`、`git pull --rebase https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git main` 后 `git push https://... HEAD:main`；**不要触碰 `EXP_4B_REPORT.md` / `PLAN_4X4090_MATRIX_AND_BUDGET.md` / `HANDOFF_4B.md` 或主 HANDOFF/DECISIONS/TUNING（最终合并时再加 DEC-031）**。
 
 ## 6. 最终合并清单（待并行 4B 结束后执行）
 
