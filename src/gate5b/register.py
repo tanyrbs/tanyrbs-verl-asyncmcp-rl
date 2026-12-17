@@ -597,25 +597,13 @@ def v1_advantage_hook(
         _ADV_HOOK_STATS["last_error"] = None
 
         # --- metrics_out passthrough to trainer ---
+        # Only emit metrics actually computed by the active advantage mode.
+        # Missing fields are N/A (omitted) instead of silently defaulting to 0,
+        # so group_centered never reports fake zero nonzero-fraction/mass.
         if metrics_out is not None:
             out_metrics: dict[str, float] = {
-                "hard_turn_tok_ratio": 0.0,
-                "exec_turn_tok_ratio": 0.0,
-                "proto_turn_tok_ratio": 0.0,
-                "budget_turn_tok_ratio": 0.0,
-                "exec_recovered_turn_ratio": 0.0,
-                "taca_b_x_z_mean": 0.0,
-                "adv_var_ratio": 0.0,
-                "adv_nonzero_frac": 0.0,
-                "mean_group_A_token": 0.0,
-                "net_group_adv_mass": 0.0,
-                "zero_var_groups": 0.0,
-                "zero_var_groups_with_signal": 0.0,
                 "num_padding_rows": float(num_padding_rows),
                 "partial_groups": float(partial_groups),
-                "kept_groups": 0.0,
-                "total_groups": 0.0,
-                "dropped_5xx": 0.0,
                 "b_exec_enabled": 1.0 if b_exec_enabled else 0.0,
             }
             for key, value in metrics.items():

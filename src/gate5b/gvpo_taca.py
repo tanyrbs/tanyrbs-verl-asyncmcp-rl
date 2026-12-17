@@ -339,27 +339,152 @@ def compute_group_centered_advantages(
     kept_advs: list[torch.Tensor] = []
     total_groups = len(by_prompt)
     kept_groups = 0
-    for grp in by_prompt.values():
+    small_groups = 0
+    zero_var_groups = 0
+    total_groups_normal = 0
+    kept_groups_normal = 0
+    total_groups_boundary = 0
+    kept_groups_boundary = 0
+    total_subclass = {"tool_missing": 0, "state_deficient": 0, "param_missing": 0}
+    kept_subclass = {"tool_missing": 0, "state_deficient": 0, "param_missing": 0}
+
+    hard_turn_count = 0
+    exec_turn_count = 0
+    good_turn_count = 0
+    protocol_turn_count = 0
+    budget_turn_count = 0
+    hard_turn_toks = 0
+    exec_turn_toks = 0
+    proto_turn_toks = 0
+    budget_turn_toks = 0
+    total_turn_resp_toks = 0
+
+    valid_resp_toks = 0
+    final_sq_sum = 0.0
+    terminal_sq_sum = 0.0
+    a_token_sum = 0.0
+    final_nonzero_count = 0
+    group_adv_mass_sum = 0.0
+
+    for pid, grp in by_prompt.items():
+        modes = {tr.boundary_mode for tr in grp}
+        if len(modes) > 1:
+            raise ValueError(
+                f"gate5b fail-closed: mixed boundary_mode within prompt_id={pid!r}: {sorted(modes)}"
+            )
+        group_mode = grp[0].boundary_mode if grp else "normal"
+        if group_mode == "normal":
+            total_groups_normal += 1
+        else:
+            total_groups_boundary += 1
+            if group_mode in total_subclass:
+                total_subclass[group_mode] += 1
         if len(grp) < 2:
+            small_groups += 1
             continue
-        mean_r = sum(tr.r_task for tr in grp) / len(grp)
-        var = sum((tr.r_task - mean_r) ** 2 for tr in grp) / len(grp)
+
+        # Turn composition is counted over the same non-infra, non-singleton
+        # group pool that TACA reports (including zero-variance groups that
+        # group_centered will drop), using an independent response-token
+        # denominator so the ratio stays meaningful even when kept_groups=0.
+        for tr in grp:
+            resp_m = torch.tensor(tr.response_mask, dtype=torch.bool)
+            total_turn_resp_toks += int(resp_m.sum().item())
+            t_cls = classify_turns(tr)
+            for sp in tr.turns:
+                cls = t_cls.get(sp.turn_idx, "good")
+                s, e = max(0, int(sp.start_tok)), min(tr.response_len, int(sp.end_tok))
+                span_m = torch.zeros(tr.response_len, dtype=torch.bool)
+                if e > s:
+                    span_m[s:e] = True
+                span_m &= resp_m
+                span_tok_count = int(span_m.sum().item())
+                if sp.protocol_error:
+                    protocol_turn_count += 1
+                    proto_turn_toks += span_tok_count
+                if sp.budget_truncated:
+                    budget_turn_count += 1
+                    budget_turn_toks += span_tok_count
+                if cls == "hard":
+                    hard_turn_count += 1
+                    hard_turn_toks += span_tok_count
+                elif cls == "exec":
+                    exec_turn_count += 1
+                    exec_turn_toks += span_tok_count
+                else:
+                    good_turn_count += 1
+
+        r_vals = [tr.r_task for tr in grp]
+        mean_r = sum(r_vals) / len(r_vals)
+        var = sum((r - mean_r) ** 2 for r in r_vals) / len(r_vals)
         if var <= 1e-12:
+            zero_var_groups += 1
             continue
         kept_groups += 1
+        if group_mode == "normal":
+            kept_groups_normal += 1
+        else:
+            kept_groups_boundary += 1
+            if group_mode in kept_subclass:
+                kept_subclass[group_mode] += 1
         for tr in grp:
             mask = torch.tensor(tr.response_mask, dtype=torch.bool)
             adv = torch.zeros(tr.response_len, dtype=torch.float32)
-            adv[mask] = float(tr.r_task - mean_r)
+            a_term = float(tr.r_task - mean_r)
+            adv[mask] = a_term
             kept_trajs.append(tr)
             kept_advs.append(adv)
+            n_resp = int(mask.sum().item())
+            valid_resp_toks += n_resp
+            final_sq_sum += float((adv[mask] ** 2).sum().item())
+            terminal_sq_sum += a_term * a_term * n_resp
+            a_token_sum += a_term * n_resp
+            final_nonzero_count += int((adv[mask].abs() > 0.0).sum().item())
+            group_adv_mass_sum += float(adv[mask].sum().item())
+
+    denom_toks = max(valid_resp_toks, 1)
+    turn_denom = max(total_turn_resp_toks, 1)
+    adv_final_sq_mean = final_sq_sum / denom_toks
+    adv_terminal_sq_mean = terminal_sq_sum / denom_toks
+    adv_var_ratio = (
+        adv_final_sq_mean / adv_terminal_sq_mean if adv_terminal_sq_mean > 1e-12 else 0.0
+    )
     metrics = {
         "advantage_mode": "group_centered",
+        "gvpo_taca_invoked": 0.0,
         "total_groups": float(total_groups),
         "kept_groups": float(kept_groups),
+        "small_groups": float(small_groups),
+        "zero_var_groups": float(zero_var_groups),
+        "zero_var_groups_with_signal": 0.0,
+        "dropped_zero_var_groups": float(zero_var_groups),
+        "total_groups_normal": float(total_groups_normal),
+        "kept_groups_normal": float(kept_groups_normal),
+        "total_groups_boundary": float(total_groups_boundary),
+        "kept_groups_boundary": float(kept_groups_boundary),
+        "total_groups_tool_missing": float(total_subclass["tool_missing"]),
+        "kept_groups_tool_missing": float(kept_subclass["tool_missing"]),
+        "total_groups_state_deficient": float(total_subclass["state_deficient"]),
+        "kept_groups_state_deficient": float(kept_subclass["state_deficient"]),
+        "total_groups_param_missing": float(total_subclass["param_missing"]),
+        "kept_groups_param_missing": float(kept_subclass["param_missing"]),
         "dropped_5xx": float(num_5xx),
         "deduped_trajs": float(deduped),
-        "gvpo_taca_invoked": 0.0,
+        "hard_turn_count": float(hard_turn_count),
+        "exec_turn_count": float(exec_turn_count),
+        "good_turn_count": float(good_turn_count),
+        "protocol_turn_count": float(protocol_turn_count),
+        "budget_turn_count": float(budget_turn_count),
+        "hard_turn_tok_ratio": hard_turn_toks / turn_denom,
+        "exec_turn_tok_ratio": exec_turn_toks / turn_denom,
+        "proto_turn_tok_ratio": proto_turn_toks / turn_denom,
+        "budget_turn_tok_ratio": budget_turn_toks / turn_denom,
+        "mean_group_A_token": a_token_sum / denom_toks,
+        "net_group_adv_mass": group_adv_mass_sum / max(kept_groups, 1),
+        "adv_final_sq_mean": float(adv_final_sq_mean),
+        "adv_terminal_sq_mean": float(adv_terminal_sq_mean),
+        "adv_var_ratio": float(adv_var_ratio),
+        "adv_nonzero_frac": final_nonzero_count / denom_toks,
     }
     return kept_trajs, kept_advs, metrics
 
