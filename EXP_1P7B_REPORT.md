@@ -1,8 +1,8 @@
 # AsyncMCP-RL-v2：Qwen3-1.7B 实验分析、机制排查与数据验证报告
 
-> **窗口归属**：1.7B 打磨窗口（`colab-mcp-2`，A100-SXM4-40GB）｜**审查基准时间**：2026-12-17 05:14 UTC｜**窗口续记更新时间**：2026-12-17 09:35 UTC（Stage 1 重算 + E2 完成，E1↔E2 H2 对照已验证）  
+> **窗口归属**：1.7B 打磨窗口（`colab-mcp-2`，A100-SXM4-40GB）｜**审查基准时间**：2026-12-17 05:14 UTC｜**窗口续记更新时间**：2026-12-17 09:38 UTC（Stage 1 重算 + E2 完成；G/D/resume/eval 全自动流水线已启动，后台运行中）  
 > **阶段定位**：**算法机制验证、消融排坑与工程闭环预演**（Base `Qwen3-1.7B`，无 SFT，`enable_thinking=false`）。所有 L4 与 A100 1.7B 结果均为 preliminary / 排坑证据，**不替代 4B，不写入论文主表**。  
-> **使用说明**：本文件由独立审查窗口底稿落盘至仓库并随后续实验更新；当前已完成 A/B/C、Arm1/2a、E1/E2（含 summary 重算）、pool 构建与 merger 测试；G/D/resume/eval 待继续。
+> **使用说明**：本文件由独立审查窗口底稿落盘至仓库并随后续实验更新；当前已完成 A/B/C、Arm1/2a、E1/E2（含 summary 重算）、pool 构建与 merger 测试；G 运行中，D/resume/eval 已由自动化脚本接管（见 §5.4）。
 
 ---
 
@@ -101,12 +101,23 @@
 - `pool_1p7b_mixed`（Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/pool_1p7b_mixed`）：300 题 = normal 255 + boundary 45（15/15/15），mixed=146（48.7%）、frontier(all_fail)=154（51.3%）、all_pass=0、dropped_5xx=0、zero_unseen verified；`pool_1p7b_mixed.jsonl` SHA `4c6a080b...`、`pool_meta.json` SHA `7747b1d5...`。诚实说明：1.7B Base 较弱，mixed 比例低于原 60–70% 目标，但 146 mixed 组足够 G/D 机制测试（尚未跑）。
 - `pool_1p7b_mixed_screening`：暂停于 7184 条有效 rollout / 898 满 K=8 候选，Drive 已同步 rollouts/candidates/manifest；剩余 368 候选未筛。
 - `merged_global_step_10`（Arm A）：base model + `lora_adapter/`，`lora_alpha=32,r=32`；**未做 PEFT 权重合并**，不可直接当已合并 RL 模型用于 vLLM。
-- 暂停时无 1.7B 训练在跑；当前连接曾切到 4B runtime 未做任何操作；2026-12-17 07:35 UTC 起 `colab-mcp-2` 位于全新 A100-40GB 运行时 `33bdd610d693`，已从 Drive 完整恢复 1.7B 资产/venv/AWM（PID 5094）并完成 Stage 1 六份 summary 重算与 Drive 同步（六份均 `evidence_segments` 单段）。
+- 暂停时无 1.7B 训练在跑；当前连接曾切到 4B runtime 未做任何操作；2026-12-17 07:35 UTC 起 `colab-mcp-2` 位于全新 A100-40GB 运行时 `33bdd610d693`，已从 Drive 完整恢复 1.7B 资产/venv/AWM（初 PID 5094；E2 重启 7503；G 重启 164058）并完成 Stage 1 六份 summary 重算与 Drive 同步（六份均 `evidence_segments` 单段）。
+
+### 5.4 剩余实验全自动流水线与 Drive 自动上传（2026-12-17 09:34 UTC 启动）
+
+- **后台脚本**：`/content/automation_remaining.py`（PID `174709`，日志 `/content/automation_remaining.log`）、`/content/peft_merge_adapter.py`、`/content/rl_arm_helper2.py`；脚本备份到 Drive `scripts/{automation_remaining.py,peft_merge_adapter.py}`；中间 eval 用配置 `/content/eval_awm_unseen_qwen17_nothink.yaml` 也备份到 Drive `scripts/`。
+- **自动上传/状态**：G/D/resume 每阶段结束自动 `summarize_run.py` + `rsync -a` 整个 run 目录到 Drive 并校验 `validation_summary.json` SHA；状态实时写 Drive `runs/a100_qwen17_automation_status.json`；最终结果写 Drive `runs/a100_qwen17_stage3_4_automation_summary.json`（含 G/D/resume/eval 的 summary SHA、机制指标、resume checks、eval summary）。
+- **自动顺序**：
+  1. **G** `a100_qwen17_rl_G_bmax020_mixed_s2026`（已手动启动于 09:26 UTC，watch PID `164070`，`pool_1p7b_mixed` + `gate5b.b_max=0.20`，10 步）→ 脚本附着等待、汇总、同步；09:35 UTC 时 `adv_hook=3` 正常推进；验收 `taca_b_x_z_mean/max>0`、`b_x_applied_groups>0`。
+  2. **D** `a100_qwen17_rl_D_bexec_off_mixed_s2026`（`pool_1p7b_mixed` + `gate5b.b_exec_enabled=false`，10 步；每次重启 AWM 清零会话、GPU 空闲后启动）。
+  3. **resume 2+2** `a100_qwen17_rl_resume_test`（frontier_1200）：先 2 步保存 `global_step_2`，备份 `verl_run.log` 到 `_runtime_evidence_superseded/<ts>/verl_run.log`，同目录 4 步 `resume_mode=auto`；因 `run_logged_command` 重启时覆盖日志，脚本保留旧日志并在续跑后把 phase1+phase2 日志合并回 `verl_run.log`（证据流由 `train_verl.py` 自动归档到 superseded 并被 summarizer 去重合并），验证 `steps_completed=4`、timeseries `[1,2,3,4]`、`adv_hook.rows=4`、`evidence_segments` 多段去重、`nonzero_cross_check_consistent=true`。
+  4. **AWM-Unseen-250 sanity**：Base（served name `qwen17-base`）→ `verl.model_merger` 导出 Arm A `global_step_10` base+lora_adapter（校验 `lora_alpha=32,r=32`）→ PEFT `merge_and_unload` 到 `runs/a100_qwen17_rl_A_default_s2026/merged_global_step_10_peft_merged/` 并上传 Drive → Arm A eval（`qwen17-armA-step10`，`--paired-baseline-dir` 指向 1.7B Base eval）；独立 vLLM `--max-model-len 24576 --gpu-memory-utilization 0.85 --dtype bfloat16 --enable-prefix-caching`，`concurrency=48`，`T=0.6`，4 seeds，`16384/24576`，`enable_thinking=false`；输出 `a100_qwen17_eval_awm_unseen_base_s2026` / `a100_qwen17_eval_awm_unseen_A_step10_s2026` 并 rsync 到 Drive。
+- **容错与边界**：阶段级 try/except 记录失败状态并继续；`data/frozen/` 未改；4B 文件与主文档未触碰；自动结果尚未返回，文档不提前宣称 G/D/resume/eval 的结论。
 
 ### 5.3 恢复后的待做清单（严格按审查优先级）
 
 1. [x] 新运行时已恢复；已用最新 `summarize_run.py` 重算 A/B/C/Arm1/Arm2a/E1 六份 summary，新 SHA 已回填本报告/`HANDOFF_A100_1P7B.md` 并同步 Drive。
 2. [x] E2（`filter_groups.enable=true, metric=r_task`，10 步）与 E1 对照已完成：E2 summary `097e8d97...`，日志过滤 940 个零方差组、仅保留 80 个 mixed 组（`zero_var=0/80`、`adv_nonzero_frac=.9365`），E1 保留含 hard 信号零方差组 73/73；H2 语义验证通过。
-3. 在 `pool_1p7b_mixed` 上跑 G（`b_max=0.20`）与 D（`b_exec_enabled=false`）各 10 步，检验 `taca_b_x_z > 0`、`b_x_applied_groups > 0` 与 exec 轮优势分布变化。
-4. `resume_mode=auto` 2+2 步测试：先备份 `verl_run.log` 到 `_runtime_evidence_superseded/<ts>/`，确认 `evidence_segments` 合并去重、steps=4 完整、无重复证据。
-5. 若有 Ab 余量：1.7B AWM-Unseen-250 Base + A checkpoint sanity（先做 PEFT merge 或显式 adapter 加载，禁止把未合并 base 当 merged 结果）。
+3. 在 `pool_1p7b_mixed` 上跑 G（`b_max=0.20`）与 D（`b_exec_enabled=false`）各 10 步，检验 `taca_b_x_z > 0`、`b_x_applied_groups > 0` 与 exec 轮优势分布变化。——已由后台自动化接管（G 运行中，D 排队）。
+4. `resume_mode=auto` 2+2 步测试：先备份 `verl_run.log` 到 `_runtime_evidence_superseded/<ts>/`，确认 `evidence_segments` 合并去重、steps=4 完整、无重复证据。——已由后台自动化接管。
+5. 若有 Ab 余量：1.7B AWM-Unseen-250 Base + A checkpoint sanity（先做 PEFT merge 或显式 adapter 加载，禁止把未合并 base 当 merged 结果）。——已由后台自动化接管。

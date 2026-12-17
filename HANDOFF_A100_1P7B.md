@@ -2,15 +2,15 @@
 
 > **⚠️ 并行 4B 期间独立记录**：主会话正在本地仓库并行推进 4B S* 实验（见 `HANDOFF_4B.md`）。为避免冲突，本阶段记录暂存在本文件（显眼独立文件），**不修改** `HANDOFF.md` / `DECISIONS.md` / `TUNING_AND_PITFALLS.md` / `HANDOFF_4B.md`。全部完成后按文末合并清单统一并入主文档并新增 `DEC-031`。
 >
-> 更新时间：2026-12-17 09:35 UTC（恢复执行中：Stage 1 + E2 完成）｜硬件：**NVIDIA A100-SXM4-40GB（40960 MiB，driver 580.82.07）**｜分支：`master @ 4dd19a2`（本地含并行 4B 文档提交；1.7B 基线 `f74cf30`/`343ba8e`；已 push `origin/main`）｜当前 1.7B Colab 运行时 `hostname=33bdd610d693`（自 Drive 恢复的新 A100-40GB 实例；旧实例 `908cbdc89001` 已回收；未触碰 4B 运行时 `aaa5182cde08`）｜12 CPU cores、83 GiB RAM、`/dev/shm 41G`。
+> 更新时间：2026-12-17 09:38 UTC（Stage 1 + E2 完成；G/D/resume/eval 全自动流水线已启动）｜硬件：**NVIDIA A100-SXM4-40GB（40960 MiB，driver 580.82.07）**｜分支：`master @ 4dd19a2`（本地含并行 4B 文档提交；1.7B 基线 `f74cf30`/`343ba8e`；已 push `origin/main`，最新 1.7B 文档提交 `6b525a4`）｜当前 1.7B Colab 运行时 `hostname=33bdd610d693`（自 Drive 恢复的新 A100-40GB 实例；旧实例 `908cbdc89001` 已回收；未触碰 4B 运行时 `aaa5182cde08`）｜12 CPU cores、83 GiB RAM、`/dev/shm 41G`。
 
 ## 0. 当前一句话状态
 
 - **已完成**：新 A100-40GB 运行时（host `33bdd610d693`）已从 Drive 恢复全部资产/venv/AWM（原 PID 5094；E2 重启为 PID 7503，当前 `/health ok=true`）；9 个 Qwen3-1.7B Base `colocate_async` 2-step probe（阶段总表已同步 Drive `a100_qwen17_probe_stage_summary.json` SHA `ce80e515...`）；**Stage 1 已用最新 `scripts/summarize_run.py` 重算 A/B/C/Arm1/Arm2a/E1 六个 run 的 `validation_summary.json` 并同步 Drive**（E1 首次生成 summary；新 SHA 见 §7）；**E2 `filter_groups.enable=true, metric=r_task` 10 步已完成并汇总/同步 Drive**（summary SHA `097e8d97...`，wall 5580.7s，10 步日志共过滤 940 个零方差组，只保留 80 个 mixed 组；H2 对照成立）。
 - **RL 配置已锁定**：`batch/mini=8 / n=8 / watermark=1 / util=0.65 / ppo_max_token_len_per_gpu=24576 / rollout.max_num_batched_tokens=24576`，其余锁定项不变（见 §2）。
 - **K=8 标定 screening 已按用户优先级调整暂停**：`pool_1p7b_mixed_screening` 已落盘 **7184 条有效 rollout（898 个满 K=8 候选）** 并同步 Drive；已用该 898 题直接 merge/build 出 **`pool_1p7b_mixed`（300 题：normal 255/boundary 45，mixed 146、frontier(all_fail)154、all_pass=0、zero_unseen verified）** 并同步 Drive `runs/pool_1p7b_mixed`（`pool_jsonl_sha256=4c6a080b...`，`pool_meta_sha256=7747b1d5...`）；未补完剩余 368 候选（未改动 `data/frozen/`）。当前专注 **1.7B RL 机制验证与排坑**（见 §7）。
-- **下一阶段待执行（按优先级）**：① ✅ Stage 1 六份 summary 重算与 Drive 同步、E1/E2 H2 对照已完成；② 在 `pool_1p7b_mixed` 上跑 G `b_max=0.20` 与 D `b_exec_enabled=false`（各 10 步）待跑；③ `resume_mode=auto` 2+2 步测试待跑；④ 按余量做 1.7B Base+Arm A checkpoint AWM-Unseen-250 sanity（未跑）。
-- **恢复状态（2026-12-17 07:35–09:35 UTC）**：旧 1.7B 运行时 `908cbdc89001` 已不在；当前 `colab-mcp-2` 指向全新 A100-40GB `33bdd610d693`，已按 §1/§4 从 Drive 恢复并完成 Stage 1 + E2；E2 结束后无活跃训练，GPU 空闲，AWM 仍有退出时异步预取在途会话（TTL 600s 回收）。G/D/resume/eval 待继续。完整文档已落盘 `EXP_1P7B_REPORT.md`（待最终合并）。
+- **下一阶段待执行（按优先级）**：① ✅ Stage 1 六份 summary 重算与 Drive 同步、E1/E2 H2 对照已完成；② **G 已在混合池运行中（09:26 UTC 启动，`adv_hook=3` at 09:35 UTC），D、resume 2+2、AWM-Unseen sanity 已由全自动脚本接管**（见 §7.3；状态 JSON 自动写 Drive）。
+- **恢复状态（2026-12-17 07:35–09:38 UTC）**：旧 1.7B 运行时 `908cbdc89001` 已不在；当前 `colab-mcp-2` 指向全新 A100-40GB `33bdd610d693`，已按 §1/§4 从 Drive 恢复并完成 Stage 1 + E2；G 正在运行（watch PID `164070`）；后台自动化 PID `174709` 负责 G 完成后依次跑 D→resume 2+2→PEFT merge + Base/Arm A AWM-Unseen-250 sanity，所有阶段自动 rsync 到 Drive 并记录状态。完整文档已落盘 `EXP_1P7B_REPORT.md`（待最终合并）。
 
 ## 1. 已完成资产与环境（Colab A100-40GB）
 
@@ -142,3 +142,25 @@
 - [ ] 在 `HANDOFF.md` 顶部“当前热交接”加一句指向本文件/A100 结果；保留并行 4B 的 `HANDOFF_4B.md` 内容不被覆盖。
 - [ ] 核验 Drive 上 `runs/a100_qwen17_probe_*`、`runs/a100_qwen17_probe_stage_summary.json`（SHA `ce80e515...`）与九份 `validation_summary.json` 全部可访问。
 - [ ] 完成 `pool_1p7b_mixed`、消融、评测后再更新本文件并最终归档/清理。
+
+## 7.3 剩余实验全自动流水线（2026-12-17 09:34 UTC 已启动，后台运行）
+
+- **脚本与备份**：`/content/automation_remaining.py`（总控，PID `174709`，日志 `/content/automation_remaining.log`）、`/content/peft_merge_adapter.py`（PEFT `merge_and_unload`）、`/content/rl_arm_helper2.py`（AWM 重启、GPU 1s 采样、`watch_run.py --sync-every-steps 10` 启动/汇总/同步）；脚本与 PEFT 脚本已自动备份到 Drive `scripts/automation_remaining.py`、`scripts/peft_merge_adapter.py`。
+- **自动状态与结果（实时写 Drive）**：
+  - 状态：`/content/drive/MyDrive/AsyncMCP-RL/runs/a100_qwen17_automation_status.json`（本地 `/content/automation_status.json`）；
+  - 最终汇总：`/content/drive/MyDrive/AsyncMCP-RL/runs/a100_qwen17_stage3_4_automation_summary.json`（本地 `/content/stage3_4_automation_summary.json`）；
+  - 每阶段完成后自动 `summarize_run.py --hardware colab_1x_a100_40g` + `rsync -a <run_dir>/ Drive/runs/<run_id>/`，并校验 `validation_summary.json` SHA 一致；eval 阶段每轮 vLLM 输出与 `summary.json` 也自动 rsync 到 Drive。
+- **顺序与配置**（全部复用锁定配置，仅显式列出的差异）：
+  1. **G 附着等待**：`a100_qwen17_rl_G_bmax020_mixed_s2026`（`train_files=pool_1p7b_mixed`、`gate5b.b_max=0.20`，10 步，09:26 UTC 已手动启动，watch PID `164070`）→ 完成后 summarize+rsync；验收 `taca_b_x_z_mean/max>0`、`b_x_applied_groups>0` 写入结果 JSON。
+  2. **D**：`a100_qwen17_rl_D_bexec_off_mixed_s2026`（`train_files=pool_1p7b_mixed`、`gate5b.b_exec_enabled=false`，10 步）；重启 AWM 清零→GPU 空闲→启动→summarize+rsync；记录 exec turn 分布变化。
+  3. **resume 2+2**：`a100_qwen17_rl_resume_test`（frontier_1200，seed 2026）；先 `steps=2` 完成并保存 `checkpoints/global_step_2`，把 `verl_run.log` 复制到 `<out_dir>/_runtime_evidence_superseded/<ts>/verl_run.log`，重启 AWM 后同目录 `steps=4` `resume_mode=auto`；完成后先备份 phase2 原日志，再把 phase1+phase2 日志拼接回 `verl_run.log`（因 `run_logged_command` 重启会 `"wb"` 覆盖；`_runtime_evidence` 由 `train_verl.py` 自动归档到 superseded 并由 summarizer 合并去重），检查 `steps_completed=4`、timeseries `[1,2,3,4]`、`adv_hook.rows=4`、`evidence_segments` 多段且去重、`nonzero_cross_check_consistent=true`。
+  4. **AWM-Unseen-250 sanity（Base + Arm A global_step_10）**：生成 `/content/eval_awm_unseen_qwen17_nothink.yaml`（来自 `configs/eval/awm_unseen.yaml`，仅 `apply_chat_template_kwargs: {enable_thinking: false}`，备份到 Drive `scripts/`）；先独立 vLLM Base（served name `qwen17-base`，`--max-model-len 24576 --gpu-memory-utilization 0.85 --dtype bfloat16 --enable-prefix-caching`，`concurrency=48`，T=0.6，4 seeds，16384/24576）评测 `a100_qwen17_eval_awm_unseen_base_s2026`；再对 Arm A `checkpoints/global_step_10/actor` 跑 `verl.model_merger --backend fsdp` 导出 base+lora_adapter（校验 `lora_alpha=32,r=32`），用 `peft_merge_adapter.py` 做 `merge_and_unload` 到 `/content/runs/a100_qwen17_rl_A_default_s2026/merged_global_step_10_peft_merged/`，评测 `a100_qwen17_eval_awm_unseen_A_step10_s2026`（`--paired-baseline-dir` 指向上一步 Base eval，因是 1.7B 同模型 sanity，不与 4B 基线混算）；merged model 与 eval 结果均同步 Drive。
+- **容错**：四个阶段各自 try/except；某阶段失败写入状态 JSON（`state=failed,error=...`）后继续后续阶段；最终 JSON 必写。已实测 `automation` 初始状态与脚本备份已写入 Drive；G 在 09:35 UTC 为 `adv_hook=3` 正常推进。
+
+## 9. 下一窗口接手 Prompt（可直接复制）
+
+```text
+你是接手 AsyncMCP-RL-v2 1.7B A100 打磨窗口的下一任 agent。先按顺序读：AGENTS.md → HANDOFF.md → PROTOCOL.md → DECISIONS.md（重点 DEC-023/028/029/030）→ DESIGN_v2.md → .handoff.md → HANDOFF_A100_1P7B.md → EXP_1P7B_REPORT.md。只用 colab-mcp-2（禁止 colab-mcp-3），先确认 hostname 仍为 33bdd610d693（不是 4B 运行时 aaa5182cde08；连接断开先重连并核对 hostname、/content/runs 与 Drive 挂载）。不要修改/暂存/丢弃 EXP_4B_REPORT.md、HANDOFF_4B.md、PLAN_4X4090_MATRIX_AND_BUDGET.md 或主 HANDOFF.md/DECISIONS.md/TUNING_AND_PITFALLS.md；只维护 EXP_1P7B_REPORT.md、HANDOFF_A100_1P7B.md（以及 gitignored .handoff.md）。锁定配置不变（Base Qwen3-1.7B、arm0_rl、colocate_async、batch/mini=8、n=8、watermark=1、util=0.65、fsdp2+bf16+offload 全 false+lora.merge=true、thinking=false、20 turns/512/16384/24576、lsf=512、gvpo_taca b_max=0 c_hard=0.25 b_exec=true、rsc_tis、filter_groups=false、save_freq=10、resume_mode=auto），data/frozen/ 只读。
+当前进度：Stage 1 重算（A/B/C/Arm1/Arm2a/E1）与 E2 已完成并 push（最新 1.7B 文档提交 6b525a4，先 git pull）。G 已启动；剩余 D、resume 2+2、Arm A PEFT merge 与 Base/ArmA AWM-Unseen-250 sanity 已由 Colab 后台自动化脚本 /content/automation_remaining.py 接管（备份在 Drive scripts/automation_remaining.py 与 scripts/peft_merge_adapter.py）。检查：进程 /content/automation_remaining.pid、日志 /content/automation_remaining.log、状态 JSON /content/drive/MyDrive/AsyncMCP-RL/runs/a100_qwen17_automation_status.json、最终结果 JSON /content/drive/MyDrive/AsyncMCP-RL/runs/a100_qwen17_stage3_4_automation_summary.json。
+接手步骤：① 检查自动化进程是否存活与状态 JSON 各阶段 state（G/D/resume/eval）；若仍在运行，等待/短轮询，不要重启或干扰正在运行的训练，不要抢占 GPU 启动新实验。② 若已完成，核验：G/D 的 validation_summary.json（SHA 与 Drive 一致；G 检查 taca_b_x_z_mean/max>0、b_x_applied_groups>0；D 检查 exec 轮优势分布变化）；resume 的 steps_completed=4、timeseries=[1,2,3,4]、adv_hook.rows=4、evidence_segments 多段去重、nonzero_cross_check_consistent=true；eval 的 Base/ArmA summary.json 与 paired baseline 结果、concurrency=48、enable_thinking=false、PEFT merge_meta lora_alpha=32/r=32。把真实结果与 SHA 回填 EXP_1P7B_REPORT.md 与 HANDOFF_A100_1P7B.md（不夸大为 4B 主证），确认 remote main 无新提交后只 git add 这两个文件并 push HTTPS HEAD:main。③ 若某阶段 state=failed：读 /content/automation_remaining.log 与对应 run 日志，只补跑失败阶段并同步 Drive（可复用 /content/rl_arm_helper2.py、/content/automation_remaining.py 的函数）。④ 若 Colab runtime 已被回收：按 HANDOFF_A100_1P7B.md §1/§4 从 Drive 恢复模型/池/awm_data/OpenEnv/venv/AWM 与 Drive 上已同步的 run 目录，再检查状态 JSON 决定续跑或补汇总。⑤ 所有结果收齐后更新 1.7B 配置卡与 4B S* 下一阶段路线建议；不要触碰 4B 运行时或 4B 文件。
+```
