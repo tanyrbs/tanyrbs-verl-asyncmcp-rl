@@ -138,6 +138,62 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]] | None:
     return rows
 
 
+def _evidence_segment_dirs(run_dir: Path) -> list[Path]:
+    """Return archived superseded evidence dirs (chronological) then current."""
+    dirs: list[Path] = []
+    sup_root = run_dir / "_runtime_evidence_superseded"
+    if sup_root.is_dir():
+        dirs.extend(sorted(p for p in sup_root.iterdir() if p.is_dir()))
+    dirs.append(run_dir / "_runtime_evidence")
+    return dirs
+
+
+def _dedupe_key(filename: str, row: dict[str, Any]) -> str:
+    if filename == "trajectories.jsonl":
+        uid = row.get("uid")
+        traj_id = row.get("traj_id")
+        if uid is not None and traj_id is not None:
+            return f"traj:{uid}:{traj_id}"
+    return json.dumps(row, ensure_ascii=False, sort_keys=True)
+
+
+def _read_evidence_stream(
+    run_dir: Path, filename: str
+) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]]]:
+    """Merge superseded + current evidence streams with deduplication.
+
+    Resume runs archive pre-resume streams under
+    ``_runtime_evidence_superseded/<label>/`` and restart a clean current
+    stream.  Summaries must read both and deduplicate old vs current rows.
+    """
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    segments: list[dict[str, Any]] = []
+    any_file = False
+    for seg_dir in _evidence_segment_dirs(run_dir):
+        path = seg_dir / filename
+        rows = _read_jsonl(path)
+        if rows is None:
+            continue
+        any_file = True
+        kept = 0
+        for row in rows:
+            key = _dedupe_key(filename, row)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(row)
+            kept += 1
+        try:
+            rel = str(path.relative_to(run_dir))
+        except ValueError:
+            rel = str(path)
+        segments.append({"path": rel, "rows": len(rows), "kept": kept})
+    if not any_file:
+        return None, segments
+    return merged, segments
+
+
 def _parse_steps(log_text: str) -> list[dict[str, Any]]:
     by_step: dict[int, dict[str, Any]] = {}
     for line in log_text.splitlines():
@@ -228,9 +284,7 @@ def _summarize_adv_hook(rows: list[dict[str, Any]] | None) -> dict[str, Any] | N
         kept = r.get("kept_records")
         if isinstance(abs_sum, (int, float)) and abs_sum > 0:
             idx_abs.append(i)
-        if isinstance(kept, (int, float)) and kept > 0 and (
-            not isinstance(abs_sum, (int, float)) or abs_sum > 0
-        ):
+        if isinstance(kept, (int, float)) and kept > 0:
             idx_kept.append(i)
     out["rows_adv_nonzero_abs_sum"] = len(idx_abs)
     out["rows_adv_nonzero_indices_abs_sum"] = idx_abs
@@ -627,9 +681,9 @@ def summarize(run_dir: Path, hardware: str | None = None) -> dict[str, Any]:
     )
     steps = _parse_steps(log_text)
     ev_dir = run_dir / "_runtime_evidence"
-    adv_rows = _read_jsonl(ev_dir / "adv_hook.jsonl")
-    actor_rows = _read_jsonl(ev_dir / "actor_metrics.jsonl")
-    traj_rows = _read_jsonl(ev_dir / "trajectories.jsonl")
+    adv_rows, adv_segments = _read_evidence_stream(run_dir, "adv_hook.jsonl")
+    actor_rows, actor_segments = _read_evidence_stream(run_dir, "actor_metrics.jsonl")
+    traj_rows, traj_segments = _read_evidence_stream(run_dir, "trajectories.jsonl")
     watchdog_summary = None
     wd_path = run_dir / "watchdog_summary.json"
     if wd_path.is_file():
@@ -704,6 +758,11 @@ def summarize(run_dir: Path, hardware: str | None = None) -> dict[str, Any]:
         "actor_stats": _summarize_actor(actor_rows),
         "watchdog": _summarize_watchdog(watchdog_summary, events, manifest),
         "log_error_line_count": log_errors,
+        "evidence_segments": {
+            "adv_hook.jsonl": adv_segments,
+            "actor_metrics.jsonl": actor_segments,
+            "trajectories.jsonl": traj_segments,
+        },
         "file_sha256": {
             "manifest.json": _sha256_file(manifest_p),
             "verl_run.log": _sha256_file(log_path),
