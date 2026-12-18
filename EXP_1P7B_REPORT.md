@@ -2,7 +2,7 @@
 
 > **窗口归属**：1.7B 打磨窗口（`colab-mcp-2`，A100-SXM4-40GB）｜**审查基准时间**：2026-12-17 05:14 UTC｜**窗口续记更新时间**：2026-12-17 16:21 UTC（1.7B 全部完成 + 单卡 Colab 使命收束；4B Arm A/B 80/80 与配对 AWM-Unseen-250 评测全部完成：A `26.20%`、B `25.40%`，均显著优于 Base `17.40%` 与 `S*` `20.70%`）  
 > **阶段定位**：**算法机制验证、消融排坑与工程闭环预演**（Base `Qwen3-1.7B`，无 SFT，`enable_thinking=false`）。所有 L4 与 A100 1.7B 结果均为 preliminary / 排坑证据，**不替代 4B，不写入论文主表**。  
-> **使用说明**：本文件由独立审查窗口底稿落盘至仓库并随后续实验更新；当前已完成 A/B/C、Arm1/2a、E1/E2（含 summary 重算）、G、D、resume 2+2、PEFT merge 与 Base/ArmA AWM-Unseen-250 sanity 预演；全自动流水线最终结果与 SHA 见 §5.5，1.7B 配置卡与 4B S* 路线建议见 §6。
+> **使用说明**：本文件由独立审查窗口底稿落盘至仓库并随后续实验更新；当前已完成 A/B/C、Arm1/2a、E1/E2（含 summary 重算）、G、D、resume 2+2、PEFT merge 与 Base/ArmA AWM-Unseen-250 sanity 预演；全自动流水线最终结果与 SHA 见 §5.5，1.7B 配置卡与 4B S* 路线建议见 §6，4B A/B 最终配对评测与单卡收束见 §7。
 
 ---
 
@@ -77,7 +77,7 @@
 
 ---
 
-## 4. 1.7B 窗口剩余必做排坑清单（面向 4×4090 放行）
+## 4. 1.7B 窗口必做排坑清单（已全部完成；面向 4×4090 放行）
 
 - [x] **Stage 1 已完成（2026-12-17 07:45 UTC）**：新 A100-40GB 运行时 `33bdd610d693` 恢复资产/venv/AWM；用最新 `summarize_run.py` 重算 A/B/C/Arm1/Arm2a/E1 六份 summary 并同步 Drive，新 SHA 见 §1.1/§5.1；E1 首次生成 `validation_summary.json`。
 - [x] **继续完成**：`a100_qwen17_rl_B_group_centered_s2026`（10 步）**已完成并汇总**（wall 1220.2s；`kept_groups=6/80`、`kept_records=48`、`zero_var=74/80` 全部丢弃、`with_signal=0`、6/10 步非零 indices `[2,3,4,5,6,7]`、4 步严格零优势；TACA 字段为 `null`；summary 重算 `bf90051e...`）。
@@ -85,7 +85,7 @@
 - [x] **P0 排坑 2（Scheme B H2）已完成**：E1 `turn_metric` 10 步已完成并生成 summary（`08630802...`）：`kept_groups=8/8`、`zero_var=73/80`、`with_signal=73/73`、10/10 非零、`adv_nonzero_frac=0.5310`、`net_total_sum=-35368.76`；`filter_groups/evicted_samples` 非零步 1/2/3/4/5/7/8/10；含 1 次可恢复 zero-schema 错误。**E2 `r_task` 10 步已完成**（summary `097e8d97...`）：每步日志过滤零方差组 `88/57/108/116/181/62/109/53/107/59`（合计 940），仅保留 80 个 mixed 组、`zero_var=0/80`、`with_signal=0`、10/10 非零、`adv_nonzero_frac=0.9365`、`net_total_sum=-132294.0`、`trajectories=8221`、wall `5580.7s`；H2 对照成立。
 - [x] **P0 排坑 3（mixed 池）已完成**：`pool_1p7b_mixed` 已构建；**G `b_max=0.20` 已完成**（summary `cc093c99...`，10 步，wall `1334.0s`；`b_max=0.2` 生效但 `bar_A_good_tool=+0.0448>0` → `b_x_z=clamp(-bar_A_good_tool,0,0.2)=0`、`taca_b_x_z_mean/max=0`、`b_x_applied_groups=0`，诚实记录未触发）；**D `b_exec_enabled=false` 已完成**（summary `4e1e1c87...`，10 步，wall `1302.7s`；exec 轮 `positive_frac 5.72%`、`max +1.75`，对照 G 为 `0%`/`0`，直接验证 `b_exec` 消融改变 exec 优势分布）。
 - [x] **P0 排坑 4（工程闭环）已完成**：`verl.model_merger --backend fsdp` 对 Arm A `global_step_10` 导出 base + 独立 `lora_adapter`（`lora_alpha=32,r=32`）；已用 `/content/peft_merge_adapter.py` 执行 PEFT `merge_and_unload` 产出 `merged_global_step_10_peft_merged/`（`gate5b_merge_meta.json` SHA `fc44f816...`，`lora_alpha=32,r=32,merged_export=true,311` tensors）并成功供独立 vLLM 评测；`resume_mode=auto` 2+2 步测试已完成（`steps_completed=4`、`timeseries=[1,2,3,4]`、`adv_hook.rows=4`、两段证据去重 5 条重复轨迹、`nonzero_cross_check_consistent/exact=true`）；`summarize_run.py` 两缺陷已修（`a23e54c`/`3883e08`）并完成 Stage 1 重算。
-- **裁剪/已完成边界**：1.7B 最终 10 步消融（A/B/C/E1/E2/G/D）、Arm1/2a 3 步、resume 2+2、PEFT merge + Base/ArmA AWM-Unseen-250 sanity 全部完成并同步 Drive；不再扩跑 1.7B 40–60 步或双 seed C/D/F，不把 1.7B 结果冒充 4B 主证。下一阶段转入 4B `S*`（见 §6）。
+- **裁剪/已完成边界**：1.7B 最终 10 步消融（A/B/C/E1/E2/G/D）、Arm1/2a 3 步、resume 2+2、PEFT merge + Base/ArmA AWM-Unseen-250 sanity 全部完成并同步 Drive；不再扩跑 1.7B 40–60 步或双 seed C/D/F，不把 1.7B 结果冒充 4B 主证。下一阶段 4B `S*` 已按 §6 路线完成，最终结果见 §7。
 
 ---
 
@@ -112,8 +112,8 @@
 
 - `pool_1p7b_mixed`（Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/pool_1p7b_mixed`）：300 题 = normal 255 + boundary 45（15/15/15），mixed=146（48.7%）、frontier(all_fail)=154（51.3%）、all_pass=0、dropped_5xx=0、zero_unseen verified；`pool_1p7b_mixed.jsonl` SHA `4c6a080b...`、`pool_meta.json` SHA `7747b1d5...`。诚实说明：1.7B Base 较弱，mixed 比例低于原 60–70% 目标，但 146 mixed 组已用于 G/D 机制测试（均 10 步完成）。
 - `pool_1p7b_mixed_screening`：暂停于 7184 条有效 rollout / 898 满 K=8 候选，Drive 已同步 rollouts/candidates/manifest；剩余 368 候选未筛。
-- `merged_global_step_10`（Arm A）：base model + `lora_adapter/`，`lora_alpha=32,r=32`；**未做 PEFT 权重合并**，不可直接当已合并 RL 模型用于 vLLM。
-- 暂停时无 1.7B 训练在跑；当前连接曾切到 4B runtime 未做任何操作；2026-12-17 07:35 UTC 起 `colab-mcp-2` 位于全新 A100-40GB 运行时 `33bdd610d693`，已从 Drive 完整恢复 1.7B 资产/venv/AWM（初 PID 5094；E2 重启 7503；G 重启 164058）并完成 Stage 1 六份 summary 重算与 Drive 同步（六份均 `evidence_segments` 单段）。
+- `merged_global_step_10`（Arm A）：base model + 独立 `lora_adapter/`（`lora_alpha=32,r=32`）为中间产物；**已完成 PEFT `merge_and_unload` 产出 `merged_global_step_10_peft_merged/`**（`gate5b_merge_meta.json` SHA `fc44f816...`，`lora_alpha=32,r=32,merged_export=true,311` tensors，见 §5.1/§7.4），后者已用于独立 vLLM 评测。
+- 1.7B/4B 单卡任务均已完成，当前无运行中训练/评测进程；`colab-mcp-2/3` 对应 A100-40GB `hostname=3dfb81fe639e`，全部结果已同步 Drive（详见 §7.4/§7.6）。
 
 ### 5.4 剩余实验全自动流水线与 Drive 自动上传（2026-12-17 09:34 UTC 启动）
 
@@ -124,9 +124,9 @@
   2. **D** `a100_qwen17_rl_D_bexec_off_mixed_s2026`（`pool_1p7b_mixed` + `gate5b.b_exec_enabled=false`，10 步；每次重启 AWM 清零会话、GPU 空闲后启动）。
   3. **resume 2+2** `a100_qwen17_rl_resume_test`（frontier_1200）：先 2 步保存 `global_step_2`，备份 `verl_run.log` 到 `_runtime_evidence_superseded/<ts>/verl_run.log`，同目录 4 步 `resume_mode=auto`；因 `run_logged_command` 重启时覆盖日志，脚本保留旧日志并在续跑后把 phase1+phase2 日志合并回 `verl_run.log`（证据流由 `train_verl.py` 自动归档到 superseded 并被 summarizer 去重合并），验证 `steps_completed=4`、timeseries `[1,2,3,4]`、`adv_hook.rows=4`、`evidence_segments` 多段去重、`nonzero_cross_check_consistent=true`。
   4. **AWM-Unseen-250 sanity**：Base（served name `qwen17-base`）→ `verl.model_merger` 导出 Arm A `global_step_10` base+lora_adapter（校验 `lora_alpha=32,r=32`）→ PEFT `merge_and_unload` 到 `runs/a100_qwen17_rl_A_default_s2026/merged_global_step_10_peft_merged/` 并上传 Drive → Arm A eval（`qwen17-armA-step10`，`--paired-baseline-dir` 指向 1.7B Base eval）；独立 vLLM `--max-model-len 24576 --gpu-memory-utilization 0.85 --dtype bfloat16 --enable-prefix-caching`，`concurrency=48`，`T=0.6`，4 seeds，`16384/24576`，`enable_thinking=false`；输出 `a100_qwen17_eval_awm_unseen_base_s2026` / `a100_qwen17_eval_awm_unseen_A_step10_s2026` 并 rsync 到 Drive。
-- **容错与边界**：阶段级 try/except 记录失败状态并继续；`data/frozen/` 未改；4B 文件与主文档未触碰。**2026-12-17 10:45:03 UTC 全部阶段正常完成**（状态 JSON `a100_qwen17_automation_status.json` SHA `8e3751adf8359689...`；最终汇总 `a100_qwen17_stage3_4_automation_summary.json` SHA `25f26140379ec4e1...`），真实结果与核验见 §5.5。
+- **容错与边界**：阶段级 try/except 记录失败状态并继续；`data/frozen/` 未改；该自动化阶段（截至 10:45 UTC）未触碰 4B 文件与主文档，后续最终状态同步见 §7。**2026-12-17 10:45:03 UTC 全部阶段正常完成**（状态 JSON `a100_qwen17_automation_status.json` SHA `8e3751adf8359689...`；最终汇总 `a100_qwen17_stage3_4_automation_summary.json` SHA `25f26140379ec4e1...`），真实结果与核验见 §5.5。
 
-### 5.3 恢复后的待做清单（严格按审查优先级）
+### 5.3 恢复后的待做清单（严格按审查优先级；已全部完成）
 
 1. [x] 新运行时已恢复；已用最新 `summarize_run.py` 重算 A/B/C/Arm1/Arm2a/E1 六份 summary，新 SHA 已回填本报告/`HANDOFF_A100_1P7B.md` 并同步 Drive。
 2. [x] E2（`filter_groups.enable=true, metric=r_task`，10 步）与 E1 对照已完成：E2 summary `097e8d97...`，日志过滤 940 个零方差组、仅保留 80 个 mixed 组（`zero_var=0/80`、`adv_nonzero_frac=.9365`），E1 保留含 hard 信号零方差组 73/73；H2 语义验证通过。
@@ -159,32 +159,32 @@
 - **运行纪律**：每臂独立 `run_id/out_dir/default_local_dir`、`save_freq=10`、`watch_run.py --sync-every-steps 10` + Drive 同步、`resume_mode=auto`（2+2 已验证）。
 - **证据范围与冻结依据**：9 次 2-step probe 锁参（`a100_qwen17_probe_stage_summary.json` SHA `ce80e515...`）+ 10 步 A/B/C/E1/E2/G/D + 3 步 Arm1/Arm2a + resume 2+2 + merger/PEFT/eval 链路；全部 summary 与 SHA 见 §1.1/§5.1/§5.5。**边界**：1.7B 仅用于机制/工程验证，配置卡冻结后可晋级 4B `S*`；不把 1.7B 10 步结果当质量主证。
 
-### 6.2 4B `S*` 下一阶段路线建议（不触碰 4B 运行时/文件，待主会话执行）
+### 6.2 4B `S*` 下一阶段路线建议（历史路线建议；4B A/B 已按此执行完成，最终结果见 §7）
 
 1. **起点与基线**：统一从锁定 `S* = runs/arm0_sft_s2/model/merged`（`Avg@4=20.70%`，相对 Base `17.40%` `+3.30 pp [+1.77,+5.00]`）起步，配对基线目录固定 `runs/base_awm_unseen_20t_16k`（`Avg@4=17.40%`）；80GB/40GB 配方与结果分开记录，不跨硬件混比；`4×4090` 暂缓。
 2. **先做 4B `S*` 短探针（2–3 步）**：按 4B 实际运行时（当前 4B runtime `aaa5182cde08`，勿与 1.7B 混用）验证 `colocate_async + watermark=1`、`16384/24576`、`enable_thinking=false`、修复版代码（H1/H2/H3/M1/M2/M5）下 `adv_hook`/`topk_check`/`sc_support_aligned`/`fallback=false`/`l_norm=512`/无泄漏；Arm 1/2a 首跑也需 1-step 实测。80GB `configs/hardware/colab_1x_a100_80g.yaml` 默认 util=0.55；40GB `colab_1x_a100_40g.yaml` util=0.65、offload=false（1.7B 锁参基于 A100-40GB，4B 的 batch/吞吐应以 4B 探针实测为准）。
 3. **正式 80-step 主对比（优先级 1，方案 A）**：`Arm 2b (gvpo_taca, b_max=0.0)` vs `Arm 2b (group_centered)`，`pool_frontier_1200`，`algorithm.filter_groups.enable=false`（`metric=r_task` 默认），`save_freq=10`、`watch_run.py --sync-every-steps 10`、`resume_mode=auto`；完结即用锁定 `16384/24576`、`concurrency=48`、`enable_thinking=false`、`T=0.6`、4 seeds 跑配对 `AWM-Unseen-250`（`--paired-baseline-dir runs/base_awm_unseen_20t_16k`）。关键两臂同硬件配对。
 4. **方案 B / 机制消融（优先级 2，按预算）**：`filter_groups.enable=true` 对照 `metric=turn_metric`（修复后 H2：仅编码 hard bits 0..19，仅过滤 r_task 零方差且全组 hard_mask==0 的组）vs `metric=r_task`；`b_max=0.20`、`c_hard=0`、`b_exec_enabled=false`；`Arm 1 (ppo_clip)` / `Arm 2a (sfc_kl)` 短跑验证后按预算扩展；所有变体保留锁定预算/种子记录到 manifest。
-5. **评测与文档**：AWM-Unseen-250 配对主证后，finalist 增测 BFCL v4 Path B（20 类 raw accuracy，不冒充官方加权 Overall）与 τ²-bench；并行 4B 结束后按 `HANDOFF_A100_1P7B.md §6` 合并主文档并新增 `DEC-031`。**诚实门槛**：1.7B 已证明机制/工程链路可用（A 保留零方差组 hard 信号、D 改变 exec 分布、E1/E2 验证 H2、resume/PEFT/eval 全通），但 1.7B 10 步 eval 无质量增益；4B 主证须靠正式 80-step 与配对评测给出，不能引用 1.7B 数字替代。
+5. **评测与文档**：AWM-Unseen-250 配对主证后，finalist 增测 BFCL v4 Path B（20 类 raw accuracy，不冒充官方加权 Overall）与 τ²-bench；并行 4B 已结束，主文档客观实验状态已按 `HANDOFF_A100_1P7B.md §6` 同步并新增 `DEC-031`（最终结果见 §7，算法实现/设计记载未改）。**诚实门槛**：1.7B 已证明机制/工程链路可用（A 保留零方差组 hard 信号、D 改变 exec 分布、E1/E2 验证 H2、resume/PEFT/eval 全通），但 1.7B 10 步 eval 无质量增益；4B 主证须靠正式 80-step 与配对评测给出，不能引用 1.7B 数字替代。
 
 ---
 
-## 7. 单卡 Colab 使命收束与正收益判断（2026-12-17 13:36 UTC）
+## 7. 单卡 Colab 使命收束与正收益判断（最终更新 2026-12-17 16:21 UTC）
 
 - **用户决策/边界**：当前**没有 4×4090 实机**；先把单卡能检验的都检验完、确认算法机制对待即可，**Colab 单卡使命收束**，4×4090 正式主矩阵暂缓（待硬件到位且 B1/B3/B5 清零后再做 P0-0 2-step probe）。
 - **单卡已完成范围**：
   - **1.7B（`colab-mcp-2`）**：9 次 2-step probe、10 步 A/B/C/E1/E2/G/D、3 步 Arm1/Arm2a、`resume_mode=auto` 2+2、Arm A `global_step_10` `verl.model_merger` + PEFT `merge_and_unload`（`lora_alpha=32,r=32`）、Base/ArmA AWM-Unseen-250 sanity（`concurrency=48, thinking=false`）全部已完成并同步 Drive；文档 SHA 与配置卡见 §1/§5.5/§6。**1.7B 没有待补单卡实验。**
   - **4B（`colab-mcp-3`，A100-40GB host `3dfb81fe639e`）**：Arm A `qwen4b_arm2b_gvpo_80step` 已 80/80 `rc=0` 完成（`validation_summary.json` SHA `6b2f4331359d7fb3...`，wall `13772.7s`；`adv_hook` 80/80 aligned，`total/kept=640/640`、`zero_var=395`、`with_signal=107`、`adv_nonzero_frac=0.4106`、`hard` 919 轮 mean `-0.524`/`exec` 3,072 轮 positive 0%/`good` 21,013 轮 positive 19.8%；`topk 5163/5163`、`infra_5xx_true=2`（未入 advantage）、`fallback=0`、`sc_support_aligned_min≈1.0`、actor peak `17.65 GB`、GPU 心跳峰值 `38,961/40,960 MiB`）。Arm B `qwen4b_arm2b_group_centered_80step` 已按 §10.2 恢复并**干净重跑**（旧启动残留归档 `_aborted_runtime_reset`，仅 1 adv_hook/13 actor/116 traj 无 checkpoint）：11:48:35 UTC 启动，**15:41:11 UTC 完成 80/80 `rc=0`（wall `13901.9s`、watchdog success、`validation_summary.json` SHA `11033d77...`；`global_step_10..80` 与证据已同步 Drive）**，manifest 核验 `init_model=S*`、仅 `advantage_mode=group_centered` 与 Arm A 不同；机制 `topk 5144/5144`、`kept_groups=233/640`（仅 mixed，zero_var 407 全部 drop，`zero_var_groups_with_signal=0`）、`adv_nonzero_frac=0.9875`、`rows_adv_nonzero=79/80`、`strict_zero=1`、`advantages_abs_sum_total=706317.3`、`net_group_adv_mass_total_sum=+27885.06`、cross-check consistent/exact=true；`infra_5xx_true=0`、timing mean `169.56s/step`（gen 52.51/update_actor 105.42/weights 8.37）。
-- **根据数据还想要什么（剩余唯一动作）**：
-  1. 等 Arm B 80/80 完成后，由后台 `/content/automation_4b_remaining.py` 自动执行 `summarize_run.py` + Drive 校验 → Arm A/B `global_step_80` 的 `verl.model_merger` + PEFT merge（核验 `lora_alpha=32`）→ 两臂配对 `AWM-Unseen-250` 评测（`configs/eval/awm_unseen.yaml`、`--paired-baseline-dir runs/base_awm_unseen_20t_16k`、`concurrency=24`、`16384/24576`、`T=0.6`、4 seeds）→ 写 Drive `runs/qwen4b_stage3_4_automation_summary.json`；
-  2. 审阅 Arm A/B 的 `Avg@4`、paired CI、`protocol_error`、`non_protocol_error_pass_rate`、`n_infra_errors`、`dev_shm_leak` 以及与 Base `17.40%` / `S*` `20.70%` 对照，作为单卡正收益的最终判定；
+- **根据数据还想要什么（已全部完成）**：
+  1. Arm B 80/80 已完成（15:41:11 UTC，summary SHA `11033d77...`），`summarize_run.py` + Drive 校验、Arm A/B `global_step_80` 的 `verl.model_merger` + PEFT merge（`lora_alpha=32`）、两臂配对 `AWM-Unseen-250` 评测（`concurrency=24`、`16384/24576`、`T=0.6`、4 seeds、paired baseline `runs/base_awm_unseen_20t_16k`）与 Drive `runs/qwen4b_stage3_4_automation_summary.json`（16:18:55 UTC）均已完成；
+  2. Arm A/B 的 `Avg@4`、paired CI、`protocol_error`、`non_protocol_error_pass_rate`、`n_infra_errors`、`dev_shm_leak` 以及相对 Base `17.40%` / `S*` `20.70%` 对照已回填于下方，单卡正收益最终判定成立（两臂均显著优于 Base 与 `S*`；A vs B 不显著）；
   3. **不再新增单卡训练臂**（1.7B 已全部完成；不在 A100-40GB 扩跑 4B C/D/E/F/G；也不补跑 G 的 `b_x_z`——`bar_A_good_tool>0` 属机制如实记录）；4×4090 需待实机与 B3/B5 清零。
-- **正收益现状（诚实口径，截至 13:36 UTC）**：
+- **正收益现状（诚实口径，最终更新 16:21 UTC）**：
   - **已有明确正收益**：**S2-Hybrid（`S*`）SFT 相对 Base `+3.30 pp` `[+1.77,+5.00]`（`17.40%→20.70%`，强统计显著；`S1 +1.80 pp`）**，这是 4B 路线的正收益锚点（SFT 阶段）。
   - **1.7B RL sanity 无统计显著增益**：Base `11.20%` vs ArmA step10 `11.10%`，paired diff `-0.10 pp` CI `[-0.71,+0.49]`；10 步 RL 仅用于机制/工程闭环，不能据此说 RL 正收益。
   - **4B RL Arm A/B 最终增益（2026-12-17 16:18:55 UTC 完成并同步 Drive）**：
     - **Arm A（`gvpo_taca`, `qwen4b_eval_awm_unseen_A_step80_s2026`）**：`Avg@4=26.20%`（strict `26.20%`、valid_only `26.31%`），paired vs Base `17.40%` = **`+8.80 pp` [5.60, 12.04] pp（显著）**；相对 `S*` `20.70%` = **`+5.50 pp` [2.51, 8.50] pp（按 `per_env.json` 80-env cluster ratio bootstrap 复核显著）**；per-seed `27.2/26.8/25.6/25.2%`；`infra=4/1000`、`protocol_error=44/1000 (4.4%)`、`non_protocol_error_pass_rate=27.52%`、`budget_truncation=0`、`dev_shm_leak=0`、wall `749.8s`；summary SHA `95d3c5fb5c3b1d6e...`。
-    - **Arm B（`group_centered`, `qwen4b_eval_awm_unseen_B_step80_s2026`）**：`Avg@4=25.40%`（strict `25.40%`、valid_only `25.50%`），paired vs Base = **`+8.00 pp` [4.71, 11.39] pp（显著）**；相对 `S*` = **`+4.70 pp` [1.52, 7.85] pp（复核显著）**；per-seed `26.4/25.2/25.2/24.8%`；`infra=4/1000`、`protocol_error=49/1000 (4.9%)`、`non_protocol_error_pass_rate=26.82%`、`budget_truncation=0`、`dev_shm_leak=0`、wall `719.6s`；summary SHA `1f42638857516d67...`。
+    - **Arm B（`group_centered`, `qwen4b_eval_awm_unseen_B_step80_s2026`）**：`Avg@4=25.40%`（strict `25.40%`、valid_only `25.50%`），paired vs Base = **`+8.00 pp` [4.71, 11.39] pp（显著）**；相对 `S*` = **`+4.70 pp` [1.52, 7.86] pp（按官方同口径精确 bootstrap 复核显著；早期 7.85 为 per_env 近似舍入）**；per-seed `26.4/25.2/25.2/24.8%`；`infra=4/1000`、`protocol_error=49/1000 (4.9%)`、`non_protocol_error_pass_rate=26.82%`、`budget_truncation=0`、`dev_shm_leak=0`、wall `719.6s`；summary SHA `1f42638857516d67...`。
     - **A vs B 主对比**：`+0.80 pp`，95% CI **`[-0.70, +2.40] pp`（不显著；Arm A 数值更高）**（按两臂 `per_env.json` 80-env cluster ratio bootstrap 复核，`n_boot=10000, seed=2026`）。**结论：两臂相对 Base 与 `S*` 均取得显著正收益，1.7B/4B 单卡 A100-40GB 的算法机制与正收益闭环成立；gvpo_taca 相对 group_centered 在本轮 80 步中数值领先但未达统计显著。** 最终汇总 Drive `runs/qwen4b_stage3_4_automation_summary.json` SHA `49908a33d1c542d3...`（`finished_at=2026-12-17T16:18:55Z`；merge_A meta `563d0347...`、merge_B meta `98af3087...`，均 `lora_alpha=32,r=32,merged_export=true`，merged 权重已同步 Drive）。
-  - **4×4090 放行门槛状态**：B2（1.7B 四路径 GPU 冒烟）、B4（summarize 修复 + resume 2+2 实测）已清零；**B1 未清零**（等 4B Arm B + A/B merge/eval）、**B3 未清零**（`autodl_4x4090.yaml` 仍缺显式 `fsdp2+bf16` 覆盖，且无 4×4090 实机/P0-0 probe）、**B5 未清零**（`environment.lock` 仍缺 `streaming_dataloader.py` 哈希，需干净 commit `git_dirty=false`）。因此当前明确 **NO-GO 4×4090，单卡收束。**
-- **文档维护**：本次仅更新 `EXP_1P7B_REPORT.md`、`HANDOFF_A100_1P7B.md`（及 gitignored `.handoff.md`）；未触碰 `EXP_4B_REPORT.md` / `HANDOFF_4B.md` / `PLAN_4X4090_MATRIX_AND_BUDGET.md` 或主 `HANDOFF.md` / `DECISIONS.md` / `TUNING_AND_PITFALLS.md`（并行 4B 文档待 4B 最终结果或明确授权后合并）。
+  - **4×4090 放行门槛状态**：B1（4B Arm A/B 80/80 + merge + 配对 AWM-Unseen-250 评测）、B2（1.7B 四路径 GPU 冒烟）、B4（summarize 修复 + resume 2+2 实测）均已清零；**B3 未清零**（`autodl_4x4090.yaml` 仍缺显式 `fsdp2+bf16` 覆盖，且无 4×4090 实机/P0-0 probe）、**B5 未清零**（`environment.lock` 仍缺 `streaming_dataloader.py` 哈希，需干净 commit `git_dirty=false`）。因此当前 **无 4×4090 实机，4×4090 正式主矩阵暂缓/NO-GO 依旧，单卡 Colab 使命收束。**
+- **文档维护**：本次同步更新客观实验状态到 `EXP_1P7B_REPORT.md`、`HANDOFF_A100_1P7B.md`、`EXP_4B_REPORT.md`、`HANDOFF_4B.md`、`PLAN_4X4090_MATRIX_AND_BUDGET.md`、`HANDOFF.md`、`DECISIONS.md`（及 gitignored `.handoff.md`）；**未修改** `DESIGN_v2.md` / `PROTOCOL.md` / `AGENTS.md` / `TUNING_AND_PITFALLS.md` 的算法实现与机制设计记载。

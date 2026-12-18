@@ -2,21 +2,22 @@
 
 > **文档定位**：面向总控与用户的 **AutoDL 单节点 4×RTX 4090（4×24GB，参考上限 ≤140 GPU-h）** 正式实验规划、放行门禁与成本条件化预算方案。  
 > **审查基线**：2026-12-17 05:14 UTC（基于 Google Drive 原始训练/评测证据与仓库代码 `master @ aac6469` 独立只读复核）。  
+> **最新状态同步（2026-12-17 16:21 UTC）**：B1（4B Arm A/B 80 步 + merge + 配对 AWM-Unseen-250：A `26.20%`、B `25.40%` vs Base `17.40%` / `S*` `20.70%`）、B2（1.7B Arm1/Arm2a/E1/E2/G 真实 GPU 冒烟）、B4（summarize 修复 + resume 2+2 实测）均已清零；B3（`autodl_4x4090.yaml` 显式 `fsdp2+bf16` + 实机 P0-0 probe）与 B5（`environment.lock` 补 `streaming_dataloader.py`）仍未清零，且**当前无 4×4090 实机 → 4×4090 正式主矩阵暂缓/NO-GO 依旧**。硬件风险分析、预算表与实验矩阵设计未改动。
 > **核心纪律**：所有写进论文主表的 RL 正式结果必须在 **4×RTX 4090** 上同硬件、同协议、单变量完成；Colab 1×L4 与 1×A100-40GB 的 1.7B/4B 结果仅作为 preliminary / 工程与机制预演证据，**严禁跨硬件混表**。
 
 ---
 
-## 1. 当前放行状态：**NO-GO（暂不放行，待清零 5 项 P0 阻塞）**
+## 1. 当前放行状态：**NO-GO / 暂缓（无 4×4090 实机；B1/B2/B4 已清零；B3/B5 未清零）**
 
-截至 2026-12-17 05:14 UTC，单卡 A100-40GB 预演已充分验证了 **异步多轮 + RSC/TIS + GVPO-TACA 的核心机制与长程训练稳定性**（4B Arm A 已稳跑 55/80 步，0 OOM / 0 fallback，且 `hard_turn_tok_ratio` 由 10.74% 降至 2.73%），但距离“4×4090 正式训练一遍过”仍有 **5 项 P0 级硬阻塞**，未清零前严禁直接开 80-step 全矩阵：
+原始审查（2026-12-17 05:14 UTC）基于单卡 A100-40GB 预演提出 5 项 P0 阻塞。**最新状态同步（2026-12-17 16:21 UTC）**：B1/B2/B4 已由后续 1.7B A100 与 4B A/B 80-step + merge + 配对评测清零；**仍余 B3（配置修正 + 4×4090 实机 P0-0 2-step probe）与 B5（`environment.lock` 补 `streaming_dataloader.py`）未清零，且无 4×4090 实机**，因此 4×4090 正式训练仍暂缓/NO-GO；禁止直接把 A100-40GB 步时/显存或结果外推到 4×4090。
 
 | 阻塞项 | 风险描述 | 对应代码/证据位置 | 清零判据 | 责任窗口 |
 | :--- | :--- | :--- | :--- | :--- |
-| **B1：0 个 RL checkpoint 完成 merge → 评测闭环** | 迄今无任何 1.7B/4B RL checkpoint 跑过 `verl.model_merger` → vLLM → `eval_base_awm_unseen.py`；训练侧机制信号不能替代 unseen 质量提升。 | `verl/verl/model_merger/`、`scripts/eval_base_awm_unseen.py` | 4B A100 Arm A & B 跑完 80 步 → `verl.model_merger` 导出并核验 `lora_alpha==32` → 配对 `AWM-Unseen-250` 出分（对照 Base 17.40% 与 `S*` 20.70%），确认不退化且方向合理。 | 4B 窗口（`colab-mcp-3`） |
-| **B2：4 条算法/消融代码路径 GPU 0 步** | `Arm 1 (ppo_clip)`、`Arm 2a (sfc_kl)`（M1/M5 修复后）、Scheme B `filter_groups.enable=true`（H2 `turn_metric` vs `r_task`）、`b_max=0.20` 均从未在真实 GPU 上跑过 1 步。 | `src/gate5b/rsc_tis.py`、`verl/verl/trainer/ppo/v1/streaming_dataloader.py`、`configs/arms/arm{1_dapo,2a_sfc}.yaml` | 在 1.7B A100 上分别完成 2–10 步真实 GPU 冒烟，确认零报错、support/topk 校验通过、指标符合机制预期。 | 1.7B 窗口（`colab-mcp-2`） |
-| **B3：`autodl_4x4090.yaml` 配置隐患 + 0 实测** | `configs/hardware/autodl_4x4090.yaml` 未覆盖 `actor.strategy`、`model_dtype`、`offload_policy`，直接继承 `base.yaml` 的 **`fsdp`（FSDP1）+ `fp32` + `param/optimizer_offload=true`**，与所有已验证的 `fsdp2 + bf16` 配方不一致；且 4090 24GB 下 `util=0.55`（13.2GB）扣除 4B 权重 7.6GB 后 KV 余量极窄。 | `configs/hardware/autodl_4x4090.yaml:1-32`、`configs/base.yaml:15-68` | 上机前先修正 `autodl_4x4090.yaml` 为 `fsdp2 + bf16`；到 4×4090 实机后先跑 **2-step probe** 实测 `offload_policy=false/true`、`util=0.50-0.65`、`batch=8/16`、`wm=1/1.25`、NCCL 通信与 `awm_env_server` 128 并发承载力，再锁参开跑。 | 总控 / 4×4090 窗口 |
-| **B4：`summarize_run.py` 两处汇总缺陷 + resume 未实测** | ① `scripts/summarize_run.py:629-632` 只读 `_runtime_evidence/`，未合并 `_runtime_evidence_superseded/`，一旦触发 `resume_mode=auto` 会静默丢失前半段证据；② `:231-234` `idx_kept` 嵌套了 `abs_sum > 0` 条件，交叉核验成同义反复。 | `scripts/summarize_run.py:231-234, 629-632` | 修复 `summarize_run.py` 并实测一次 `resume_mode=auto`（2+2 步）跨段合并汇总，确保长跑中断可无损接续。 | 1.7B 窗口 / 总控 |
-| **B5：`environment.lock` 漏锁文件 + `git_dirty`** | H2 修改的 `verl/verl/trainer/ppo/v1/streaming_dataloader.py` 未写入 `environment.lock`；多份历史 manifest 记录 `git_dirty=true`。 | `environment.lock:25-30` | 补齐 `environment.lock` 哈希、合入 `HANDOFF_4B.md` / `HANDOFF_A100_1P7B.md` 与实验报告，4×4090 启动时保持 `git_dirty=false`。 | 总控 |
+| **B1（已清零 2026-12-17 16:18 UTC）：0 个 RL checkpoint 完成 merge → 评测闭环** | 迄今无任何 1.7B/4B RL checkpoint 跑过 `verl.model_merger` → vLLM → `eval_base_awm_unseen.py`；训练侧机制信号不能替代 unseen 质量提升。 | `verl/verl/model_merger/`、`scripts/eval_base_awm_unseen.py` | 4B A100 Arm A & B 跑完 80 步 → `verl.model_merger` 导出并核验 `lora_alpha==32` → 配对 `AWM-Unseen-250` 出分（对照 Base 17.40% 与 `S*` 20.70%），确认不退化且方向合理。 | 4B 窗口（`colab-mcp-3`） |
+| **B2（已清零，G 的 b_max 投影未触发需诚实注记）：4 条算法/消融代码路径 GPU 0 步** | `Arm 1 (ppo_clip)`、`Arm 2a (sfc_kl)`（M1/M5 修复后）、Scheme B `filter_groups.enable=true`（H2 `turn_metric` vs `r_task`）、`b_max=0.20` 均从未在真实 GPU 上跑过 1 步。 | `src/gate5b/rsc_tis.py`、`verl/verl/trainer/ppo/v1/streaming_dataloader.py`、`configs/arms/arm{1_dapo,2a_sfc}.yaml` | 在 1.7B A100 上分别完成 2–10 步真实 GPU 冒烟，确认零报错、support/topk 校验通过、指标符合机制预期。 | 1.7B 窗口（`colab-mcp-2`） |
+| **B3（仍未清零）：`autodl_4x4090.yaml` 配置隐患 + 0 实测** | `configs/hardware/autodl_4x4090.yaml` 未覆盖 `actor.strategy`、`model_dtype`、`offload_policy`，直接继承 `base.yaml` 的 **`fsdp`（FSDP1）+ `fp32` + `param/optimizer_offload=true`**，与所有已验证的 `fsdp2 + bf16` 配方不一致；且 4090 24GB 下 `util=0.55`（13.2GB）扣除 4B 权重 7.6GB 后 KV 余量极窄。 | `configs/hardware/autodl_4x4090.yaml:1-32`、`configs/base.yaml:15-68` | 上机前先修正 `autodl_4x4090.yaml` 为 `fsdp2 + bf16`；到 4×4090 实机后先跑 **2-step probe** 实测 `offload_policy=false/true`、`util=0.50-0.65`、`batch=8/16`、`wm=1/1.25`、NCCL 通信与 `awm_env_server` 128 并发承载力，再锁参开跑。 | 总控 / 4×4090 窗口 |
+| **B4（已清零：修复 + resume 2+2 实测通过）：`summarize_run.py` 两处汇总缺陷 + resume 未实测** | ① `scripts/summarize_run.py:629-632` 只读 `_runtime_evidence/`，未合并 `_runtime_evidence_superseded/`，一旦触发 `resume_mode=auto` 会静默丢失前半段证据；② `:231-234` `idx_kept` 嵌套了 `abs_sum > 0` 条件，交叉核验成同义反复。 | `scripts/summarize_run.py:231-234, 629-632` | 修复 `summarize_run.py` 并实测一次 `resume_mode=auto`（2+2 步）跨段合并汇总，确保长跑中断可无损接续。 | 1.7B 窗口 / 总控 |
+| **B5（仍未清零）：`environment.lock` 漏锁文件 + `git_dirty`** | H2 修改的 `verl/verl/trainer/ppo/v1/streaming_dataloader.py` 未写入 `environment.lock`；多份历史 manifest 记录 `git_dirty=true`。 | `environment.lock:25-30` | 补齐 `environment.lock` 哈希、合入 `HANDOFF_4B.md` / `HANDOFF_A100_1P7B.md` 与实验报告，4×4090 启动时保持 `git_dirty=false`。 | 总控 |
 
 ---
 
@@ -69,7 +70,7 @@
 
 ## 5. 上机前最后检查单（Go / No-Go Checklist）
 
-- [ ] 4B A100 Arm A & Arm B 80-step 均完成，经 `verl.model_merger` 导出（`lora_alpha==32`）并完成配对 `AWM-Unseen-250` 评测；确认无须修改核心算法或超参。
-- [ ] 1.7B A100 完成 Arm 1 (`ppo_clip`)、Arm 2a (`sfc_kl`)、Scheme B (`turn_metric` vs `r_task`)、`b_max=0.20` 真实 GPU 冒烟与 `resume_mode=auto` 验证。
-- [ ] 修复 `configs/hardware/autodl_4x4090.yaml`（显式 `fsdp2 + bf16`）、`scripts/summarize_run.py`（resume 跨段合并与 `idx_kept` 修正）、`environment.lock`（补 `streaming_dataloader.py`），并推送干净 commit（`git_dirty=false`）。
-- [ ] 4×4090 到机后先跑 P0-0 2-step probe，拿到真实步时与显存峰值，按第 4 节预算表二选一锁定最终臂数，随后一气呵成跑完主矩阵。
+- [x] 4B A100 Arm A & Arm B 80-step 均完成，经 `verl.model_merger` 导出（`lora_alpha==32`）并完成配对 `AWM-Unseen-250` 评测；确认无须修改核心算法或超参。（已完成：A `26.20%`、B `25.40%`，vs Base `17.40%`/`S*` `20.70%` 均显著；A vs B `+0.80pp` 不显著）
+- [x] 1.7B A100 完成 Arm 1 (`ppo_clip`)、Arm 2a (`sfc_kl`)、Scheme B (`turn_metric` vs `r_task`)、`b_max=0.20` 真实 GPU 冒烟与 `resume_mode=auto` 验证。（已完成；附注：G 的 `b_x_z` 未触发）
+- [ ] 修复 `configs/hardware/autodl_4x4090.yaml`（显式 `fsdp2 + bf16`）、`scripts/summarize_run.py`（resume 跨段合并与 `idx_kept` 修正）、`environment.lock`（补 `streaming_dataloader.py`），并推送干净 commit（`git_dirty=false`）。（summarize 修复/resume 已完成；autodl 配置与 environment.lock 仍未清零）
+- [ ] 4×4090 到机后先跑 P0-0 2-step probe，拿到真实步时与显存峰值，按第 4 节预算表二选一锁定最终臂数，随后一气呵成跑完主矩阵。（当前无 4×4090 实机，暂缓）

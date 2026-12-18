@@ -1,6 +1,6 @@
 # HANDOFF_4B — 4B S* A100 独立窗口任务书（4B 主实验）
 
-> 更新：2026-12-17（本地工作区 `D:\00_project\AsyncMCP-RL-v2`，基线 `master @ 46c3987`，已 push）  
+> 更新：2026-12-17（最新状态同步 16:21 UTC：Arm B 80/80、Arm A/B merge+配对 AWM-Unseen-250 评测已完成；基线 `master` / `origin/main`，已 push）
 > 负责人：新 OpenCode 窗口（模型 `opencode-go/deepseek-v4.1-flash`，effort `max`）  
 > 硬件分工：**两台独立 A100（两台独立 Colab runtime / 两个独立窗口）**。1.7B 窗口 `f93b50e4` 使用 `colab-mcp-2`；**本 4B 窗口只使用 `colab-mcp-3` 对应的第二张 A100 卡**。  
 > 执行纪律：**每次执行动作前，先用简明中文说明“接下来要做什么”**；每完成一个阶段立即保存证据、同步 Drive、更新文档并 push。不得调用 `colab-mcp-2`、不得碰 1.7B 窗口的运行目录/Colab/卡片，不得把 CPU mock/L4/1.7B 结果冒充 4B GPU 结果。
@@ -107,7 +107,7 @@ A、B 两臂必须在同一台 A100-40GB runtime、顺序执行、使用同一 p
   2. 若用户指定“最后两个实验”为剩余 loss 对照（Arm 1 `ppo_clip` / Arm 2a `sfc_kl`），则把它们放在 4×4090 用同一协议跑（先 probe，再 80 steps，再做配对评测），不要与 A100 单卡结果跨硬件混算。
 - 4×4090 同样独立 `run_id/run_dir`、`save_freq=10`、Drive 同步、watch_run、manifest 记录，完成后同步更新 `HANDOFF.md`/`HANDOFF_4B.md`/`DECISIONS.md` 并 push。
 
-## 8. 本窗口当前立即动作清单
+## 8. 本窗口立即动作清单（历史任务清单；已按 §11 完成）
 
 1. 读取本文件 + `AGENTS.md`/`HANDOFF.md`/`PROTOCOL.md`/`DECISIONS.md`/`TUNING_AND_PITFALLS.md`；用 `colab-mcp-3` 检查第二张 A100（型号/显存/GPU 数/uptime/Drive）并先向用户报告。
 2. 恢复 repo/venvs/S*/pools/awm_data/OpenEnv/AWM server（§3）；验证 `/health`、`/dev/shm`、`py_compile`、`--dry-run` 与 manifest `init_model=S*`。
@@ -166,7 +166,7 @@ A、B 两臂必须在同一台 A100-40GB runtime、顺序执行、使用同一 p
 - **证据 SHA256**：`validation_summary.json` `71246b06e1c148346d0c51faf7a57eb87c07fbb976f0f950a52d061e32e3da11`；已同步 Drive `runs/qwen4b_a100_probe_n8_b8_util70/`。
 - **4B A100-40GB 最终锁定配置（两臂统一，覆盖任务书默认 batch=4/util=0.55，因用户要求拉满 A100 显存配置并由 probe2 实证无 OOM/抢占）**：`batch=8, mini_batch=8, n=8, fsdp2+bf16, offload_policy/param/optimizer_offload=false, util=0.70, watermark_batches=1, max_prompt_length=8192, max_response_length=16384, max_model_len=24576, max_tokens_per_turn=512, max_tool_response_length=1200, loss_scale_factor=512, apply_chat_template_kwargs={}, seed=2026, save_freq=10, resume_mode=auto`；A/B 两臂唯一区别为 `gate5b.advantage_mode=gvpo_taca`（Arm A）vs `group_centered`（Arm B）。
 
-### 9.5 Arm A 正式运行（`qwen4b_arm2b_gvpo_80step`，锁定配置，进行中）
+### 9.5 Arm A 正式运行（`qwen4b_arm2b_gvpo_80step`，锁定配置；历史记录，后于 06:28 UTC 完成，见 §9.7/§11）
 - 2026-12-17 02:35:57 UTC 启动（AWM PID `29344`，`active_sessions=0`，`owned_shm_root=/dev/shm/gate5b_awm_srv_29344_b5103dac`）；`watch_run.py` watchdog PID `29722`，日志 `/content/watch_qwen4b_arm2b_gvpo_80step.log`；配置为 §9.4 锁定配置 + `trainer.resume_mode=auto` + `trainer.save_freq=10`；预估 80 步约 ~2.4h（非保存稳态 ~103.6s/step，每 10 步 save ~23s，启动 ~3min）。
 - **实时提醒（06:00 UTC，71/80）**：后半段步时升至均值 ~162.3s/step（长尾多轮），实际 80 步约 3.4–3.6h；心跳峰值显存 **`38,961 / 40,960 MiB`（95.1%，余量 ~2.0 GiB）**，0 OOM、0 fallback；step ~31 出现 1 次可恢复 per-prompt 错误（`evicted_samples=1.0`，watchdog `recoverable_log_error_ignored` 豁免，训练继续）；`global_step_10..70` 已本地+Drive 同步（独立同步守护每 45s）。
 - **奖励/机制观察（55 步→71 步）**：训练批 reward 10 步块 `1–10 -0.623 / 11–20 -0.687 / 21–30 -0.726 / 31–40 -0.405 / 41–50 -0.531 / 51–55 -0.553`，非单调、受 frontier 高难池与 8 组/步噪声影响；`zero_var_groups` 与 `adv_nonzero_frac` 同步波动；机制链路（`gvpo_taca` aligned、kept 8/8、support/ESS/KL 稳定）保持正常。
@@ -177,7 +177,7 @@ A、B 两臂必须在同一台 A100-40GB runtime、顺序执行、使用同一 p
   - `PLAN_4X4090_MATRIX_AND_BUDGET.md`（SHA256 `b826e3630ee691c8c6c243b7e74eb951a1d889b070af43c01bc47e13545b8681`）
 - **后续必做（按审查 P0 门槛）**：① 让 Arm A 80/80 跑完并 `summarize_run.py` + Drive 同步；② 同机同锁参（仅改 `gate5b.advantage_mode=group_centered`）跑 Arm B `qwen4b_arm2b_group_centered_80step` 80 步（注意 resume 跨段 `_runtime_evidence_superseded/` 去重）；③ Arm A/B `global_step_80` 经 `verl.model_merger` 导出合并 + 核验 `lora_alpha==32`，在独立 vLLM（`--max-model-len 24576 --dtype bfloat16 --enable-prefix-caching`）上跑锁定 `16384/24576` `eval_base_awm_unseen.py`，`--paired-baseline-dir runs/base_awm_unseen_20t_16k` 并对照 `S*` 20.70%，记录 `Avg@4`/paired CI/`protocol_error`/`non_protocol_error_pass_rate`/`n_infra_errors`/`dev_shm_leak`；④ 持续更新 `EXP_4B_REPORT.md` 与 `HANDOFF_4B.md`、同步 Drive 并 push（先 `git pull --rebase`）；⑤ 不在 A100-40GB 扩跑 C/D/E/F/G；4×4090 前勿直接沿用 `autodl_4x4090.yaml`（需先改 `fsdp2+bf16` 并做 2-step probe）。
 
-### 9.7 Arm A 80/80 完结汇总（06:28 UTC）与 Arm B 启动（06:29:57 UTC）
+### 9.7 Arm A 80/80 完结汇总（06:28 UTC）与 Arm B 启动（06:29:57 UTC；Arm B 后完成见 §11）
 - **Arm A 最终结果**（`qwen4b_arm2b_gvpo_80step`，`rc=0`，manifest wall `13772.72s ≈ 3h49m33s`，watchdog wall `13832.2s`）：
   - `watchdog_summary`: `status=success`, `reason=process_exit`, `process_returncode=0`, `ready_after_s=213.5`, `shm.leak=false`, `sync={count:8, failures:0, final_ok:true, final_step:80}`；`/dev/shm` 仅 AWM server 自有根。
   - `validation_summary.json` SHA256 **`6b2f4331359d7fb37a7af473808287072faf118bce44045be93c80e579bc0527`**；已同步 Drive（`ARM_A_FINAL_SYNC_OK`）。
@@ -191,9 +191,9 @@ A、B 两臂必须在同一台 A100-40GB runtime、顺序执行、使用同一 p
 
 ---
 
-## 10. 暂停交接（2026-12-17 06:35 UTC，用户指示“先不跑了”，等待重新分配 A100 runtime）
+## 10. 历史暂停交接（2026-12-17 06:35 UTC；已被 §11 最终完成记录取代）
 
-### 10.1 当前状态与已完成资产
+### 10.1 历史状态与已完成资产（2026-12-17 06:35 UTC 快照）
 - **用户指示暂停**；不再启动任何训练/评测/同步任务。当前 **无任何运行中的训练、AWM server、同步守护进程**。
 - **关键事件**：Arm B 于 06:29:57 UTC 启动后约 1–3 分钟，原 A100-40GB runtime（host `aaa5182cde08`）被 Colab 回收/替换为 **CPU-only runtime**（新 host `6975a6d08621`，`COLAB_IMAGE_TYPE=cpu`、`COLAB_GPU=''`、无 `/dev/nvidia*`、无 `nvidia-smi`、Python 3.13、`/content` 为空盘、`/root/.venvs` 与 `/content/AsyncMCP-RL-v2` 消失）。**Arm B 未完成任何训练步，无有效 Arm B 结果**；旧 runtime 上的本地文件（含 Arm B 启动证据）不可访问，不得将其计入实验。
 - **Arm A 已完整完成并安全落盘 Drive**（唯一有效 4B RL 结果）：
@@ -201,9 +201,9 @@ A、B 两臂必须在同一台 A100-40GB runtime、顺序执行、使用同一 p
   - 其他已完成证据：`runs/qwen4b_preflight_dryrun/`、`runs/qwen4b_a100_probe_n8/`、`runs/qwen4b_a100_probe_n8_b8_util70/`；aborted 归档 `runs/qwen4b_arm2b_gvpo_80step_aborted_lowmem_start/`。
   - Drive 恢复资产：`runs/arm0_sft_s2/model/merged`（`S*`）、`hf_cache/Qwen3-4B-Instruct-2507`、`runs/pool_frontier_1200/pool_frontier_1200.jsonl`、`runs/pool_mixed_pure/pool_mixed_292.jsonl`、`awm_data/`、`repos/OpenEnv.tar.gz`、`runs/base_awm_unseen_20t_16k/`、`artifacts/awm_unseen_250.csv` + `awm_train_candidates.csv`。
 - **文档已 push**：`EXP_4B_REPORT.md`、`PLAN_4X4090_MATRIX_AND_BUDGET.md`、`HANDOFF_4B.md`（commit `bc511a7`，1.7B 窗口后续 commit `f74cf30` 已在远端 `main`）；未触碰 `EXP_1P7B_REPORT.md` / `HANDOFF_A100_1P7B.md`。
-- **未完成（待恢复）**：Arm B 80 步、Arm A/B `global_step_80` 的 `verl.model_merger` 导出 + `lora_alpha==32` 核验、两臂配对 `AWM-Unseen-250` 评测（Base 17.40% / S* 20.70% 对照）与 A vs B 最终汇总。**4×4090 放行 P0 门槛 B1 仍未清零**。
+- **历史未完成项（后已全部完成，见 §11）**：当时待恢复 Arm B 80 步、Arm A/B `global_step_80` 的 `verl.model_merger` 导出 + `lora_alpha==32` 核验、两臂配对 `AWM-Unseen-250` 评测（Base 17.40% / S* 20.70% 对照）与 A vs B 最终汇总；当时 B1 未清零，后续已随 4B A/B merge+eval 清零（B3/B5 仍未清零，见 §11 与 `PLAN_4X4090_MATRIX_AND_BUDGET.md`）。
 
-### 10.2 下一窗口恢复步骤（必须严格隔离 colab-mcp-3，不得使用 colab-mcp-2 / 1.7B 窗口）
+### 10.2 历史环境恢复步骤（已于 2026-12-17 11:48–16:18 UTC 执行并完成，恢复见 §11；仅作归档）
 1. **重新获取 A100**：请用户/总控给 `colab-mcp-3` 重新分配独立 A100 runtime（40GB 或 80GB；若 80GB 如实记录，不与 40GB 混算）。先核验 `nvidia-smi --query-gpu=name,memory.total`、hostname、uptime、`/content`、Drive 挂载；若仍 CPU-only 立即报告，不开跑。
 2. **挂载/环境/资产恢复**：
    - `from google.colab import drive; drive.mount('/content/drive', force_remount=True)`；`git clone https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git /content/AsyncMCP-RL-v2`（HEAD 至少含 `f74cf30`/`bc511a7`）。
@@ -248,3 +248,18 @@ A、B 两臂必须在同一台 A100-40GB runtime、顺序执行、使用同一 p
    - 用 `gate5b-openenv` python 跑：`scripts/eval_base_awm_unseen.py --config /content/AsyncMCP-RL-v2/configs/eval/awm_unseen.yaml --csv /content/frozen_csv/awm_unseen_250.csv --out-dir /content/runs/<eval_run_id> --model <eval_model_name> --local-model-path <merged_dir> --server http://127.0.0.1:8000 --openenv-dir /content/OpenEnv --awm-data-dir /content/awm_data --paired-baseline-dir /content/AsyncMCP-RL-v2/runs/base_awm_unseen_20t_16k`（Seed/TopK/预算走 config 默认；如需要显式 `--concurrency`）。记录 `avg_at_4`（`Avg@4`）、`paired_cluster_ratio_bootstrap` CI、`protocol_error_count`、`non_protocol_error_pass_rate`、`n_infra_errors`、`dev_shm_leak`、`wall_sec`，以及相对 S* `20.70%`（`runs/s2_sft_awm_unseen_20t_16k/summary.json`）对照；同步 Drive。
 8. **收尾**：更新 `EXP_4B_REPORT.md`/`HANDOFF_4B.md`（A vs B 机制 + 配对评测分，作为 4×4090 前是否调参决策依据），同步证据 Drive；`git fetch https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git main` → 只暂存本窗口三份文档（**绝不提交/修改 1.7B 窗口的 `EXP_1P7B_REPORT.md`、`HANDOFF_A100_1P7B.md`**）→ HTTPS push `HEAD:main`（SSH 偶发 connection closed，勿用 SSH）。
 - **禁止项提醒**：不在 A100-40GB 扩跑 C/D/E/F/G；不把 A100-40GB 结果混入 4×4090 论文主表；上 4×4090 前必须修复 `configs/hardware/autodl_4x4090.yaml` 的 `fsdp+fp32+offload=true` 默认并重做 2-step probe；继续只用 `colab-mcp-3`。
+
+---
+
+## 11. 最终完成记录（2026-12-17 16:18:55 UTC）
+
+> 本节只同步客观实验状态；算法机制设计/实现记载未改动。
+
+- **环境恢复与 Arm B 干净重跑**：A100-40GB host `3dfb81fe639e` 按 §10.2 恢复 `/root/.venvs`、S*、4B base、pools、awm_data、OpenEnv、frozen CSV、base_awm_unseen_20t_16k 与 Arm A `global_step_80`；旧 Arm B 残留归档 `runs/qwen4b_arm2b_group_centered_80step_aborted_runtime_reset`（仅 1 adv_hook/13 actor/116 traj、无 checkpoint）。Arm B `qwen4b_arm2b_group_centered_80step` 于 11:48:35 UTC 启动（同锁参，manifest `init_model=S*`、`advantage_mode=group_centered`、batch/mini=8、util=0.70、resume=auto、save_freq=10；与 Arm A composed_config 差异仅 advantage_mode 与输出目录）。
+- **Arm B 完结（15:41:11 UTC）**：80/80 `rc=0`，wall `13901.9s`，watchdog `success/process_exit`，`shm.leak=false`；`validation_summary.json` SHA `11033d77a322e028cd988754e3bc63f111046b066f7aa137e36d63130e7e1be9`，Drive 同步一致；`global_step_10..80` 与 `_runtime_evidence` 已同步 Drive。机制终态：`adv_hook` 80/80 aligned，`total/kept_groups=640/233`（仅 mixed；`zero_var_groups=407` 全 drop；`zero_var_groups_with_signal=0`）、`kept_records=1864`、`rows_adv_nonzero=79/80`、`strict_zero=1`、`adv_nonzero_frac=0.9875`、`net_group_adv_mass_total_sum=+27885.06`；`topk 5144/5144`、`infra_5xx_true=0`；timing mean `169.56s/step`。
+- **merge/PEFT**：Arm A/B `global_step_80` 均完成 `verl.model_merger` + PEFT `merge_and_unload`（`lora_alpha=32, r=32, merged_export=true, n_state_tensors=399`），merged 权重与 meta 已同步 Drive。
+- **配对 AWM-Unseen-250 评测（4B，A100-40GB，concurrency=24，T=0.6，16384/24576，4 seeds，paired baseline `runs/base_awm_unseen_20t_16k`）**：
+  - Arm A `qwen4b_eval_awm_unseen_A_step80_s2026`：**`Avg@4=26.20%`**（strict 26.20%，valid_only 26.31%）；vs Base `17.40%` **`+8.80 pp`** 95% CI `[5.60,12.04]` pp（显著）；vs `S*` `20.70%` **`+5.50 pp`** 95% CI `[2.51,8.50]` pp（复核显著）；per-seed `27.2/26.8/25.6/25.2%`；`infra=4/1000`、`protocol_error=44/1000 (4.4%)`、`non_protocol_error_pass_rate=27.52%`、`budget_truncation=0`、`dev_shm_leak=0`、wall `749.8s`；summary SHA `95d3c5fb...`。
+  - Arm B `qwen4b_eval_awm_unseen_B_step80_s2026`：**`Avg@4=25.40%`**（strict 25.40%，valid_only 25.50%）；vs Base **`+8.00 pp`** 95% CI `[4.71,11.39]` pp（显著）；vs `S*` **`+4.70 pp`** 95% CI `[1.52,7.86]` pp（复核显著）；per-seed `26.4/25.2/25.2/24.8%`；`infra=4/1000`、`protocol_error=49/1000 (4.9%)`、`non_protocol_error_pass_rate=26.82%`、`budget_truncation=0`、`dev_shm_leak=0`、wall `719.6s`；summary SHA `1f426388...`。
+  - **A vs B**：`+0.80 pp`，95% CI `[-0.70,+2.40] pp`（不显著；A 数值更高）。
+- **最终汇总与边界**：Drive `runs/qwen4b_stage3_4_automation_summary.json`（finished 2026-12-17T16:18:55Z，SHA `49908a33...`）。4B Arm A/B 均较 Base 与 `S*` 显著正收益；A vs B 不显著。B1（4B A/B merge+eval）、B2（1.7B 四路径 GPU 冒烟）、B4（summarize 修复+resume 2+2）均已清零；**B3（autodl_4x4090.yaml 显式 fsdp2/bf16 + 实机 probe）与 B5（environment.lock 补 streaming_dataloader.py）仍未清零，且当前无 4×4090 实机 → 4×4090 正式主矩阵暂缓/NO-GO 依旧**。旧暂停状态（§10）仅作历史保留。

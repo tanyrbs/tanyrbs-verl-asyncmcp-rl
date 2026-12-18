@@ -1,13 +1,15 @@
 # Handoff（当前状态与实验推进手册）
 
-> 更新日期：2026-12-16 21:55｜基准分支：`master`（远端 `origin/main`）｜核心配置锁定：**`max_turns=20 / max_tokens_per_turn=512 / max_response_length=16384 / max_model_len=24576`**
+> 更新日期：2026-12-17 16:21 UTC（1.7B/4B A100 单卡打磨与配对 eval 已完成；4×4090 待实机）｜基准分支：`master`（远端 `origin/main`）｜核心配置锁定：**`max_turns=20 / max_tokens_per_turn=512 / max_response_length=16384 / max_model_len=24576`**
 > 仓库：`https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git`（单仓库：根目录为项目代码，`verl/` 为内置固定源码，无 patch 文件）。
-> 必读：`PROTOCOL.md`（硬底线与默认方案）、`DECISIONS.md`（已生效与数据驱动决策，含最新 `DEC-024`/`DEC-025`）、`DESIGN_v2.md`（配置字段与架构详情）、[`TUNING_AND_PITFALLS.md`](TUNING_AND_PITFALLS.md)（独立工程提速、调优经验与踩坑实录）。`DESIGN_v1.md` 与 `SFT_RL_DESIGN_v1.md` 为冻结历史快照。
-> **当前热交接单（2026-12-17 00:56 UTC，本地跨会话）**：项目根目录 `.handoff.md`（gitignored）——L4 阶段已关闭归档、独立评审 H1/H2/H3/M1/M2/M4/M5/L1/L2 全部修复并 push（`b8c66c1` + 文档 `8675117`/`e457744`）；当前阻塞为 Colab 运行时已重置为无 GPU 新环境，等待用户/主会话切换 **A100 40GB/80GB**（或提供新 A100 runtime）后执行 1.7B 打磨：A100 2-step probe → K=8 标定 `pool_1p7b_mixed` → A/B/C/D/G/E/F 消融 → 1.7B AWM-Unseen-250 评测预演 → 冻结配置卡再上 4B S*。**新窗口每次动作前先用中文说明将要做什么。**
+> 必读：`PROTOCOL.md`（硬底线与默认方案）、`DECISIONS.md`（已生效与数据驱动决策，含最新 `DEC-024`/`DEC-025`/`DEC-031`）、`DESIGN_v2.md`（配置字段与架构详情）、[`TUNING_AND_PITFALLS.md`](TUNING_AND_PITFALLS.md)（独立工程提速、调优经验与踩坑实录）。`DESIGN_v1.md` 与 `SFT_RL_DESIGN_v1.md` 为冻结历史快照。
+> **当前热交接单（2026-12-17 16:21 UTC，本地跨会话）**：项目根目录 `.handoff.md`（gitignored）——**A100-40GB 单卡阶段已完成**：① 1.7B 全部单卡实验（9 次 2-step probe、A/B/C/E1/E2/G/D、Arm1/Arm2a、resume 2+2、PEFT merge、AWM-Unseen-250 sanity）完成并回填 `EXP_1P7B_REPORT.md` / `HANDOFF_A100_1P7B.md`（Base 11.20% vs ArmA 11.10%，无显著增益，仅机制/工程闭环）；② **4B `S*` Arm A/B 80/80 完成 + merge（`lora_alpha=32,r=32`）+ 配对 AWM-Unseen-250 评测完成**：Arm A `26.20%`（vs Base `17.40%` `+8.80 pp [5.60,12.04]`；vs `S*` `20.70%` `+5.50 pp [2.51,8.50]`），Arm B `25.40%`（vs Base `+8.00 pp [4.71,11.39]`；vs `S*` `+4.70 pp [1.52,7.86]`），A vs B `+0.80 pp` CI `[-0.70,+2.40]`（不显著）；最终汇总 `runs/qwen4b_stage3_4_automation_summary.json`（16:18:55 UTC）；③ 用户确认当前**无 4×4090 实机** → Colab 单卡使命收束，4×4090 正式主矩阵暂缓/NO-GO（B1/B2/B4 已清零；B3 `autodl_4x4090.yaml` 显式 fsdp2/bf16 + 实机 probe、B5 `environment.lock` 补 `streaming_dataloader.py` 仍未清零）；当前无运行中训练/评测进程。详细见证 `HANDOFF_A100_1P7B.md`、`EXP_1P7B_REPORT.md`、`HANDOFF_4B.md` §11、`EXP_4B_REPORT.md` §2.5 与 `PLAN_4X4090_MATRIX_AND_BUDGET.md`。**新窗口每次动作前先用中文说明将要做什么。**
 
 ---
 
 ## ⚡ 0. 切窗无缝交接速览（下一任总控必读）
+
+> **状态注记（2026-12-17 16:21 UTC）**：本节以下 2026-12-16 的 `A100-SXM4-80GB` 节点 B/C/D 现场、接手清单与 L4 阶段记录均为历史过程记录；当前最终状态以顶部热交接单与 `DECISIONS.md` `DEC-031` 为准——A100-40GB 1.7B/4B 单卡实验与配对评测已完成，4×4090 因无实机且 B3/B5 未清零暂缓/NO-GO。
 
 ### 当前已完成且不可覆盖的资产（全部已 `rsync` 至 Drive `/content/drive/MyDrive/AsyncMCP-RL/runs/`）
 1. **锁定 Base `AWM-Unseen-250`（唯一配对基线）**：`runs/base_awm_unseen_20t_16k/` — **`Avg@4 = 17.40%` `[13.13%, 21.81%]`**（`summary.json` SHA `d72e5571...`，`protocol_error=17.9%` 中 `93.85%` 为 `too_many_tool_calls`、`0` 预算截断、`infra=0`）。
@@ -24,7 +26,7 @@
    - 训练与合并：同 `S1` 超参（`bs=1×accum=16, bf16, LoRA r=32/alpha=32, lr=1e-5, 1.2 epochs=56 steps, seed=2026, max_seq_len=24576`；`1,477.9s`，`727/727` 零跳过，`train_loss=0.1921`，`lora_alpha==32`；`gate5b_merge_meta.json` SHA `c042eaea...`，Drive `7.6G`）；
    - 配对 `AWM-Unseen-250`：`runs/s2_sft_awm_unseen_20t_16k/`（`summary.json` SHA `e003e590...`, `manifest.json` `3c88edbc...`, `trajectories.jsonl` `a28b63a8...`, `per_env.json` `90cdf3e5...`；`463.0s`, `n_infra=2`, `dev_shm_leak=0`, Drive `4.5M`）— **`Avg@4 = 20.70%` `[16.10%, 25.50%]`**（4 种子 `20.4% / 19.6% / 21.6% / 21.2%`），相对锁定 Base（`17.40%`）**`+3.30 pp`，95% paired CI `[+1.77 pp, +5.00 pp]`（强统计显著）**，相对 `S1`（`19.20%`）再增 **`+1.50 pp`**（诚实注记：`1.2 epochs` 下 S2 为 `56` 步 vs S1 `50` 步，多 12% 优化步数）。**正式锁定 `S* = runs/arm0_sft_s2/model/merged`** 供全部 RL 臂统一起步。
 
-### 当前 Colab `A100-SXM4-80GB` 实时现场（节点 B 完结态，接手节点 C 直接开跑）
+### 历史节点 B 现场（`A100-SXM4-80GB`，2026-12-16；已由顶部最终状态取代）
 - **硬件与实例指纹**：`host=b819e267a4ca`、`NVIDIA A100-SXM4-80GB (GPU-b5c0d307-7eb1-c5c9-1f76-ffdb4d8524f1, 81,920 MiB)`（**GPU 空闲 `0 MiB`**）、`/` 空余 **`~180 GiB`**、`/dev/shm 0 / 83 GiB`；三隔离 venv 就绪在 `/root/.venvs/{gate5b-verl,gate5b-openenv,gate5b-bfcl}`；Drive 已挂载 `/content/drive/MyDrive/AsyncMCP-RL`；
 - **本地核心权重与常驻服务**：
   - `Qwen3-4B-Instruct-2507`（`/content/hf_models/Qwen3-4B-Instruct-2507`，7.6 GiB）
@@ -32,7 +34,7 @@
   - 常驻 `awm_env_server.py`（PID `159629`，`127.0.0.1:18900`，`--session-ttl-sec 600`，零泄漏）
 - **通用 Watchdog 已就绪**：`scripts/watch_run.py`（已验证用于 `S2-Hybrid` SFT 与配对评测，封装 AWM `/health` + `nvidia-smi` + `/dev/shm` + 每 N 步自动 Drive `rsync` + 异常即退，接手窗口直接套壳使用，无需多轮肉眼轮询）。
 
-### 接手后立即执行清单（节点 C：A100-80GB RL 探针 + 首批 1–2 个 80-step RL 臂，完结即停并更新 HANDOFF）
+### 历史节点 C 计划（`A100-80GB` RL 探针 + 首批 1–2 个 80-step RL 臂；已由单卡 A100-40GB 流程取代，仅作历史参考）
 1. **第一步（节点 C-1）：A100-80GB 前置核验（80-step 前不可省略）**
    - 先用 `scripts/watch_run.py` 跑专门 `2–3 step` `arm0_rl` `colocate_async` + `sync` 对照（模型起点传锁定 `S* = runs/arm0_sft_s2/model/merged`，单卡硬件用 `--hardware colab_1x_a100_80g`（`fsdp2/bf16/offload_policy=false/util=0.55/n_gpus_per_node=1`），核验 `version_span`/`trajectory_spans`/`staleness`、跨版本 `topk_check`/`sc_support_aligned`/`fallback=false`、`d_kl`/`kl_loss`/`rollout_is_eff_sample_size`、`adv_hook` 对齐、零泄漏/死锁）；
    - 跑 80GB 2-step 吞吐探针（`batch_size=4/8/16, mini_batch=4/8/16, rollout.n=8, offload_policy=false, watermark_batches=1.25–1.5, gpu_memory_utilization=0.55–0.65`），选最稳最快配置全臂统一锁入。
@@ -42,7 +44,7 @@
      - `Arm 2b (group_centered)` + 完结即跑锁定配对 `AWM-Unseen-250`；
    - 跑完这 2 个核心臂与配对评测即停下更新 `HANDOFF.md` 交接下一窗口（节点 D：方案 B DAPO 消融须显式传 `--override algorithm.filter_groups.enable=true --override algorithm.filter_groups.metric=turn_metric` vs `r_task`，及 `b_max=0.20` / `c_hard=0` / `b_exec_enabled=false`；节点 E：`Arm 1` / `Arm 2a` / `Arm 0-RL` + `BFCL v4 Path B` & Finalist $\tau^2$-bench）。
 
-### Qwen3-1.7B × L4 验证阶段记录（2026-12-16，实时）
+### Qwen3-1.7B × L4 验证阶段记录（2026-12-16，历史记录）
 
 - **硬件/环境**：NVIDIA L4 `22.03 GiB`（23034 MiB）、52 GiB RAM、`/dev/shm 26G`；`/content/AsyncMCP-RL-v2`（`origin/main`，当前 `141f415`）；三隔离 venv 已建在 `/content/.venvs/{gate5b-verl,gate5b-openenv}`；Drive 已挂载；模型 `/content/hf_models/Qwen3-1.7B`；OpenEnv `/content/OpenEnv`（`be4c714`）；`/content/awm_data`；主池/对照池已复制 `/content/runs/...`；实时 AWM server `awm_env_server.py`（`127.0.0.1:18900`，`--session-ttl-sec 600`）。
 - **Qwen3-1.7B 模板**：`apply_chat_template` 需传 `enable_thinking=false` 走非思考模式；通过 `data.apply_chat_template_kwargs={"enable_thinking": false}`（YAML/CLI）传入，`awm_agent_loop._render_once` 与 `eval_base_awm_unseen.py` 已透传；`eval` 配置新增 `apply_chat_template_kwargs: {}`。
@@ -142,10 +144,11 @@
   - **BFCL v4 Path B（Run 1，20 类离线，共 4,906 题）**：`bfcl_runs/run1/summary_scores.json`（SHA256 `a16515ac48421f986044d9c046b1ab395e9e07bb21fea6c13aa7636bc1d9ea9c`）、`false_refusal.json`（SHA256 `4b272ec83a695cd30ba030b9ad01febe845d0d339b28ff19621b9af586c89576`）。Raw accuracy（非官方 weighted Overall）：20 类总计 `66.55% (3265/4906)`；Non-Live `89.50%`、Live `78.32%`、Hallucination `82.83%`、Multi-Turn `21.75% (174/800)`、Memory `18.06% (84/465)`；可直接复用作为 Base W0 BFCL 基线。
   - **AWM-Unseen-250（Base W0，`Avg@4`，1,000 轨迹，`n_infra_errors=0`, `dev_shm_leak=0`）**：`awm_runs/base_avg4/summary.json`（SHA256 `e8edda215d878f36b2ec89a3de05462b97f7a59a696c18155ad28871ab4a0e8b`）、`manifest.json`（SHA256 `f71ccbb9278fd30dde874d83a7b60f3fb6f89b2fda1361fe12f9953652d53226`）。Task-weighted `Avg@4 = 21.60%`（95% cluster-ratio bootstrap CI `[16.21%, 27.35%]`，每种子 `21.6% / 20.0% / 21.6% / 23.2%`）。**口径注记**：该历史基线使用 `max_turns=6` 与旧版 `eval_base_awm_unseen.py`（SHA `a6d69a4d...`）；按 `PROTOCOL.md` 公平对比硬底线与 `DEC-018`，正式横向对比 `max_turns=20` 新脚本时需在 A100 上用当前脚本补跑一次 `max_turns=20` Base（约 10–15 分钟）以做严格配对 bootstrap。
 
-### 1.3 尚未验证（禁止提前宣称）
-- A100-80GB 专门 `2–3 step` `arm0_rl` `colocate_async` + `sync` 机制核验与 `batch=4/8/16` 吞吐探针；
-- 80-step 正式 RL 训练（从锁定 `S* = runs/arm0_sft_s2/model/merged` 起步）与核心消融（`gvpo_taca` vs `group_centered`、`turn_metric` vs `r_task`、`b_max=0.20`、`Arm 1/2a/2b/0-RL`）及配对 `AWM-Unseen-250` / `BFCL` / $\tau^2$-bench 对比；
-- `4×RTX 4090` 多卡吞吐实测。
+### 1.3 尚未验证（截至 2026-12-17 16:21 UTC；禁止提前宣称）
+- **4×RTX 4090 多卡吞吐实测与 4×4090 正式主矩阵**：当前无可用的 4×4090 实机；B3（`configs/hardware/autodl_4x4090.yaml` 显式 `fsdp2+bf16` 覆盖 + 实机 P0-0 2-step probe）与 B5（`environment.lock` 补 `streaming_dataloader.py` 哈希、干净 commit `git_dirty=false`）仍未清零 → 4×4090 正式主矩阵暂缓/NO-GO。
+- **最终主表评测扩展**：BFCL v4 Path B 与 τ²-bench 的 finalist 增测尚未跑；A100-40GB 1.7B/4B 结果仅作 preliminary / 机制与工程预演，不混入 4×4090 论文主表。
+- **机制边界**：1.7B G `b_max=0.20` 的 `b_x_z` 投影未触发（`bar_A_good_tool>0` → `b_x_z=0`、`b_x_applied_groups=0`），`b_max` 正向效果未在 GPU 验证；1.7B 10 步 RL eval 无统计显著增益（Base 11.20% vs ArmA 11.10%，paired diff -0.10pp CI [-0.71,+0.49]）。
+- **A100-80GB 正式 80-step 主矩阵**未执行（已完成的是 A100-40GB 单卡 1.7B 全部机制/工程实验与 4B Arm A/B 80-step + 配对 AWM-Unseen-250 评测；4B Arm A 26.20%、Arm B 25.40%，vs Base 17.40% / `S*` 20.70% 均显著，A vs B +0.80pp CI [-0.70,+2.40] 不显著，详见 `DEC-031`）。
 
 ---
 
