@@ -1,6 +1,7 @@
 # Decisions
 
 > 更新日期：2026-12-17 16:21 UTC（已同步 `origin/main`，含 Colab `A100-SXM4-40GB` `16384/24576` 实证、1.7B/4B A100 单卡实验与配对评测最终状态）。
+> Phase 1.5 审计补充（2026-12-18）：只读事实目录见 `D:\00_project\AsyncMCP-RL-v2_audit_review\phase1_facts\catalog\MASTER_EXPERIMENT_CATALOG.md`（142/142 校验通过）；本次未新增或修改任何 DEC 条目，既有执行决策与算法设计不变。
 > 原则：本表区分**默认起点（可按实测 override）**与**不可破坏的数据/诚实底线**（见 `AGENTS.md` / `PROTOCOL.md`）；不再设置阻塞实验推进的硬性路线锁，任何由真实 Step 0 / pilot 数据驱动的调整均可执行，只需通过 config/CLI 记录到 `runs/<run_id>/manifest.json` 并在本表补一行结论。
 
 | id | topic | status | choice / note |

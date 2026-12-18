@@ -188,3 +188,19 @@
     - **A vs B 主对比**：`+0.80 pp`，95% CI **`[-0.70, +2.40] pp`（不显著；Arm A 数值更高）**（按两臂 `per_env.json` 80-env cluster ratio bootstrap 复核，`n_boot=10000, seed=2026`）。**结论：两臂相对 Base 与 `S*` 均取得显著正收益，1.7B/4B 单卡 A100-40GB 的算法机制与正收益闭环成立；gvpo_taca 相对 group_centered 在本轮 80 步中数值领先但未达统计显著。** 最终汇总 Drive `runs/qwen4b_stage3_4_automation_summary.json` SHA `49908a33d1c542d3...`（`finished_at=2026-12-17T16:18:55Z`；merge_A meta `563d0347...`、merge_B meta `98af3087...`，均 `lora_alpha=32,r=32,merged_export=true`，merged 权重已同步 Drive）。
   - **4×4090 放行门槛状态**：B1（4B Arm A/B 80/80 + merge + 配对 AWM-Unseen-250 评测）、B2（1.7B 四路径 GPU 冒烟）、B4（summarize 修复 + resume 2+2 实测）均已清零；**B3 未清零**（`autodl_4x4090.yaml` 仍缺显式 `fsdp2+bf16` 覆盖，且无 4×4090 实机/P0-0 probe）、**B5 未清零**（`environment.lock` 仍缺 `streaming_dataloader.py` 哈希，需干净 commit `git_dirty=false`）。因此当前 **无 4×4090 实机，4×4090 正式主矩阵暂缓/NO-GO 依旧，单卡 Colab 使命收束。**
 - **文档维护**：本次同步更新客观实验状态到 `EXP_1P7B_REPORT.md`、`HANDOFF_A100_1P7B.md`、`EXP_4B_REPORT.md`、`HANDOFF_4B.md`、`PLAN_4X4090_MATRIX_AND_BUDGET.md`、`HANDOFF.md`、`DECISIONS.md`（及 gitignored `.handoff.md`）；**未修改** `DESIGN_v2.md` / `PROTOCOL.md` / `AGENTS.md` / `TUNING_AND_PITFALLS.md` 的算法实现与机制设计记载。
+
+---
+
+## 8. Phase 1.5 客观事实目录对账补充（2026-12-18）
+
+> 只读审计产物：`D:\00_project\AsyncMCP-RL-v2_audit_review\phase1_facts\catalog\MASTER_EXPERIMENT_CATALOG.md`（模块 `03_1p7b_a100/`；校验脚本 `step2_09_validate.py` 142/142 PASS）。本节仅补充基于原始轨迹/日志的客观复算，不修改 §1–§7 结论、SHA 与算法设计记载。
+
+- **probes**：9 个 2-step probe 的 wall/step timing/actor peak VRAM/adv_nonzero_frac 见 `03_1p7b_a100/probes_9_table.json/csv`；`gpu_samples.csv` 仅 `a100_qwen17_probe_b8_w1`、`a100_qwen17_probe_b8_w125` 缺失（其余 7 个有）。
+- **E1/E2 `filter_groups` 逐 group UID 对账**：
+  - E1 (`metric=turn_metric`)：日志 `training/filter_groups/evicted_samples` 非零步 1/2/3/4/5/7/8/10 为 `2/4/1/1/5/2/4/4`，合计 `23`；`training/rollout_failure/evicted_samples=3`；轨迹中非 kept 完整 group `26`（与 23+3 完全一致 `exact_total_match`），另有 7 个行数<8 的 partial group；adv_hook kept `80/80` 全部在轨迹中。
+  - E2 (`metric=r_task`)：日志 filter 每步 `88/57/108/116/181/62/109/53/107/59`，合计 `940`；rollout_failure 合计 `5`；轨迹非 kept 完整 group `943`（与 945 差 `2`），另有 7 个 partial group；adv_hook kept `80/80`。
+  - E1/E2 adv_hook `kept_groups` 均 `8/8` × 10 步；完整对账与 class/boundary 分布见 `03_1p7b_a100/filter_groups_evicted_E1_E2.json`。
+- **resume 2+2**：`a100_qwen17_rl_resume_test` 共 4 steps（superseded 段 global_steps `0/1` 轨迹 80/63 行 + current 段 `2/3` 轨迹 104/61 行 = `308` 行）；跨段重复 ID：trajectories `5`、adv_hook `0`、actor_metrics `0`；`validation status=completed, rc=0, wall=422.55s`；checkpoint 目录 `global_step_2`、`global_step_4` 存在（仅元数据）。
+- **1.7B eval sanity**：Base Avg@4 `0.112`（per-seed `10.0/10.8/12.0/12.0%`），ArmA step10 `0.111`（`10.0/10.8/11.6/12.0%`），paired `-0.10 pp`（A-only win 3 / Base-only win 4 / ties 993）；`reward_type=complete` 且 `r_task=0` 异常共 `8` 条（4+4，均 scenario=`appointment_booking_3`, task_idx=0, seeds 2026-2029, protocol_error=`too_many_tool_calls > max_parallel_calls=1`），原始 8 条已输出 `sample_trajectories/1p7b_complete_but_rtask0.jsonl`。
+- **1.7B 轨迹聚合**：10 个 RL/消融 runs rows `165–8221`、unique_uid `26–1030`、r_task_sum `-175` 至 `-6483`；E1 `885` 行/`113` groups，E2 `8221` 行/`1030` groups；逐 run protocol/empty/infra/verified/version_span 见 `03_1p7b_a100/ablations_trajectories_recompute.json`。
+- **效率/watchdog**：1.7B 9 probes + 10 RL runs wall 合计 `5.2936 h`（1-GPU-equivalent）；9 probes 无独立 `watchdog_summary.json`（`validation_summary.json:watchdog` 完整 + events 计数），RL runs A/B/C/E1/arm1/arm2a 无独立 summary（partial validation summary + events），均已在 `06_system_efficiency_ledger/watchdog_all.json` 标注来源；权威 `shm_leak=true` 仅 `a100_qwen17_rl_D_bexec_off_mixed_s2026`（watchdog summary `failed/shm_leak`，validation 仍记录 completed rc=0）。

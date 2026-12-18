@@ -3,6 +3,8 @@
 > **历史并行记录说明**：原并行 4B 期间内容独立暂存本文件；2026-12-17 16:21 UTC 已按用户授权将客观实验状态同步至 `HANDOFF.md` / `DECISIONS.md` / `EXP_4B_REPORT.md` / `HANDOFF_4B.md` / `PLAN_4X4090_MATRIX_AND_BUDGET.md` 并新增 `DEC-031`，**算法实现/设计记载（`DESIGN_v2.md` / `PROTOCOL.md` / `TUNING_AND_PITFALLS.md`）未改**。
 >
 > 更新时间：2026-12-17 16:21 UTC（1.7B 全部收尾完成；4B Arm A/B 80/80 + 配对 AWM-Unseen-250 评测全部完成：A `26.20%`、B `25.40%`，均显著优于 Base `17.40%` 与 `S*` `20.70%`，单卡 Colab 使命与正收益闭环成立；无 4×4090 实机 → 4×4090 暂缓）｜硬件：**NVIDIA A100-SXM4-40GB（40960 MiB，driver 580.82.07）**｜分支：`master`（`origin/main`；前序 1.7B 文档提交 `04e3e26`，后续 4B 文档与客观状态同步见 git 历史）｜当前 1.7B/共享 Colab 运行时 `hostname=3dfb81fe639e`（旧实例 `33bdd610d693` 被回收；未触碰 4B 旧 runtime `aaa5182cde08`）｜新运行时 12 CPU cores、83 GiB RAM。
+>
+> **Phase 1.5 客观事实目录（2026-12-18）**：只读审计产物 `D:\00_project\AsyncMCP-RL-v2_audit_review\phase1_facts\catalog\MASTER_EXPERIMENT_CATALOG.md`（模块 `03_1p7b_a100/`、`06_system_efficiency_ledger/`，142/142 校验通过）补充了 1.7B probes/10 runs 轨迹聚合、E1/E2 group UID 过滤对账、resume 2+2（308 行/5 跨段重复 ID）、eval sanity 异常及 watchdog 来源标注；未改变本文件原有实验状态与算法设计记载。
 
 ## 0. 当前一句话状态
 

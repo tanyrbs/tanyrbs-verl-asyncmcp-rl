@@ -1,6 +1,7 @@
 # HANDOFF_4B — 4B S* A100 独立窗口任务书（4B 主实验）
 
 > 更新：2026-12-17（最新状态同步 16:21 UTC：Arm B 80/80、Arm A/B merge+配对 AWM-Unseen-250 评测已完成；基线 `master` / `origin/main`，已 push）
+> Phase 1.5 客观事实目录补充（2026-12-18，只读审计）：`D:\00_project\AsyncMCP-RL-v2_audit_review\phase1_facts\catalog\MASTER_EXPERIMENT_CATALOG.md`（`04_4b_a100_training/`、`05_4b_eval_micro/`、`06_system_efficiency_ledger/`；142/142 校验通过）；补充 4B A/B adv_hook/trajectories 对账、task/env 消费重叠、7 evals 四表 ID 一致性与效率/watchdog 客观数字，未改变本任务书目标与算法设计记载。
 > 负责人：新 OpenCode 窗口（模型 `opencode-go/deepseek-v4.1-flash`，effort `max`）  
 > 硬件分工：**两台独立 A100（两台独立 Colab runtime / 两个独立窗口）**。1.7B 窗口 `f93b50e4` 使用 `colab-mcp-2`；**本 4B 窗口只使用 `colab-mcp-3` 对应的第二张 A100 卡**。  
 > 执行纪律：**每次执行动作前，先用简明中文说明“接下来要做什么”**；每完成一个阶段立即保存证据、同步 Drive、更新文档并 push。不得调用 `colab-mcp-2`、不得碰 1.7B 窗口的运行目录/Colab/卡片，不得把 CPU mock/L4/1.7B 结果冒充 4B GPU 结果。
