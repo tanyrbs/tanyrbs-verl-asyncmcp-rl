@@ -1,6 +1,6 @@
 # 核心目标与约束
 
-> 更新日期：2026-12-16。本文件明确区分**硬底线（不可违反）**与**默认路线（可按实测灵活调整）**；不再对实验顺序、单卡/多卡策略或可选工程项设死锁。当前进度与执行步骤见 [HANDOFF.md](HANDOFF.md)，配置细节见 [DESIGN_v2.md](DESIGN_v2.md)。
+> 更新日期：2026-12-19（Phase 3 Round 2 TACA-v2 最小代码改造本地落地并通过 8 项 L1，尚未产生新 GPU 结果）。本文件明确区分**硬底线（不可违反）**与**默认路线（可按实测灵活调整）**；不再对实验顺序、单卡/多卡策略或可选工程项设死锁。当前进度与执行步骤见 [HANDOFF.md](HANDOFF.md)，配置细节见 [DESIGN_v2.md](DESIGN_v2.md)。
 
 ## 目标
 多轮有状态 MCP 工具智能体 RL：以 `Qwen3-4B-Instruct-2507` + 内置 `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4`（v1 + Ray + TransferQueue）+ `OpenEnv@be4c71432b20570e2748c1c940ab942850a5ee60`（AWM-1K）为当前基线。参考主实验预算为 `4×RTX 4090`、`≤140 GPU-h`；Colab（如 `1×L4` / `A100`）用于 Step 0 探针、1-step 闭环与早期小规模验证。核心技术亮点为**轮级信用分配（GVPO-TACA 主控）**与**真异步多轮训练及支持集对齐的 TIS/RSC**。
@@ -28,6 +28,7 @@
   - 默认 `gate5b.advantage_mode=gvpo_taca`、`b_exec_enabled=true`、`b_max=0.0`、`c_hard=0.25`、`b_exec=0.20`、`a_clip=2.5`、`include_first_404=false`、`gamma=1.0`、不除以 std。
   - `b_x_z` 仅基于 `good_tool` 计算，Track B 强制 `0.0`，不加到坏 token 或 `A_term<=0` 轨迹上；默认 `b_max=0.0` 关闭 `b_x_z` 投影；由于投影仅加在 `A_term>0` 轨迹的 `good_tool` token 上，`score_centering` 下常数偏移并不严格抵消，`b_max=0.20` 为显式投影消融，可通过 `--override gate5b.b_max=0.20` 做消融；可通过 `--override gate5b.advantage_mode=group_centered` 做纯 Dr.GRPO 对照。
   - `filter_groups.metric` 默认 `r_task`；`gvpo_taca` 内部保留零方差组（仅 `hard` 轮产生 `-c_hard`），pilot 统计 `0/8` 组占比后可按需切 `turn_metric`。
+  - **Phase 3 Round 2（`DEC-032`，本地实现、默认向后兼容）**：A1 状态一致连续 `good_tool` 前缀减负（`"prefix"` + 单参考轨 `p*` + `match_protect_alpha=0.50` + `match_protect_min_k=2`，仅 `normal mixed` 非协议/非 `exec` 前缀，永不翻正且 Track B 强制不触发）；A3c Track B 终局降权（`boundary_adv_weight=0.50` 仅缩 `a_term`，保留 `-c_hard` 100%）；`configs/base.yaml` 默认 `match_protect_alpha=0.0`、`boundary_adv_weight=1.0`、`skip_strict_zero_actor_update=true`，TACA-v2 实验臂通过 config/CLI override 并记录到 `manifest.json`。P0-6 命中全零优势 batch 时仅跳过 `_update_actor`，绝不跳过 `on_step_end()`。下一轮须按 `phase3_research/round2_xhigh_blueprint.md` 的 Layer 1 完成 GPU 单变量验证与门控后，才能进入 4×4090 主表。
   - `turn_scores`/`tool_rewards` 保持 `[]`，结构化轮级标签保存在 `TurnSpan` 与 `reward_extra_info["turn_labels"]`。
 
 ## 评测口径

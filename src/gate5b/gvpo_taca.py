@@ -69,13 +69,13 @@ REFUSAL_OR_ASK_RE = re.compile(
 
 @dataclass
 class ToolCallRecord:
-    turn_idx: int
-    tool_name: str
-    args_hash: str
-    reward_type: str  # 'ok' | 'tool_not_found' | 'invalid_args' | 'http_404' | 'http_4xx' | 'http_5xx' | 'error'
-    http_status: int | None
-    db_hash_before: str
-    db_hash_after: str
+    turn_idx: int = -1
+    tool_name: str = ""
+    args_hash: str = ""
+    reward_type: str = "ok"  # 'ok' | 'tool_not_found' | 'invalid_args' | 'http_404' | 'http_4xx' | 'http_5xx' | 'error'
+    http_status: int | None = None
+    db_hash_before: str = ""
+    db_hash_after: str = ""
     is_dup_noop: bool = False
     error_msg: str = ""
 
@@ -115,15 +115,15 @@ class TurnSpan:
 
 @dataclass
 class TrajectoryRecord:
-    prompt_id: str
-    traj_id: str
-    boundary_mode: str  # 'normal' | 'state_deficient' | 'tool_missing' | 'param_missing'
-    r_task: float  # terminal outcome (+1/-1 normal; +0.5/-1 boundary)
-    is_infra_5xx: bool
-    response_len: int
-    response_mask: list[int]  # 1=assistant token, 0=tool observation token
-    tool_token_mask: list[int]  # 1=assistant token inside tool-call turn (subset of response_mask)
-    turns: list[TurnSpan]
+    prompt_id: str = ""
+    traj_id: str = ""
+    boundary_mode: str = "normal"  # 'normal' | 'state_deficient' | 'tool_missing' | 'param_missing'
+    r_task: float = 0.0  # terminal outcome (+1/-1 normal; +0.5/-1 boundary)
+    is_infra_5xx: bool = False
+    response_len: int = 0
+    response_mask: list[int] = field(default_factory=list)  # 1=assistant token, 0=tool observation token
+    tool_token_mask: list[int] = field(default_factory=list)  # 1=assistant token inside tool-call turn (subset of response_mask)
+    turns: list[TurnSpan] = field(default_factory=list)
     ever_mutated_db: bool = False
     final_answer: str = ""
     error_classifier_version: str = ERROR_CLASSIFIER_VERSION
@@ -307,10 +307,25 @@ def classify_turns(
     return labels
 
 
+def _ordered_good_tool_turn_signature(
+    traj: TrajectoryRecord,
+    turn_classes: dict[int, str],
+) -> list[tuple[bool, tuple[tuple[str, str], ...]]]:
+    """Return ordered ``(is_good_tool, call_signature)`` entries for A1 prefix matching."""
+    out: list[tuple[bool, tuple[tuple[str, str], ...]]] = []
+    for sp in sorted(traj.turns, key=lambda s: int(s.turn_idx)):
+        cls = turn_classes.get(sp.turn_idx, "good")
+        calls = tuple((str(r.tool_name), str(r.args_hash)) for r in sp.tool_records)
+        is_gt = (cls == "good") and bool(sp.is_tool_turn) and bool(calls)
+        out.append((is_gt, calls))
+    return out
+
+
 def compute_group_centered_advantages(
     trajs: list[TrajectoryRecord],
     *,
     dedup_by_uid_traj: bool = True,
+    boundary_adv_weight: float = 1.0,
 ) -> tuple[list[TrajectoryRecord], list[torch.Tensor], dict[str, float]]:
     """Simple, explainable Dr.GRPO/DAPO-style terminal group-centered advantage.
 
@@ -320,14 +335,20 @@ def compute_group_centered_advantages(
     = "r_task".  Infra-5xx trajectories are excluded.
     """
     torch = _require_torch()
+    if not math.isfinite(float(boundary_adv_weight)) or not (0.0 <= float(boundary_adv_weight) <= 1.0):
+        raise ValueError(
+            f"invalid boundary_adv_weight={boundary_adv_weight!r}; expected finite value in [0.0, 1.0]"
+        )
     by_prompt: dict[str, list[TrajectoryRecord]] = {}
     num_5xx = 0
     deduped = 0
+    all_valid_resp_toks = 0
     seen: set[tuple[str, str]] = set()
     for tr in trajs:
         if tr.is_infra_5xx:
             num_5xx += 1
             continue
+        all_valid_resp_toks += sum(1 for x in tr.response_mask if x)
         key = (tr.prompt_id, tr.traj_id)
         if dedup_by_uid_traj:
             if key in seen:
@@ -432,6 +453,8 @@ def compute_group_centered_advantages(
             mask = torch.tensor(tr.response_mask, dtype=torch.bool)
             adv = torch.zeros(tr.response_len, dtype=torch.float32)
             a_term = float(tr.r_task - mean_r)
+            if group_mode != "normal":
+                a_term = a_term * float(boundary_adv_weight)
             adv[mask] = a_term
             kept_trajs.append(tr)
             kept_advs.append(adv)
@@ -487,6 +510,7 @@ def compute_group_centered_advantages(
         "adv_terminal_sq_mean": float(adv_terminal_sq_mean),
         "adv_var_ratio": float(adv_var_ratio),
         "adv_nonzero_frac": final_nonzero_count / denom_toks,
+        "adv_nonzero_frac_all_tokens": final_nonzero_count / max(all_valid_resp_toks, 1),
     }
     return kept_trajs, kept_advs, metrics
 
@@ -501,6 +525,9 @@ def compute_gvpo_taca_advantages(
     a_clip: float = 2.5,
     include_first_404: bool = False,
     dedup_by_uid_traj: bool = True,
+    match_protect_alpha: float = 0.0,
+    match_protect_min_k: int = 2,
+    boundary_adv_weight: float = 1.0,
 ) -> tuple[list[TrajectoryRecord], list[torch.Tensor], dict[str, float]]:
     """Compute token-level advantages per the locked GVPO-TACA contract.
 
@@ -533,20 +560,46 @@ def compute_gvpo_taca_advantages(
     Returns ``(kept_trajs, adv_tensors, metrics)``.
     """
     torch = _require_torch()
-    for _name, _val in (("b_exec", b_exec), ("c_hard", c_hard), ("b_max", b_max), ("a_clip", a_clip)):
+    for _name, _val in (
+        ("b_exec", b_exec),
+        ("c_hard", c_hard),
+        ("b_max", b_max),
+        ("a_clip", a_clip),
+        ("match_protect_alpha", match_protect_alpha),
+        ("boundary_adv_weight", boundary_adv_weight),
+    ):
         if not math.isfinite(float(_val)):
             raise ValueError(f"invalid GVPO-TACA parameter: {_name}={_val}")
-    if b_exec < 0 or c_hard < 0 or b_max < 0 or a_clip <= 0:
-        raise ValueError(f"invalid GVPO-TACA parameters: b_exec={b_exec}, c_hard={c_hard}, b_max={b_max}, a_clip={a_clip}")
+    if (
+        b_exec < 0
+        or c_hard < 0
+        or b_max < 0
+        or a_clip <= 0
+        or not (0.0 <= float(match_protect_alpha) <= 0.85)
+        or not (0.0 <= float(boundary_adv_weight) <= 1.0)
+    ):
+        raise ValueError(
+            f"invalid GVPO-TACA parameters: b_exec={b_exec}, c_hard={c_hard}, b_max={b_max}, "
+            f"a_clip={a_clip}, match_protect_alpha={match_protect_alpha}, "
+            f"boundary_adv_weight={boundary_adv_weight}"
+        )
+    if (
+        isinstance(match_protect_min_k, bool)
+        or not isinstance(match_protect_min_k, int)
+        or match_protect_min_k < 1
+    ):
+        raise ValueError(f"invalid GVPO-TACA parameter: match_protect_min_k={match_protect_min_k}")
 
     by_prompt: dict[str, list[TrajectoryRecord]] = {}
     num_5xx = 0
     deduped = 0
+    all_valid_resp_toks = 0
     seen_uids: set[tuple[str, str]] = set()
     for tr in trajs:
         if tr.is_infra_5xx:
             num_5xx += 1
             continue
+        all_valid_resp_toks += sum(1 for x in tr.response_mask if x)
         uid_key = (tr.prompt_id, tr.traj_id)
         if dedup_by_uid_traj:
             if uid_key in seen_uids:
@@ -595,6 +648,10 @@ def compute_gvpo_taca_advantages(
     b_x_z_sum = 0.0
     b_x_z_max = 0.0
     b_x_applied_groups = 0
+    match_protect_applied_groups = 0
+    match_protect_applied_turns = 0
+    match_protect_prot_toks = 0
+    match_protect_mass_saved = 0.0
 
     for pid, grp in by_prompt.items():
         modes = {tr.boundary_mode for tr in grp}
@@ -627,20 +684,44 @@ def compute_gvpo_taca_advantages(
             if group_mode in kept_subclass:
                 kept_subclass[group_mode] += 1
 
+        group_turn_classes = [
+            classify_turns(tr, include_first_404_as_exec_bad=include_first_404)
+            for tr in grp
+        ]
+        match_protect_active = (
+            group_mode == "normal"
+            and not is_zero_var
+            and float(match_protect_alpha) > 0.0
+        )
+        pass_indices: list[int] = []
+        turn_sigs_by_idx: dict[int, list[tuple[bool, tuple[tuple[str, str], ...]]]] = {}
+        if match_protect_active:
+            pass_indices = [i for i, tr in enumerate(grp) if tr.r_task > 0.0]
+            if len(pass_indices) >= int(match_protect_min_k) and len(pass_indices) < len(grp):
+                for i, tr in enumerate(grp):
+                    turn_sigs_by_idx[i] = _ordered_good_tool_turn_signature(
+                        tr, group_turn_classes[i]
+                    )
+            else:
+                match_protect_active = False
+
         raw_per_traj: list[torch.Tensor] = []
         bad_tok_mask_per_traj: list[torch.Tensor] = []
         grp_good_tool_raw_sum = 0.0
         grp_good_tool_tok_cnt = 0
+        group_match_protected = False
 
-        for tr in grp:
+        for tr_idx, tr in enumerate(grp):
             a_term = 0.0 if is_zero_var else (tr.r_task - mean_r)
+            if group_mode != "normal":
+                a_term = a_term * float(boundary_adv_weight)
             length = tr.response_len
             resp_m = torch.tensor(tr.response_mask, dtype=torch.bool)
             tool_m = torch.tensor(tr.tool_token_mask, dtype=torch.bool) & resp_m
             raw_adv = torch.zeros(length, dtype=torch.float32)
             bad_tok_m = torch.zeros(length, dtype=torch.bool)
 
-            t_cls = classify_turns(tr, include_first_404_as_exec_bad=include_first_404)
+            t_cls = group_turn_classes[tr_idx]
             raw_adv[resp_m] = float(a_term)
             for sp in tr.turns:
                 cls = t_cls.get(sp.turn_idx, "good")
@@ -677,6 +758,45 @@ def compute_gvpo_taca_advantages(
                 else:
                     good_turn_count += 1
 
+            if match_protect_active and a_term < 0.0:
+                fail_sig = turn_sigs_by_idx[tr_idx]
+                best_len = 0
+                for p_idx in pass_indices:
+                    pass_sig = turn_sigs_by_idx[p_idx]
+                    limit = min(len(fail_sig), len(pass_sig))
+                    common_len = 0
+                    while common_len < limit:
+                        f_gt, f_calls = fail_sig[common_len]
+                        p_gt, p_calls = pass_sig[common_len]
+                        if not (f_gt and p_gt and f_calls == p_calls):
+                            break
+                        common_len += 1
+                    if common_len > best_len:
+                        best_len = common_len
+                if best_len > 0:
+                    ordered_turns = sorted(tr.turns, key=lambda s: int(s.turn_idx))
+                    scaled_term = (1.0 - float(match_protect_alpha)) * float(a_term)
+                    protected_toks_this = 0
+                    for j in range(best_len):
+                        sp = ordered_turns[j]
+                        s, e = max(0, sp.start_tok), min(length, sp.end_tok)
+                        span_m = torch.zeros(length, dtype=torch.bool)
+                        if e > s:
+                            span_m[s:e] = True
+                        span_m &= resp_m
+                        raw_adv[span_m] = scaled_term
+                        span_tok_count = int(span_m.sum().item())
+                        protected_toks_this += span_tok_count
+                        match_protect_applied_turns += 1
+                    if protected_toks_this > 0:
+                        group_match_protected = True
+                        match_protect_prot_toks += protected_toks_this
+                        match_protect_mass_saved += (
+                            float(match_protect_alpha)
+                            * abs(float(a_term))
+                            * float(protected_toks_this)
+                        )
+
             good_tool_pre = tool_m & (~bad_tok_m)
             grp_good_tool_raw_sum += float(raw_adv[good_tool_pre].sum().item())
             grp_good_tool_tok_cnt += int(good_tool_pre.sum().item())
@@ -686,6 +806,9 @@ def compute_gvpo_taca_advantages(
 
             raw_per_traj.append(raw_adv)
             bad_tok_mask_per_traj.append(bad_tok_m)
+
+        if group_match_protected:
+            match_protect_applied_groups += 1
 
         if grp_good_tool_tok_cnt > 0:
             bar_a_good_tool_grp = grp_good_tool_raw_sum / grp_good_tool_tok_cnt
@@ -711,6 +834,8 @@ def compute_gvpo_taca_advantages(
         grp_has_signal = False
         for tr, raw_adv, bad_tok_m in zip(grp, raw_per_traj, bad_tok_mask_per_traj, strict=True):
             a_term = 0.0 if is_zero_var else (tr.r_task - mean_r)
+            if group_mode != "normal":
+                a_term = a_term * float(boundary_adv_weight)
             length = tr.response_len
             resp_m = torch.tensor(tr.response_mask, dtype=torch.bool)
             tool_m = torch.tensor(tr.tool_token_mask, dtype=torch.bool) & resp_m
@@ -813,11 +938,19 @@ def compute_gvpo_taca_advantages(
         "adv_terminal_sq_mean": float(adv_terminal_sq_mean),
         "adv_var_ratio": float(adv_var_ratio),
         "adv_nonzero_frac": final_nonzero_count / denom_toks,
+        "adv_nonzero_frac_all_tokens": final_nonzero_count / max(all_valid_resp_toks, 1),
+        "match_protect_applied_groups": float(match_protect_applied_groups),
+        "match_protect_applied_turns": float(match_protect_applied_turns),
+        "match_protect_tok_ratio": float(match_protect_prot_toks / denom_toks),
+        "match_protect_mass_saved": float(match_protect_mass_saved),
         "b_exec_enabled": 1.0 if b_exec_enabled else 0.0,
         "b_exec": float(b_exec),
         "c_hard": float(c_hard),
         "b_max": float(b_max),
         "a_clip": float(a_clip),
+        "boundary_adv_weight": float(boundary_adv_weight),
+        "match_protect_alpha": float(match_protect_alpha),
+        "match_protect_min_k": float(match_protect_min_k),
     }
     return kept_trajs, kept_advs, metrics
 
@@ -881,9 +1014,15 @@ def gate5b_adv_est(
                 b_max=float(_cfg("b_max", 0.0)),
                 a_clip=float(_cfg("a_clip", 2.5)),
                 include_first_404=bool(_cfg("include_first_404", False)),
+                match_protect_alpha=float(_cfg("match_protect_alpha", 0.0)),
+                match_protect_min_k=int(_cfg("match_protect_min_k", 2)),
+                boundary_adv_weight=float(_cfg("boundary_adv_weight", 1.0)),
             )
         elif advantage_mode == "group_centered":
-            kept, adv_list, _ = compute_group_centered_advantages(records)
+            kept, adv_list, _ = compute_group_centered_advantages(
+                records,
+                boundary_adv_weight=float(_cfg("boundary_adv_weight", 1.0)),
+            )
         else:
             raise ValueError(
                 f"gate5b fail-closed: unknown advantage_mode={advantage_mode!r}; "

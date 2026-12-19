@@ -189,6 +189,15 @@ gate5b:
   b_max: 0.0
   a_clip: 2.5
   include_first_404: false
+  # TACA-v2 A1: state-consistent contiguous good_tool prefix attenuation
+  # (ablation-clean default 0.0; override 0.50 for TACA-v2 S1/S2).
+  match_protect_alpha: 0.0
+  match_protect_min_k: 2
+  # TACA-v2 A3c: Track B terminal advantage scaling only (keep -c_hard intact;
+  # override 0.50 for TACA-v2 S2).
+  boundary_adv_weight: 1.0
+  # P0-6: skip only _update_actor on strict-zero advantage batches.
+  skip_strict_zero_actor_update: true
   max_tokens_per_turn: 512
   # RSC numeric defaults are shared in base; runner.compose_verl_config projects
   # only fields active for the selected loss_mode into typed

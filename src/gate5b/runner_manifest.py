@@ -155,6 +155,10 @@ def write_run_manifest(
                 "b_max": gate5b_cfg.get("b_max"),
                 "c_hard": gate5b_cfg.get("c_hard"),
                 "b_exec_enabled": gate5b_cfg.get("b_exec_enabled"),
+                "match_protect_alpha": gate5b_cfg.get("match_protect_alpha"),
+                "match_protect_min_k": gate5b_cfg.get("match_protect_min_k"),
+                "boundary_adv_weight": gate5b_cfg.get("boundary_adv_weight"),
+                "skip_strict_zero_actor_update": gate5b_cfg.get("skip_strict_zero_actor_update"),
             },
             "algorithm": {
                 "filter_groups": {
@@ -171,6 +175,9 @@ def write_run_manifest(
                 "b_max": gate5b_cfg.get("b_max"),
                 "a_clip": gate5b_cfg.get("a_clip"),
                 "include_first_404": gate5b_cfg.get("include_first_404"),
+                "match_protect_alpha": gate5b_cfg.get("match_protect_alpha"),
+                "match_protect_min_k": gate5b_cfg.get("match_protect_min_k"),
+                "boundary_adv_weight": gate5b_cfg.get("boundary_adv_weight"),
                 "gamma": algorithm_cfg.get("gamma"),
                 "lam": algorithm_cfg.get("lam"),
                 "norm_adv_by_std_in_grpo": algorithm_cfg.get("norm_adv_by_std_in_grpo"),

@@ -135,6 +135,8 @@ class StreamingDataloader:
         self.global_steps = 0
         self.train_dataset_size: int | None = None
         self.steps_per_epoch: int | None = None
+        self.prompt_dispatch_seq: defaultdict[str, dict[str, int]] = defaultdict(dict)
+        self._next_dispatch_seq: defaultdict[str, int] = defaultdict(int)
 
         self._build_train_dataloader(tokenizer, processor)
 
@@ -248,6 +250,10 @@ class StreamingDataloader:
         self.finished_session_keys: dict[str, set[str]] = defaultdict(set)
         self.failure_session_keys: dict[str, set[str]] = defaultdict(set)
         self.prompt_global_steps: dict[str, dict[str, int]] = defaultdict(dict)
+        # Monotonic per-partition prompt dispatch sequence (persisted in prompt tags
+        # so resume restores a collision-free deterministic secondary sort order).
+        self.prompt_dispatch_seq: defaultdict[str, dict[str, int]] = defaultdict(dict)
+        self._next_dispatch_seq: defaultdict[str, int] = defaultdict(int)
         # Finished groups are immutable, so DAPO zero-variance classification is cached across polls.
         self._dapo_classification_cache: dict[str, dict[str, float | None]] = defaultdict(dict)
         self._last_debug_time = time.time()
@@ -535,7 +541,18 @@ class StreamingDataloader:
     def _register_prompts(self, batch: TensorDict, partition_id: str) -> None:
         """Register freshly sampled prompts as pending groups before they are dispatched to rollout."""
         keys = list(batch["uid"])
-        tags = [tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, self.global_steps) for _ in keys]
+        seq_map = self.prompt_dispatch_seq[partition_id]
+        tags = []
+        for key in keys:
+            seq = self._next_dispatch_seq[partition_id]
+            self._next_dispatch_seq[partition_id] = seq + 1
+            seq_map[key] = seq
+            tags.append(
+                {
+                    **tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, self.global_steps),
+                    "dispatch_seq": seq,
+                }
+            )
         if partition_id == "train" and self._persist_prompt_fields:
             fields = batch.select(*[k for k in batch.keys() if not isinstance(batch.get(k), NonTensorData)])
             tq.kv_batch_put(keys=keys, partition_id=partition_id, tags=tags, fields=fields)
@@ -546,6 +563,7 @@ class StreamingDataloader:
         """Refresh prompt, session, and trajectory metadata from TransferQueue."""
         self.partitions.clear()
         self.prompt_global_steps.clear()
+        self.prompt_dispatch_seq.clear()
         for status_keys in (*self._prompt_status_sets(), *self._session_status_sets()):
             status_keys.clear()
 
@@ -569,6 +587,13 @@ class StreamingDataloader:
             for key, tag in items.items():
                 if tq_schema.is_prompt_tag(tag):
                     self.prompt_global_steps[partition_id][key] = tag["global_steps"]
+                    try:
+                        seq = int(tag.get("dispatch_seq", 0) or 0)
+                    except (TypeError, ValueError):
+                        seq = 0
+                    self.prompt_dispatch_seq[partition_id][key] = seq
+                    if seq + 1 > self._next_dispatch_seq[partition_id]:
+                        self._next_dispatch_seq[partition_id] = seq + 1
                     if tag["status"] not in prompt_buckets:
                         raise ValueError(f"Unknown status: {tag['status']}")
                     prompt_buckets[tag["status"]][partition_id].add(key)
@@ -601,6 +626,7 @@ class StreamingDataloader:
             status_keys[partition_id].difference_update(session_keys)
         for uid in uids:
             self.prompt_global_steps[partition_id].pop(uid, None)
+            self.prompt_dispatch_seq[partition_id].pop(uid, None)
             self._dapo_classification_cache[partition_id].pop(uid, None)
 
     def _dapo_filtered_keys(self, partition_id: str) -> tuple[set[str], Counter]:
@@ -741,8 +767,12 @@ class StreamingDataloader:
         self, partition_id: str, sampleable_keys: set[str], batch_size: int
     ) -> tuple[list[str], dict[str, dict], dict[str, int]]:
         prompt_steps = dict(self.prompt_global_steps[partition_id])
+        prompt_seq = dict(self.prompt_dispatch_seq[partition_id])
         partition_snapshot = dict(self.partitions[partition_id])
-        ordered = sorted(sampleable_keys, key=lambda key: prompt_steps[key])
+        ordered = sorted(
+            sampleable_keys,
+            key=lambda key: (prompt_steps[key], prompt_seq.get(key, 0), str(key)),
+        )
         return ordered[:batch_size], partition_snapshot, prompt_steps
 
     def _materialize_batch(
@@ -762,9 +792,31 @@ class StreamingDataloader:
         for status_keys in self._session_status_sets():
             status_keys[partition_id].difference_update(session_keys)
 
-        keys, tags = [], []
+        seq_map = self.prompt_dispatch_seq[partition_id]
+        for uid in selected_prompt_uids:
+            seq_map.pop(uid, None)
+
+        # Group trajectory keys by prompt uid, then expand in deterministic
+        # selected_prompt_uids order with per-prompt key sorting (never rely on
+        # partition_snapshot dict insertion order).
+        grouped: dict[str, list[tuple[Any, dict]]] = {}
         for key, tag in partition_snapshot.items():
-            if tq_schema.uid_of(key) in selected:
+            grouped.setdefault(tq_schema.uid_of(key), []).append((key, tag))
+
+        def _trajectory_sort_key(key: Any) -> tuple:
+            try:
+                parsed = tq_schema.parse_trajectory_key(key)
+                if parsed is not None:
+                    return (0, str(parsed[0]), int(parsed[1]), int(parsed[2]))
+            except Exception:  # noqa: BLE001
+                pass
+            return (1, str(key))
+
+        keys, tags = [], []
+        for uid in selected_prompt_uids:
+            group = grouped.get(uid, [])
+            group.sort(key=lambda item: _trajectory_sort_key(item[0]))
+            for key, tag in group:
                 keys.append(key)
                 tags.append(tag)
         return KVBatchMeta(partition_id=partition_id, keys=keys, tags=tags)

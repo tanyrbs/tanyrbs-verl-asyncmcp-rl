@@ -402,7 +402,9 @@ def _summarize_adv_hook(rows: list[dict[str, Any]] | None) -> dict[str, Any] | N
     return out
 
 
-def _summarize_actor(rows: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+def _summarize_actor(
+    rows: list[dict[str, Any]] | None, *, num_steps: int | None = None
+) -> dict[str, Any] | None:
     if rows is None:
         return None
     out: dict[str, Any] = {
@@ -431,16 +433,6 @@ def _summarize_actor(rows: list[dict[str, Any]] | None) -> dict[str, Any] | None
         "peak_vram_gib_mean": _aggregate(
             [r.get("peak_vram_gib") for r in rows], "mean"
         ),
-        "d_kl_rev_in_mean": _aggregate(
-            [r.get("d_kl_rev_in") for r in rows], "mean"
-        ),
-        "d_kl_ps_q_mean": _aggregate(
-            [r.get("d_kl_ps_q") for r in rows], "mean"
-        ),
-        "kl_loss_mean": _aggregate([r.get("kl_loss") for r in rows], "mean"),
-        "leak_barrier_mean": _aggregate(
-            [r.get("leak_barrier") for r in rows], "mean"
-        ),
         "rsc_beta_values": sorted(
             {r.get("rsc_beta") for r in rows if r.get("rsc_beta") is not None}
         ),
@@ -455,6 +447,42 @@ def _summarize_actor(rows: list[dict[str, Any]] | None) -> dict[str, Any] | None
             {r.get("tis_cap") for r in rows if r.get("tis_cap") is not None}
         ),
     }
+    has_global_step = bool(rows) and all(r.get("global_step") is not None for r in rows)
+    valid_num_steps = int(num_steps) if isinstance(num_steps, int) and num_steps > 0 else None
+    if has_global_step:
+        agg_mode = "global_step_sum"
+    elif valid_num_steps is not None:
+        agg_mode = "legacy_total_div_steps"
+    else:
+        agg_mode = "raw_row_mean"
+    out["actor_agg_mode"] = agg_mode
+
+    for col in ("d_kl_rev_in", "d_kl_ps_q", "kl_loss", "leak_barrier"):
+        raw_vals = [
+            float(v)
+            for v in (r.get(col) for r in rows)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+        ]
+        raw_mean = statistics.fmean(raw_vals) if raw_vals else None
+        out[f"{col}_microbatch_raw_mean"] = raw_mean
+        agg_value: float | None
+        if has_global_step:
+            by_step: dict[Any, list[float]] = {}
+            for r in rows:
+                if r.get("global_step") is None:
+                    continue
+                v = r.get(col)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                    by_step.setdefault(r.get("global_step"), []).append(float(v))
+            step_sums = [sum(vals) for vals in by_step.values() if vals]
+            agg_value = statistics.fmean(step_sums) if step_sums else None
+        elif valid_num_steps is not None:
+            agg_value = (
+                sum(raw_vals) / max(valid_num_steps, 1) if raw_vals else None
+            )
+        else:
+            agg_value = raw_mean
+        out[f"{col}_mean"] = agg_value
     return out
 
 
@@ -763,7 +791,9 @@ def summarize(run_dir: Path, hardware: str | None = None) -> dict[str, Any]:
         "timeseries": steps,
         "trajectory": _summarize_trajectories(traj_rows),
         "adv_hook": _summarize_adv_hook(adv_rows),
-        "actor_stats": _summarize_actor(actor_rows),
+        "actor_stats": _summarize_actor(
+            actor_rows, num_steps=len(steps) if steps else None
+        ),
         "watchdog": _summarize_watchdog(watchdog_summary, events, manifest),
         "log_error_line_count": log_errors,
         "evidence_segments": {

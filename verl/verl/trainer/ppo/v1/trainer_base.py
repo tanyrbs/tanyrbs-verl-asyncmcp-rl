@@ -726,8 +726,42 @@ class PPOTrainer(ABC):
 
         # 9. update actor
         if self.config.trainer.critic_warmup <= self.global_steps:
-            with marked_timer("update_actor", timing_raw, color="red"):
-                batch = self._update_actor(batch, metrics=metrics)
+            skip_strict_zero = True
+            try:
+                gate5b_cfg = self.config.get("gate5b", {})
+                if gate5b_cfg is not None:
+                    raw_skip_strict_zero = gate5b_cfg.get(
+                        "skip_strict_zero_actor_update", True
+                    )
+                    skip_strict_zero = bool(raw_skip_strict_zero)
+            except Exception:  # noqa: BLE001
+                try:
+                    gate5b_cfg = getattr(self.config, "gate5b", None)
+                    raw_skip_strict_zero = (
+                        gate5b_cfg.get("skip_strict_zero_actor_update", True)
+                        if gate5b_cfg is not None
+                        else True
+                    )
+                    skip_strict_zero = bool(raw_skip_strict_zero)
+                except Exception:  # noqa: BLE001
+                    skip_strict_zero = True
+            try:
+                is_strict_zero = bool(
+                    float(metrics.get("adv/is_strict_zero_batch", 0.0) or 0.0) >= 0.5
+                )
+            except (TypeError, ValueError):
+                is_strict_zero = False
+            if skip_strict_zero and is_strict_zero:
+                # P0-6: skip ONLY the actor update; on_step_end() in fit() must
+                # still run to wake vLLM replicas after on_sample_end() sleep.
+                metrics["actor/skipped_strict_zero_step"] = 1.0
+                metrics["actor/pg_loss"] = 0.0
+                metrics["actor/grad_norm"] = 0.0
+                timing_raw.setdefault("update_actor", 0.0)
+            else:
+                metrics["actor/skipped_strict_zero_step"] = 0.0
+                with marked_timer("update_actor", timing_raw, color="red"):
+                    batch = self._update_actor(batch, metrics=metrics)
 
         return batch
 

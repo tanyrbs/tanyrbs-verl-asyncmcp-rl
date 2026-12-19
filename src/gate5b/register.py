@@ -499,6 +499,14 @@ def v1_advantage_hook(
         c_hard = float(_cfg("c_hard", 0.25))
         b_max = float(_cfg("b_max", 0.0))
         a_clip = float(_cfg("a_clip", 2.5))
+        match_protect_alpha = float(_cfg("match_protect_alpha", 0.0))
+        raw_match_protect_min_k = _cfg("match_protect_min_k", 2)
+        match_protect_min_k = (
+            2
+            if isinstance(raw_match_protect_min_k, bool)
+            else int(raw_match_protect_min_k)
+        )
+        boundary_adv_weight = float(_cfg("boundary_adv_weight", 1.0))
         filter_groups_enable = _lookup_config_path(
             config, "algorithm.filter_groups.enable", None
         )
@@ -541,6 +549,9 @@ def v1_advantage_hook(
                     a_clip=a_clip,
                     include_first_404=include_first_404,
                     dedup_by_uid_traj=True,
+                    match_protect_alpha=match_protect_alpha,
+                    match_protect_min_k=match_protect_min_k,
+                    boundary_adv_weight=boundary_adv_weight,
                 )
             except Exception as exc:  # noqa: BLE001
                 _ADV_HOOK_STATS["failure_count"] += 1
@@ -548,7 +559,9 @@ def v1_advantage_hook(
                 raise
         elif advantage_mode == "group_centered":
             try:
-                kept, adv_list, metrics = compute_group_centered_advantages(trajs)
+                kept, adv_list, metrics = compute_group_centered_advantages(
+                    trajs, boundary_adv_weight=boundary_adv_weight
+                )
             except Exception as exc:  # noqa: BLE001
                 _ADV_HOOK_STATS["failure_count"] += 1
                 _ADV_HOOK_STATS["last_error"] = f"advantage computation failed: {exc}"
@@ -580,6 +593,7 @@ def v1_advantage_hook(
                 device=adv.device, dtype=torch.float32
             )
         adv = adv * mask.float()
+        advantages_abs_sum = float(adv.abs().sum().item())
         if tuple(adv.shape) != tuple(mask.shape) or adv.dtype != torch.float32:
             _fail(f"internal advantage shape/dtype mismatch: shape={tuple(adv.shape)} dtype={adv.dtype}")
         if adv.device != mask.device:
@@ -618,6 +632,11 @@ def v1_advantage_hook(
             out_metrics["partial_groups"] = float(partial_groups)
             out_metrics["advantage_mode_gvpo_taca"] = 1.0 if taca_invoked else 0.0
             out_metrics["advantage_mode_group_centered"] = 0.0 if taca_invoked else 1.0
+            # P0-6 common exit across gvpo_taca and group_centered: a strict-zero
+            # advantage batch is signalled by adv.abs().sum() == 0 so the trainer
+            # can skip only _update_actor while keeping on_step_end intact.
+            out_metrics["is_strict_zero_batch"] = 1.0 if advantages_abs_sum == 0.0 else 0.0
+            out_metrics["advantages_abs_sum"] = advantages_abs_sum
             for key, value in out_metrics.items():
                 if math.isfinite(float(value)):
                     metrics_out[f"adv/{key}"] = float(value)
@@ -626,7 +645,6 @@ def v1_advantage_hook(
         try:
             from .evidence_collector import append_adv_hook_evidence
 
-            advantages_abs_sum = float(adv.abs().sum().item())
             r_tasks = [float(info["rec"].r_task) for info in row_infos]
             degenerate_all_equal = bool(r_tasks) and len(set(r_tasks)) == 1
             params = {
@@ -637,6 +655,9 @@ def v1_advantage_hook(
                 "b_max": float(b_max),
                 "a_clip": float(a_clip),
                 "include_first_404": bool(include_first_404),
+                "match_protect_alpha": float(match_protect_alpha),
+                "match_protect_min_k": int(match_protect_min_k),
+                "boundary_adv_weight": float(boundary_adv_weight),
                 "gamma": _lookup_config_path(config, "algorithm.gamma", None),
                 "lam": _lookup_config_path(config, "algorithm.lam", None),
                 "norm_adv_by_std_in_grpo": _lookup_config_path(

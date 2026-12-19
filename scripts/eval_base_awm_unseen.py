@@ -83,7 +83,13 @@ from gate5b.stats import (  # noqa: E402
     cluster_ratio_bootstrap,
     paired_cluster_ratio_bootstrap,
 )
-from gate5b.tool_env import truncate_obs_text  # noqa: E402
+from gate5b.tool_env import (  # noqa: E402
+    install_openenv_port_guard,
+    truncate_obs_text,
+)
+
+_SCENARIO_TOOLSET_LOCK = threading.Lock()
+_SCENARIO_TOOLSETS: dict[str, tuple[str, ...]] = {}
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "eval" / "awm_unseen.yaml"
@@ -556,6 +562,7 @@ def _classify_tool_observation(obs, payload, helpers):
 
 def _apply_verify_outcome(rec, verify_info):
     """Apply unified parser result + Option A protocol/budget override to a row."""
+    rec["verifier_reward_type"] = verify_info.get("reward_type")
     rec["reward_type"] = verify_info.get("reward_type")
     rec["reward"] = verify_info.get("reward")
     verify_result = verify_info.get("verify_result")
@@ -583,6 +590,15 @@ def _apply_verify_outcome(rec, verify_info):
     else:
         rec["r_task"] = 1.0 if bool(passed) else 0.0
         rec["is_infra_error"] = False
+    override_reason = (
+        "protocol_error"
+        if rec.get("protocol_errors")
+        else (
+            "budget_truncation"
+            if (rec.get("budget_truncation") or rec.get("budget_truncated"))
+            else None
+        )
+    )
     protocol_override = bool(
         rec.get("protocol_errors")
         or rec.get("budget_truncation")
@@ -591,7 +607,50 @@ def _apply_verify_outcome(rec, verify_info):
     if protocol_override and not rec.get("is_infra_error"):
         rec["r_task"] = 0.0
         rec["is_infra_error"] = False
+        rec["override_reason"] = override_reason
+        rec["reward_type"] = f"override:{override_reason}"
+    else:
+        rec["override_reason"] = None
+    rec["scored_pass"] = bool(
+        (not rec.get("is_infra_error"))
+        and float(rec.get("r_task") or 0.0) > 0.0
+    )
     return rec
+
+
+def _canonical_tool_names(schemas) -> tuple[str, ...]:
+    names: list[str] = []
+    for schema in schemas or []:
+        if not isinstance(schema, dict):
+            continue
+        fn = schema.get("function") if isinstance(schema.get("function"), dict) else {}
+        name = fn.get("name") or schema.get("name") or ""
+        if str(name).strip():
+            names.append(str(name).strip())
+    return tuple(sorted(names))
+
+
+def _validate_env_reset_identity(task, obs, schemas) -> str | None:
+    """Return a mismatch reason for P0-5 TOCTOU validation, else None."""
+    num_tools = int(task.get("num_tools") or 0)
+    if num_tools > 0 and len(schemas) != num_tools:
+        return f"num_tools_mismatch: declared={num_tools} exposed={len(schemas)}"
+    expected_task = str(task.get("task") or "").strip()
+    obs_task = str(getattr(obs, "task", "") or "").strip()
+    if expected_task and obs_task and expected_task != obs_task:
+        return "obs_task_mismatch"
+    scenario = str(task.get("scenario") or "")
+    tool_names = _canonical_tool_names(schemas)
+    with _SCENARIO_TOOLSET_LOCK:
+        expected_toolset = _SCENARIO_TOOLSETS.get(scenario)
+        if expected_toolset is None:
+            _SCENARIO_TOOLSETS[scenario] = tool_names
+        elif expected_toolset != tool_names:
+            return (
+                f"scenario_toolset_mismatch: scenario={scenario} "
+                f"expected={expected_toolset} got={tool_names}"
+            )
+    return None
 
 
 def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_path):
@@ -622,9 +681,14 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
         "max_turns_reached": False,
         "final_answer": "",
         "reward_type": None,
+        "verifier_reward_type": None,
+        "override_reason": None,
+        "scored_pass": False,
         "reward": None,
         "r_task": 0.0,
         "is_infra_error": False,
+        "schema_sig": str(task.get("schema_sig") or ""),
+        "port_toctou_retries": 0,
         "error": None,
         "infra_reasons": [],
         "init_prompt_tokens": 0,
@@ -637,14 +701,31 @@ def run_trajectory(task, seed_id, args, loader, tok, client, append_lock, out_pa
     }
     env = AWMEnvironment(data_loader=loader)
     try:
-        obs = env.reset(scenario=task["scenario"], task_idx=task["task_idx"])
-        if getattr(obs, "error", None):
-            rec["error"] = f"reset_error: {obs.error}"
-            rec["is_infra_error"] = True
-            return rec
-        tools = env.step(ListToolsAction()).tools
-        schemas = make_openai_tool_schema(tools)
-        rec["num_tools_exposed"] = len(schemas)
+        obs = None
+        schemas = None
+        while True:
+            obs = env.reset(scenario=task["scenario"], task_idx=task["task_idx"])
+            if getattr(obs, "error", None):
+                rec["error"] = f"reset_error: {obs.error}"
+                rec["is_infra_error"] = True
+                return rec
+            tools = env.step(ListToolsAction()).tools
+            schemas = make_openai_tool_schema(tools)
+            rec["num_tools_exposed"] = len(schemas)
+            mismatch_reason = _validate_env_reset_identity(task, obs, schemas)
+            if mismatch_reason is None:
+                break
+            if int(rec.get("port_toctou_retries", 0)) >= 2:
+                rec["error"] = f"port_toctou_mismatch:{mismatch_reason}"
+                rec["is_infra_error"] = True
+                rec["r_task"] = 0.0
+                return rec
+            rec["port_toctou_retries"] = int(rec.get("port_toctou_retries", 0)) + 1
+            try:
+                env.close()
+            except Exception:  # noqa: BLE001
+                pass
+            env = AWMEnvironment(data_loader=loader)
 
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -1143,6 +1224,11 @@ def main():
     sys.path.insert(0, os.path.join(args.openenv_dir, "src"))
     sys.path.insert(0, os.path.join(args.openenv_dir, "envs"))
 
+    try:
+        openenv_port_guard_installed = bool(install_openenv_port_guard())
+    except Exception:  # noqa: BLE001
+        openenv_port_guard_installed = False
+
     from transformers import AutoTokenizer
     from agent_world_model_env.server.data_loader import AWMDataLoader
 
@@ -1164,6 +1250,8 @@ def main():
                 "scenario": r["scenario"],
                 "task_idx": int(r["task_idx"]),
                 "num_tools": int(r.get("num_tools") or 0),
+                "task": r.get("task") or "",
+                "schema_sig": r.get("schema_sig") or "",
             }
             for i, r in enumerate(rows)
         ]
@@ -1230,6 +1318,7 @@ def main():
         "response_budget_scope": "shared_assistant_plus_observation",
         "max_context": args.max_context,
         "max_model_len_external_contract": MAX_MODEL_LEN_EXTERNAL_NOTE,
+        "openenv_port_guard_installed": bool(openenv_port_guard_installed),
         "concurrency": args.concurrency,
         "server": args.server,
         "openenv_dir": args.openenv_dir,
@@ -1329,6 +1418,16 @@ def main():
         1 for r in results if r.get("budget_truncation_reason") == "observation_over_budget"
     )
     max_turns_reached_count = sum(1 for r in results if r.get("max_turns_reached"))
+    max_turns_empty_final_pass_count = sum(
+        1
+        for r in results
+        if r.get("max_turns_reached")
+        and not str(r.get("final_answer") or "").strip()
+        and bool(r.get("scored_pass"))
+    )
+    port_toctou_retries_total = sum(
+        int(r.get("port_toctou_retries", 0) or 0) for r in results
+    )
 
     def _dist_stats(vals):
         if not vals:
@@ -1357,6 +1456,8 @@ def main():
         "token_budget_truncated_rate": round(budget_truncation_count / max(total_rows, 1), 6),
         "max_turns_reached_count": max_turns_reached_count,
         "max_turns_reached_rate": round(max_turns_reached_count / max(total_rows, 1), 6),
+        "max_turns_empty_final_pass_count": max_turns_empty_final_pass_count,
+        "port_toctou_retries_total": port_toctou_retries_total,
         "protocol_error_count": protocol_error_count,
         "protocol_error_rate": round(protocol_error_count / max(total_rows, 1), 6),
     }
@@ -1466,6 +1567,8 @@ def main():
         "infra_rate": n_infra / max(total_rows, 1),
         "protocol_error_count": protocol_error_count,
         "budget_truncation_count": budget_truncation_count,
+        "max_turns_empty_final_pass_count": max_turns_empty_final_pass_count,
+        "port_toctou_retries_total": port_toctou_retries_total,
         "response_budget_includes_obs": True,
         "response_budget_scope": "shared_assistant_plus_observation",
         "truncation_breakdown": truncation_breakdown,

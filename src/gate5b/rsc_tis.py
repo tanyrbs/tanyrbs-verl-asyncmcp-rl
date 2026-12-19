@@ -720,6 +720,7 @@ def _emit_actor_metrics(
     step_wall_sec: float,
     fallback: bool = False,
     extra: dict[str, Any] | None = None,
+    masked_support_scalars: dict[str, float] | None = None,
 ) -> None:
     try:
         from .evidence_collector import append_actor_metrics_evidence
@@ -732,6 +733,15 @@ def _emit_actor_metrics(
         if model_output.get("sc_sampler_head_mass") is None and model_output.get("sc_sampler_tail_mass") is not None:
             q_mass = 1.0 - _tensor_scalar_mean(model_output.get("sc_sampler_tail_mass"), 0.0)
         sc_train_head_mass = _tensor_scalar_mean(model_output.get("sc_train_head_mass"), None)
+        if masked_support_scalars:
+            if masked_support_scalars.get("sc_support_aligned") is not None:
+                sc_aligned = float(masked_support_scalars["sc_support_aligned"])
+            if masked_support_scalars.get("sc_support_unknown") is not None:
+                sc_unknown = float(masked_support_scalars["sc_support_unknown"])
+            if masked_support_scalars.get("sc_sampler_head_mass") is not None:
+                q_mass = float(masked_support_scalars["sc_sampler_head_mass"])
+            if masked_support_scalars.get("sc_train_head_mass") is not None:
+                sc_train_head_mass = float(masked_support_scalars["sc_train_head_mass"])
         record: dict[str, Any] = {
             "sc_support_aligned": float(sc_aligned),
             "sc_support_unknown": float(sc_unknown),
@@ -988,12 +998,17 @@ def mount_support_guarded_kl(
     aligned = no_padding_2_padding(m_out["sc_support_aligned"], data).float()
     unknown = no_padding_2_padding(m_out["sc_support_unknown"], data).float()
     sampler_mass = no_padding_2_padding(m_out["sc_sampler_head_mass"], data).float()
+    raw_train_head_mass = m_out.get("sc_train_head_mass")
+    train_head_mass = None
+    if raw_train_head_mass is not None:
+        train_head_mass = no_padding_2_padding(raw_train_head_mass, data).float()
     for key, arr in (
         ("sc_support_aligned", aligned),
         ("sc_support_unknown", unknown),
         ("sc_sampler_head_mass", sampler_mass),
+        ("sc_train_head_mass", train_head_mass),
     ):
-        if arr.shape != response_mask.shape:
+        if arr is not None and arr.shape != response_mask.shape:
             raise ValueError(
                 f"gate5b fail-closed: {key} shape {tuple(arr.shape)} != response_mask "
                 f"{tuple(response_mask.shape)}"
@@ -1017,6 +1032,60 @@ def mount_support_guarded_kl(
             )
         if not bool(torch.isfinite(log_support[response_mask]).all().item()):
             raise ValueError("gate5b fail-closed: sc_log_support_mass must be finite on valid response tokens")
+
+    # P0-3: response-masked support scalars (all 3 loss modes) with empty-mask guard.
+    resp_tokens = int(response_mask.sum().item())
+    masked_support_scalars: dict[str, float]
+    if resp_tokens > 0 and bool(response_mask.any().item()):
+        masked_support_scalars = {
+            "sc_support_aligned": float(aligned[response_mask].float().mean().item()),
+            "sc_support_unknown": float(unknown[response_mask].float().mean().item()),
+            "sc_sampler_head_mass": float(sampler_mass[response_mask].float().mean().item()),
+        }
+        if train_head_mass is not None:
+            masked_support_scalars["sc_train_head_mass"] = float(
+                train_head_mass[response_mask].float().mean().item()
+            )
+    else:
+        masked_support_scalars = {
+            "sc_support_aligned": 1.0,
+            "sc_support_unknown": 0.0,
+            "sc_sampler_head_mass": 1.0,
+        }
+        if train_head_mass is not None:
+            if train_head_mass.numel() > 0 and bool(torch.isfinite(train_head_mass).all().item()):
+                masked_support_scalars["sc_train_head_mass"] = float(
+                    train_head_mass.float().mean().item()
+                )
+            else:
+                masked_support_scalars["sc_train_head_mass"] = 0.0
+
+    global_step_val: int | None = None
+    for _source in (data, config):
+        for _key in ("global_step", "global_steps"):
+            try:
+                _raw_gs = _cfg_get(_source, _key, _MISSING)
+            except Exception:  # noqa: BLE001
+                _raw_gs = _MISSING
+            if _raw_gs is _MISSING or _raw_gs is None:
+                continue
+            try:
+                if hasattr(_raw_gs, "item"):
+                    _raw_gs = _raw_gs.item()
+                global_step_val = int(_raw_gs)
+            except Exception:  # noqa: BLE001
+                global_step_val = None
+                continue
+            break
+        if global_step_val is not None:
+            break
+
+    def _with_actor_extra_ctx(extra_fields: dict[str, Any]) -> dict[str, Any]:
+        out_extra = dict(extra_fields)
+        out_extra["resp_tokens"] = int(resp_tokens)
+        if global_step_val is not None:
+            out_extra["global_step"] = int(global_step_val)
+        return out_extra
 
     _validate_runtime_topk_rows(data, response_mask, no_padding_2_padding)
 
@@ -1052,12 +1121,15 @@ def mount_support_guarded_kl(
             kl_loss_value=zero_kl,
             step_wall_sec=time.perf_counter() - t0,
             fallback=False,
-            extra={
-                "reverse_kl_zero": True,
-                "l_norm": l_norm_val,
-                "native_ppo_clip_loss": True,
-                "loss_type": "ppo_clip",
-            },
+            extra=_with_actor_extra_ctx(
+                {
+                    "reverse_kl_zero": True,
+                    "l_norm": l_norm_val,
+                    "native_ppo_clip_loss": True,
+                    "loss_type": "ppo_clip",
+                }
+            ),
+            masked_support_scalars=masked_support_scalars,
         )
         return pg_loss, metrics
 
@@ -1101,14 +1173,17 @@ def mount_support_guarded_kl(
             kl_loss_value=kl_loss_value,
             step_wall_sec=time.perf_counter() - t0,
             fallback=False,
-            extra={
-                "d_kl_rev_in": d_kl_value,
-                "leak_barrier": leak_value,
-                "rsc_beta": float(beta_val),
-                "rsc_lambda_leak": float(lambda_leak_val),
-                "tis_cap": float(tis_cap_val),
-                "l_norm": l_norm_val,
-            },
+            extra=_with_actor_extra_ctx(
+                {
+                    "d_kl_rev_in": d_kl_value,
+                    "leak_barrier": leak_value,
+                    "rsc_beta": float(beta_val),
+                    "rsc_lambda_leak": float(lambda_leak_val),
+                    "tis_cap": float(tis_cap_val),
+                    "l_norm": l_norm_val,
+                }
+            ),
+            masked_support_scalars=masked_support_scalars,
         )
         return loss, metrics
 
@@ -1161,13 +1236,16 @@ def mount_support_guarded_kl(
         kl_loss_value=kl_loss_value,
         step_wall_sec=time.perf_counter() - t0,
         fallback=False,
-        extra={
-            "d_kl_fwd_in": d_fwd_value,
-            "d_kl_fwd_total": d_fwd_total_value,
-            "leak_barrier": leak_value,
-            "sfc_beta_0": beta_0,
-            "sfc_beta_t": beta_t,
-            "l_norm": l_norm_val,
-        },
+        extra=_with_actor_extra_ctx(
+            {
+                "d_kl_fwd_in": d_fwd_value,
+                "d_kl_fwd_total": d_fwd_total_value,
+                "leak_barrier": leak_value,
+                "sfc_beta_0": beta_0,
+                "sfc_beta_t": beta_t,
+                "l_norm": l_norm_val,
+            }
+        ),
+        masked_support_scalars=masked_support_scalars,
     )
     return loss, metrics

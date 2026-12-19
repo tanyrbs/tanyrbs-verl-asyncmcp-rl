@@ -115,6 +115,58 @@ def _validate_advantage_config(cfg: dict[str, Any]) -> None:
         raise RunnerError(
             f"gate5b fail-closed: gate5b.b_exec_enabled must be bool, got {raw_b_exec_enabled!r}"
         )
+    raw_match_protect_alpha = gate5b_cfg.get("match_protect_alpha", 0.0)
+    if raw_match_protect_alpha is None or isinstance(raw_match_protect_alpha, bool):
+        raise RunnerError(
+            "gate5b fail-closed: gate5b.match_protect_alpha must be a finite float in [0.0, 0.85], "
+            f"got {raw_match_protect_alpha!r}"
+        )
+    try:
+        match_protect_alpha_val = float(raw_match_protect_alpha)
+    except (TypeError, ValueError) as exc:
+        raise RunnerError(
+            "gate5b fail-closed: gate5b.match_protect_alpha must be numeric, "
+            f"got {raw_match_protect_alpha!r}"
+        ) from exc
+    if not math.isfinite(match_protect_alpha_val) or not (0.0 <= match_protect_alpha_val <= 0.85):
+        raise RunnerError(
+            "gate5b fail-closed: gate5b.match_protect_alpha must be finite and in [0.0, 0.85], "
+            f"got {raw_match_protect_alpha!r}"
+        )
+    raw_match_protect_min_k = gate5b_cfg.get("match_protect_min_k", 2)
+    if (
+        isinstance(raw_match_protect_min_k, bool)
+        or not isinstance(raw_match_protect_min_k, int)
+        or raw_match_protect_min_k < 1
+    ):
+        raise RunnerError(
+            "gate5b fail-closed: gate5b.match_protect_min_k must be a positive integer >= 1, "
+            f"got {raw_match_protect_min_k!r}"
+        )
+    raw_boundary_adv_weight = gate5b_cfg.get("boundary_adv_weight", 1.0)
+    if raw_boundary_adv_weight is None or isinstance(raw_boundary_adv_weight, bool):
+        raise RunnerError(
+            "gate5b fail-closed: gate5b.boundary_adv_weight must be a finite float in [0.0, 1.0], "
+            f"got {raw_boundary_adv_weight!r}"
+        )
+    try:
+        boundary_adv_weight_val = float(raw_boundary_adv_weight)
+    except (TypeError, ValueError) as exc:
+        raise RunnerError(
+            "gate5b fail-closed: gate5b.boundary_adv_weight must be numeric, "
+            f"got {raw_boundary_adv_weight!r}"
+        ) from exc
+    if not math.isfinite(boundary_adv_weight_val) or not (0.0 <= boundary_adv_weight_val <= 1.0):
+        raise RunnerError(
+            "gate5b fail-closed: gate5b.boundary_adv_weight must be finite and in [0.0, 1.0], "
+            f"got {raw_boundary_adv_weight!r}"
+        )
+    raw_skip_strict_zero = gate5b_cfg.get("skip_strict_zero_actor_update", True)
+    if not isinstance(raw_skip_strict_zero, bool):
+        raise RunnerError(
+            "gate5b fail-closed: gate5b.skip_strict_zero_actor_update must be bool, "
+            f"got {raw_skip_strict_zero!r}"
+        )
     raw_mtpt = gate5b_cfg.get("max_tokens_per_turn", 512)
     if raw_mtpt is None or isinstance(raw_mtpt, bool):
         raise RunnerError(

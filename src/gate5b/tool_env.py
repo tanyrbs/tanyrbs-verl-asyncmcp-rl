@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
+import random
+import socket
 import threading
 import time
 import urllib.request
@@ -15,6 +18,185 @@ _OOB_TIMEOUT = 5.0
 # whose contended _loop ref would retain the key and block weakref.finalize).
 _LOOP_POOLS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, ThreadPoolExecutor]" = weakref.WeakKeyDictionary()
 _LOOP_LOCK = threading.Lock()
+
+# P0-5 lazy OpenEnv ScenarioProcess port guard (bookkeeping lock only; never
+# held across Popen/start/_wait_for_ready, which may block for seconds).
+_PORT_LOCK = threading.Lock()
+_IN_USE_PORTS: set[int] = set()
+_PORT_GUARD_LOCK = threading.Lock()
+_PORT_GUARD_INSTALLED = False
+
+
+def install_openenv_port_guard() -> bool:
+    """Idempotently harden OpenEnv ``ScenarioProcess`` against port TOCTOU races.
+
+    Lazily imports OpenEnv (returns ``False`` when unavailable in this venv).
+    ``_PORT_LOCK`` protects only microsecond port set bookkeeping; child
+    process startup/readiness waits run outside the lock.
+    """
+    global _PORT_GUARD_INSTALLED
+    with _PORT_GUARD_LOCK:
+        if _PORT_GUARD_INSTALLED:
+            return True
+        scenario_cls = None
+        for module_name in (
+            "agent_world_model_env.server.scenario_manager",
+            "openenv.agent_world_model_env.server.scenario_manager",
+            "agent_world_model_env.scenario_manager",
+        ):
+            try:
+                module = importlib.import_module(module_name)
+            except Exception:  # noqa: BLE001
+                continue
+            candidate = getattr(module, "ScenarioProcess", None)
+            if candidate is not None:
+                scenario_cls = candidate
+                break
+        if scenario_cls is None:
+            return False
+        if getattr(scenario_cls, "_gate5b_port_guard_installed", False):
+            _PORT_GUARD_INSTALLED = True
+            return True
+
+        orig_get_random_port = getattr(scenario_cls, "_get_random_port", None)
+        orig_start = getattr(scenario_cls, "start", None)
+        orig_stop = getattr(scenario_cls, "stop", None)
+        orig_wait_for_ready = getattr(scenario_cls, "_wait_for_ready", None)
+
+        def _pick_free_port() -> int:
+            for attempt in range(64):
+                sock = None
+                try:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    bind_port = 0 if attempt < 32 else random.randint(20000, 60999)
+                    sock.bind(("127.0.0.1", bind_port))
+                    port = int(sock.getsockname()[1])
+                except OSError:
+                    port = 0
+                finally:
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                if port <= 0:
+                    continue
+                with _PORT_LOCK:
+                    if port in _IN_USE_PORTS:
+                        continue
+                    _IN_USE_PORTS.add(port)
+                return port
+            raise RuntimeError(
+                "gate5b OpenEnv port guard: failed to allocate a unique free port after 64 tries"
+            )
+
+        def _release_instance_port(instance: Any) -> None:
+            ports: set[int] = set()
+            for attr in ("_gate5b_claimed_port", "port", "_port"):
+                try:
+                    raw = getattr(instance, attr, None)
+                except Exception:  # noqa: BLE001
+                    raw = None
+                if raw is None or isinstance(raw, bool):
+                    continue
+                try:
+                    ports.add(int(raw))
+                except (TypeError, ValueError):
+                    pass
+            if ports:
+                with _PORT_LOCK:
+                    for port in ports:
+                        _IN_USE_PORTS.discard(port)
+            try:
+                instance._gate5b_claimed_port = None
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _guarded_get_random_port(self: Any, *args: Any, **kwargs: Any) -> int:
+            port = _pick_free_port()
+            try:
+                self._gate5b_claimed_port = port
+            except Exception:  # noqa: BLE001
+                pass
+            return port
+
+        def _guarded_start(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                result = orig_start(self, *args, **kwargs)
+            except BaseException:
+                _release_instance_port(self)
+                raise
+            try:
+                proc = getattr(self, "process", None)
+                if proc is not None and hasattr(proc, "poll") and proc.poll() is not None:
+                    _release_instance_port(self)
+            except Exception:  # noqa: BLE001
+                pass
+            return result
+
+        def _guarded_stop(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return orig_stop(self, *args, **kwargs)
+            finally:
+                _release_instance_port(self)
+
+        def _guarded_wait_for_ready(self: Any, *args: Any, **kwargs: Any) -> Any:
+            def _process_exit_code() -> int | None:
+                try:
+                    proc = getattr(self, "process", None)
+                except Exception:  # noqa: BLE001
+                    return None
+                if proc is None:
+                    return None
+                try:
+                    return proc.poll()
+                except Exception:  # noqa: BLE001
+                    return None
+
+            exit_code = _process_exit_code()
+            if exit_code is not None:
+                raise RuntimeError(
+                    "gate5b OpenEnv port guard: scenario process exited before readiness "
+                    f"(returncode={exit_code}); likely port TOCTOU/EADDRINUSE"
+                )
+            if orig_wait_for_ready is None:
+                return None
+            result_box: dict[str, Any] = {}
+            done = threading.Event()
+
+            def _run_original() -> None:
+                try:
+                    result_box["value"] = orig_wait_for_ready(self, *args, **kwargs)
+                except BaseException as exc:  # noqa: BLE001
+                    result_box["error"] = exc
+                finally:
+                    done.set()
+
+            waiter = threading.Thread(
+                target=_run_original, name="gate5b-openenv-wait-ready", daemon=True
+            )
+            waiter.start()
+            while not done.wait(0.05):
+                exit_code = _process_exit_code()
+                if exit_code is not None:
+                    raise RuntimeError(
+                        "gate5b OpenEnv port guard: scenario process exited during readiness "
+                        f"wait (returncode={exit_code}); likely port TOCTOU/EADDRINUSE"
+                    )
+            if "error" in result_box:
+                raise result_box["error"]
+            return result_box.get("value")
+
+        scenario_cls._get_random_port = _guarded_get_random_port
+        if orig_start is not None:
+            scenario_cls.start = _guarded_start
+        if orig_stop is not None:
+            scenario_cls.stop = _guarded_stop
+        if orig_wait_for_ready is not None:
+            scenario_cls._wait_for_ready = _guarded_wait_for_ready
+        scenario_cls._gate5b_port_guard_installed = True
+        _PORT_GUARD_INSTALLED = True
+        return True
 
 
 def truncate_obs_text(text: str, max_chars: int = 1200) -> str:

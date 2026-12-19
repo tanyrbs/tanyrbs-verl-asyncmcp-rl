@@ -60,9 +60,16 @@ from gate5b.reward import (  # noqa: E402
     classify_verify_dump,
     parse_verify_outcome,
 )
-from gate5b.tool_env import truncate_obs_text  # noqa: E402
+from gate5b.tool_env import (  # noqa: E402
+    install_openenv_port_guard,
+    truncate_obs_text,
+)
 
 _RESET_LOCK = threading.RLock()
+
+
+class _PortToctouMismatch(RuntimeError):
+    """Raised when a reset observation does not match the requested scenario/task."""
 
 
 def _db_hash_or_none(path: Path | None) -> str | None:
@@ -84,7 +91,7 @@ def _dump(obj: Any) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             pass
     out: dict[str, Any] = {}
-    for attr in ("result", "error", "reward_type", "reward", "tools", "verify_result", "success", "http_status"):
+    for attr in ("result", "error", "task", "reward_type", "reward", "tools", "verify_result", "success", "http_status"):
         if hasattr(obj, attr):
             out[attr] = getattr(obj, attr)
     if not out:
@@ -388,6 +395,12 @@ class AWMServerState:
         for extra in (openenv_dir / "envs", openenv_dir / "src", openenv_dir):
             if extra.is_dir() and str(extra) not in sys.path:
                 sys.path.insert(0, str(extra))
+        try:
+            self.port_guard_installed = bool(install_openenv_port_guard())
+        except Exception:  # noqa: BLE001
+            self.port_guard_installed = False
+        self._scenario_toolsets_lock = threading.Lock()
+        self._scenario_toolsets: dict[str, tuple[str, ...]] = {}
         from agent_world_model_env.server.awm_environment import AWMEnvironment  # type: ignore
         from agent_world_model_env.server.data_loader import AWMDataLoader  # type: ignore
 
@@ -545,10 +558,53 @@ class AWMServerState:
         with self.lock:
             self.pending_resets += 1
         try:
-            return self._reset_impl(payload, scenario, task_idx)
+            toctou_retries = 0
+            while True:
+                status, body = self._reset_impl(payload, scenario, task_idx)
+                if (
+                    status == 503
+                    and body.get("failure_reason") == "port_toctou_mismatch"
+                    and toctou_retries < 2
+                ):
+                    toctou_retries += 1
+                    continue
+                if toctou_retries:
+                    body = dict(body)
+                    body["port_toctou_retries"] = toctou_retries
+                return status, body
         finally:
             with self.lock:
                 self.pending_resets = max(0, self.pending_resets - 1)
+
+    def _validate_reset_identity(
+        self,
+        scenario: str,
+        task_text: str,
+        expected_task: str,
+        tools: list[dict[str, Any]],
+    ) -> None:
+        expected = str(expected_task or "").strip()
+        observed = str(task_text or "").strip()
+        if expected and observed and expected != observed:
+            raise _PortToctouMismatch("obs_task_mismatch")
+        names: list[str] = []
+        for tool in tools or []:
+            if not isinstance(tool, dict):
+                continue
+            fn = tool.get("function") if isinstance(tool.get("function"), dict) else {}
+            name = str(fn.get("name") or tool.get("name") or "").strip()
+            if name:
+                names.append(name)
+        observed_toolset = tuple(sorted(names))
+        with self._scenario_toolsets_lock:
+            expected_toolset = self._scenario_toolsets.get(scenario)
+            if expected_toolset is None:
+                self._scenario_toolsets[scenario] = observed_toolset
+            elif expected_toolset != observed_toolset:
+                raise _PortToctouMismatch(
+                    f"scenario_toolset_mismatch: scenario={scenario} "
+                    f"expected={expected_toolset} got={observed_toolset}"
+                )
 
     def _reset_impl(
         self, payload: dict[str, Any], scenario: str, task_idx: int
@@ -715,6 +771,10 @@ class AWMServerState:
                 task_text = task_variant
                 boundary_spec["task_variant_applied"] = True
                 boundary_spec["task_variant"] = task_variant
+            expected_task = str(
+                payload.get("task_variant") or payload.get("task") or ""
+            )
+            self._validate_reset_identity(scenario, task_text, expected_task, tools)
             if boundary_mode == "tool_missing":
                 names = [str((t.get("function") or {}).get("name") or "") for t in tools]
                 names = [n for n in names if n]
@@ -810,6 +870,39 @@ class AWMServerState:
                 "boundary_spec": boundary_spec,
                 "blocked_tools": blocked,
                 "sqlite_dir": str(session_dir) if session_dir is not None else None,
+                "error_classifier_version": ERROR_CLASSIFIER_VERSION,
+            }
+        except _PortToctouMismatch as exc:
+            cleanup_targets_toctou: list[Path] = []
+            if explicit_mode:
+                if session_dir is not None:
+                    cleanup_targets_toctou.append(session_dir)
+                if env is not None:
+                    try:
+                        explicit_sdir = _explicit_session_dir(env)
+                        if explicit_sdir is not None:
+                            cleanup_targets_toctou.append(explicit_sdir)
+                        explicit_db = _explicit_db_path(env)
+                        if explicit_db is not None:
+                            cleanup_targets_toctou.append(explicit_db.parent)
+                    except Exception:  # noqa: BLE001
+                        pass
+            elif session_dir is not None:
+                cleanup_targets_toctou.append(session_dir)
+            if env is not None:
+                try:
+                    env.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            for target in cleanup_targets_toctou:
+                try:
+                    self._safe_remove_dir(target)
+                except Exception:  # noqa: BLE001
+                    pass
+            return 503, {
+                "error": f"official AWM reset TOCTOU mismatch: {exc}",
+                "failure_reason": "port_toctou_mismatch",
+                "is_infra_5xx": True,
                 "error_classifier_version": ERROR_CLASSIFIER_VERSION,
             }
         except Exception as exc:  # noqa: BLE001
@@ -1442,6 +1535,7 @@ class AWMServerState:
                 "reaped_sessions": reaped_sessions,
                 "session_ttl_sec": session_ttl_sec,
                 "reset_modes": reset_modes,
+                "port_guard_installed": bool(getattr(self, "port_guard_installed", False)),
                 "endpoints": [
                     "/reset",
                     "/list_tools",
