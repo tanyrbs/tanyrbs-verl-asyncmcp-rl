@@ -527,6 +527,7 @@ def compute_gvpo_taca_advantages(
     dedup_by_uid_traj: bool = True,
     match_protect_alpha: float = 0.0,
     match_protect_min_k: int = 2,
+    match_protect_redistrib_cap: float = 0.0,
     boundary_adv_weight: float = 1.0,
 ) -> tuple[list[TrajectoryRecord], list[torch.Tensor], dict[str, float]]:
     """Compute token-level advantages per the locked GVPO-TACA contract.
@@ -560,12 +561,18 @@ def compute_gvpo_taca_advantages(
     Returns ``(kept_trajs, adv_tensors, metrics)``.
     """
     torch = _require_torch()
+    if isinstance(match_protect_redistrib_cap, bool):
+        raise ValueError(
+            "invalid GVPO-TACA parameter: "
+            f"match_protect_redistrib_cap={match_protect_redistrib_cap}"
+        )
     for _name, _val in (
         ("b_exec", b_exec),
         ("c_hard", c_hard),
         ("b_max", b_max),
         ("a_clip", a_clip),
         ("match_protect_alpha", match_protect_alpha),
+        ("match_protect_redistrib_cap", match_protect_redistrib_cap),
         ("boundary_adv_weight", boundary_adv_weight),
     ):
         if not math.isfinite(float(_val)):
@@ -576,11 +583,13 @@ def compute_gvpo_taca_advantages(
         or b_max < 0
         or a_clip <= 0
         or not (0.0 <= float(match_protect_alpha) <= 0.85)
+        or not (0.0 <= float(match_protect_redistrib_cap) <= 2.0)
         or not (0.0 <= float(boundary_adv_weight) <= 1.0)
     ):
         raise ValueError(
             f"invalid GVPO-TACA parameters: b_exec={b_exec}, c_hard={c_hard}, b_max={b_max}, "
             f"a_clip={a_clip}, match_protect_alpha={match_protect_alpha}, "
+            f"match_protect_redistrib_cap={match_protect_redistrib_cap}, "
             f"boundary_adv_weight={boundary_adv_weight}"
         )
     if (
@@ -652,6 +661,8 @@ def compute_gvpo_taca_advantages(
     match_protect_applied_turns = 0
     match_protect_prot_toks = 0
     match_protect_mass_saved = 0.0
+    match_protect_mass_redistributed = 0.0
+    match_protect_mass_cap_limited = 0.0
 
     for pid, grp in by_prompt.items():
         modes = {tr.boundary_mode for tr in grp}
@@ -753,8 +764,9 @@ def compute_gvpo_taca_advantages(
                 elif cls == "hard":
                     hard_turn_count += 1
                     hard_turn_toks += span_tok_count
-                    bad_tok_m |= span_m
-                    raw_adv[span_m] = min(0.0, a_term) - c_hard
+                    if float(c_hard) > 0.0:
+                        bad_tok_m |= span_m
+                        raw_adv[span_m] = min(0.0, a_term) - c_hard
                 else:
                     good_turn_count += 1
 
@@ -775,27 +787,63 @@ def compute_gvpo_taca_advantages(
                         best_len = common_len
                 if best_len > 0:
                     ordered_turns = sorted(tr.turns, key=lambda s: int(s.turn_idx))
-                    scaled_term = (1.0 - float(match_protect_alpha)) * float(a_term)
-                    protected_toks_this = 0
+                    protected_m = torch.zeros(length, dtype=torch.bool)
                     for j in range(best_len):
                         sp = ordered_turns[j]
                         s, e = max(0, sp.start_tok), min(length, sp.end_tok)
-                        span_m = torch.zeros(length, dtype=torch.bool)
                         if e > s:
+                            span_m = torch.zeros(length, dtype=torch.bool)
                             span_m[s:e] = True
-                        span_m &= resp_m
-                        raw_adv[span_m] = scaled_term
-                        span_tok_count = int(span_m.sum().item())
-                        protected_toks_this += span_tok_count
-                        match_protect_applied_turns += 1
+                            span_m &= resp_m
+                            protected_m |= span_m
+                    protected_toks_this = int(protected_m.sum().item())
                     if protected_toks_this > 0:
-                        group_match_protected = True
-                        match_protect_prot_toks += protected_toks_this
-                        match_protect_mass_saved += (
-                            float(match_protect_alpha)
-                            * abs(float(a_term))
-                            * float(protected_toks_this)
+                        desired_save = (
+                            float(match_protect_alpha) * abs(float(a_term)) * float(protected_toks_this)
                         )
+                        if float(match_protect_redistrib_cap) <= 0.0:
+                            raw_adv[protected_m] = (1.0 - float(match_protect_alpha)) * float(a_term)
+                            group_match_protected = True
+                            match_protect_applied_turns += best_len
+                            match_protect_prot_toks += protected_toks_this
+                            match_protect_mass_saved += desired_save
+                        else:
+                            unprot_m = resp_m & (~protected_m)
+                            fault_m = torch.zeros(length, dtype=torch.bool)
+                            for j in range(best_len, len(ordered_turns)):
+                                sp = ordered_turns[j]
+                                cls_j = t_cls.get(sp.turn_idx, "good")
+                                if j == best_len or bool(sp.is_tool_turn) or cls_j != "good":
+                                    s, e = max(0, sp.start_tok), min(length, sp.end_tok)
+                                    if e > s:
+                                        fault_m[s:e] = True
+                            fault_m &= unprot_m
+                            if not bool(fault_m.any().item()):
+                                fault_m = unprot_m
+                            per_tok_cap = (
+                                float(match_protect_alpha)
+                                * float(match_protect_redistrib_cap)
+                                * abs(float(a_term))
+                            )
+                            headroom = (raw_adv[fault_m] + float(a_clip)).clamp(min=0.0)
+                            max_drop_vec = headroom.clamp(max=per_tok_cap)
+                            fault_capacity = float(max_drop_vec.sum().item())
+                            if fault_capacity > 1e-12 and desired_save > 1e-12:
+                                xfer_scale = min(1.0, desired_save / fault_capacity)
+                                drop_vec = max_drop_vec * xfer_scale
+                                xfer_mass = float(drop_vec.sum().item())
+                                raw_adv[fault_m] = raw_adv[fault_m] - drop_vec
+                                raw_adv[protected_m] = float(a_term) + (
+                                    xfer_mass / float(protected_toks_this)
+                                )
+                                group_match_protected = True
+                                match_protect_applied_turns += best_len
+                                match_protect_prot_toks += protected_toks_this
+                                match_protect_mass_saved += xfer_mass
+                                match_protect_mass_redistributed += xfer_mass
+                                match_protect_mass_cap_limited += max(0.0, desired_save - xfer_mass)
+                            else:
+                                match_protect_mass_cap_limited += desired_save
 
             good_tool_pre = tool_m & (~bad_tok_m)
             grp_good_tool_raw_sum += float(raw_adv[good_tool_pre].sum().item())
@@ -943,6 +991,8 @@ def compute_gvpo_taca_advantages(
         "match_protect_applied_turns": float(match_protect_applied_turns),
         "match_protect_tok_ratio": float(match_protect_prot_toks / denom_toks),
         "match_protect_mass_saved": float(match_protect_mass_saved),
+        "match_protect_mass_redistributed": float(match_protect_mass_redistributed),
+        "match_protect_mass_cap_limited": float(match_protect_mass_cap_limited),
         "b_exec_enabled": 1.0 if b_exec_enabled else 0.0,
         "b_exec": float(b_exec),
         "c_hard": float(c_hard),
@@ -951,6 +1001,7 @@ def compute_gvpo_taca_advantages(
         "boundary_adv_weight": float(boundary_adv_weight),
         "match_protect_alpha": float(match_protect_alpha),
         "match_protect_min_k": float(match_protect_min_k),
+        "match_protect_redistrib_cap": float(match_protect_redistrib_cap),
     }
     return kept_trajs, kept_advs, metrics
 
@@ -1016,6 +1067,7 @@ def gate5b_adv_est(
                 include_first_404=bool(_cfg("include_first_404", False)),
                 match_protect_alpha=float(_cfg("match_protect_alpha", 0.0)),
                 match_protect_min_k=int(_cfg("match_protect_min_k", 2)),
+                match_protect_redistrib_cap=float(_cfg("match_protect_redistrib_cap", 0.0)),
                 boundary_adv_weight=float(_cfg("boundary_adv_weight", 1.0)),
             )
         elif advantage_mode == "group_centered":

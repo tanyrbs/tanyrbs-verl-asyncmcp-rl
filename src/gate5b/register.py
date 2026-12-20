@@ -500,6 +500,7 @@ def v1_advantage_hook(
         b_max = float(_cfg("b_max", 0.0))
         a_clip = float(_cfg("a_clip", 2.5))
         match_protect_alpha = float(_cfg("match_protect_alpha", 0.0))
+        match_protect_redistrib_cap = float(_cfg("match_protect_redistrib_cap", 0.0))
         raw_match_protect_min_k = _cfg("match_protect_min_k", 2)
         match_protect_min_k = (
             2
@@ -551,6 +552,7 @@ def v1_advantage_hook(
                     dedup_by_uid_traj=True,
                     match_protect_alpha=match_protect_alpha,
                     match_protect_min_k=match_protect_min_k,
+                    match_protect_redistrib_cap=match_protect_redistrib_cap,
                     boundary_adv_weight=boundary_adv_weight,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -657,6 +659,7 @@ def v1_advantage_hook(
                 "include_first_404": bool(include_first_404),
                 "match_protect_alpha": float(match_protect_alpha),
                 "match_protect_min_k": int(match_protect_min_k),
+                "match_protect_redistrib_cap": float(match_protect_redistrib_cap),
                 "boundary_adv_weight": float(boundary_adv_weight),
                 "gamma": _lookup_config_path(config, "algorithm.gamma", None),
                 "lam": _lookup_config_path(config, "algorithm.lam", None),

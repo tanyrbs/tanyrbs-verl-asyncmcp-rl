@@ -1,6 +1,6 @@
 # 核心目标与约束
 
-> 更新日期：2026-12-19（Phase 3 Round 2 TACA-v2 最小代码改造本地落地并通过 8 项 L1，尚未产生新 GPU 结果）。本文件明确区分**硬底线（不可违反）**与**默认路线（可按实测灵活调整）**；不再对实验顺序、单卡/多卡策略或可选工程项设死锁。当前进度与执行步骤见 [HANDOFF.md](HANDOFF.md)，配置细节见 [DESIGN_v2.md](DESIGN_v2.md)。
+> 更新日期：2026-12-20（Phase 3 Round 3：Wave 1B 完成并终审，Carbon 红队 `CONDITIONAL GO`，`Arm-P1-Fixed` 5 文件实现 + L1 9/9 + 真实 4B 离线重放已提交；尚无 P1 GPU 结果，4×4090 仍待实机）。本文件明确区分**硬底线（不可违反）**与**默认路线（可按实测灵活调整）**；不再对实验顺序、单卡/多卡策略或可选工程项设死锁。当前进度与执行步骤见 [HANDOFF.md](HANDOFF.md)，配置细节见 [DESIGN_v2.md](DESIGN_v2.md)。
 
 ## 目标
 多轮有状态 MCP 工具智能体 RL：以 `Qwen3-4B-Instruct-2507` + 内置 `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4`（v1 + Ray + TransferQueue）+ `OpenEnv@be4c71432b20570e2748c1c940ab942850a5ee60`（AWM-1K）为当前基线。参考主实验预算为 `4×RTX 4090`、`≤140 GPU-h`；Colab（如 `1×L4` / `A100`）用于 Step 0 探针、1-step 闭环与早期小规模验证。核心技术亮点为**轮级信用分配（GVPO-TACA 主控）**与**真异步多轮训练及支持集对齐的 TIS/RSC**。

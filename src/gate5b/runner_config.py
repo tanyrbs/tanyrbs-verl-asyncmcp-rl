@@ -143,6 +143,28 @@ def _validate_advantage_config(cfg: dict[str, Any]) -> None:
             "gate5b fail-closed: gate5b.match_protect_min_k must be a positive integer >= 1, "
             f"got {raw_match_protect_min_k!r}"
         )
+    raw_match_protect_redistrib_cap = gate5b_cfg.get("match_protect_redistrib_cap", 0.0)
+    if raw_match_protect_redistrib_cap is None or isinstance(
+        raw_match_protect_redistrib_cap, bool
+    ):
+        raise RunnerError(
+            "gate5b fail-closed: gate5b.match_protect_redistrib_cap must be a finite float in "
+            f"[0.0, 2.0], got {raw_match_protect_redistrib_cap!r}"
+        )
+    try:
+        match_protect_redistrib_cap_val = float(raw_match_protect_redistrib_cap)
+    except (TypeError, ValueError) as exc:
+        raise RunnerError(
+            "gate5b fail-closed: gate5b.match_protect_redistrib_cap must be numeric, "
+            f"got {raw_match_protect_redistrib_cap!r}"
+        ) from exc
+    if not math.isfinite(match_protect_redistrib_cap_val) or not (
+        0.0 <= match_protect_redistrib_cap_val <= 2.0
+    ):
+        raise RunnerError(
+            "gate5b fail-closed: gate5b.match_protect_redistrib_cap must be finite and in "
+            f"[0.0, 2.0], got {raw_match_protect_redistrib_cap!r}"
+        )
     raw_boundary_adv_weight = gate5b_cfg.get("boundary_adv_weight", 1.0)
     if raw_boundary_adv_weight is None or isinstance(raw_boundary_adv_weight, bool):
         raise RunnerError(

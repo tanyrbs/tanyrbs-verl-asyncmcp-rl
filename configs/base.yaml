@@ -193,6 +193,10 @@ gate5b:
   # (ablation-clean default 0.0; override 0.50 for TACA-v2 S1/S2).
   match_protect_alpha: 0.0
   match_protect_min_k: 2
+  # Zero-sum causal-fault prefix redistribution cap r_max onto fault turns of
+  # the same failed trajectory (0.0 = unilateral S1/S2; >0.0 = post-clip exact
+  # zero-sum, e.g. 1.5 for Arm-P1-Fixed).
+  match_protect_redistrib_cap: 0.0
   # TACA-v2 A3c: Track B terminal advantage scaling only (keep -c_hard intact;
   # override 0.50 for TACA-v2 S2).
   boundary_adv_weight: 1.0
