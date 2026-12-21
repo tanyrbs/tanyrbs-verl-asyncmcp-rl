@@ -795,7 +795,12 @@ def _compute_taca_v3_group(
         classify_turns(tr, include_first_404_as_exec_bad=include_first_404) for tr in grp
     ]
     grp_feats = [_extract_taca_v3_turn_features(tr, labels) for tr, labels in zip(grp, labels_list)]
-    any_pass_mutated = any(bool(tr.ever_mutated_db) for tr in grp if tr.r_task > 0.0)
+    any_pass_mutated = any(
+        bool(ft["mutated"])
+        for tr, feats in zip(grp, grp_feats)
+        if tr.r_task > 0.0
+        for ft in feats
+    )
     is_readonly_grp = not any_pass_mutated
 
     state_stats: dict[tuple[Any, ...], list[int]] = {}
@@ -1349,6 +1354,23 @@ def compute_gvpo_taca_advantages(
             "gate5b fail-closed: match_protect_redistrib_cap > 0 cannot be combined with "
             "taca_v3_strength > 0 or zv_fault_budget_ratio > 0"
         )
+    if taca_v3_strength > 0.0 and (
+        float(match_protect_alpha) > 0.0
+        or float(c_hard) > 0.0
+        or bool(b_exec_enabled)
+        or float(b_max) > 0.0
+    ):
+        raise ValueError(
+            "gate5b fail-closed: taca_v3_strength > 0 requires legacy TACA-v1/v2 switches "
+            "disabled: match_protect_alpha=0.0, c_hard=0.0, b_exec_enabled=false, b_max=0.0; "
+            f"got alpha={match_protect_alpha}, c_hard={c_hard}, "
+            f"b_exec_enabled={b_exec_enabled}, b_max={b_max}"
+        )
+    if zv_fault_budget_ratio > 0.0 and (float(c_hard) > 0.0 or bool(b_exec_enabled)):
+        raise ValueError(
+            "gate5b fail-closed: zv_fault_budget_ratio > 0 requires c_hard=0.0 and "
+            f"b_exec_enabled=false; got c_hard={c_hard}, b_exec_enabled={b_exec_enabled}"
+        )
 
     by_prompt: dict[str, list[TrajectoryRecord]] = {}
     num_5xx = 0
@@ -1538,9 +1560,11 @@ def compute_gvpo_taca_advantages(
                 group_adv_mass_sum += float(adv[resp_m].sum().item())
                 a_token_sum += a_term * n_resp
                 terminal_sq_sum += a_term * a_term * n_resp
-                good_tool_tok_count += n_tool
-                good_tool_raw_sum_all += float(adv[tool_m].sum().item())
                 good_tool_m = _good_tool_token_mask(tr, labels, tool_m, feats=feats)
+                n_good_tool = int(good_tool_m.sum().item())
+                good_tool_tok_count += n_good_tool
+                if n_good_tool > 0:
+                    good_tool_raw_sum_all += float(adv[good_tool_m].sum().item())
                 _add_taca_v3_nm_trajectory(
                     nm_acc, tr, a_term, adv, resp_m, tool_m, good_tool_m
                 )

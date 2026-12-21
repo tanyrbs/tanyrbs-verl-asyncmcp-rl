@@ -164,11 +164,13 @@ def _read_evidence_stream(
 
     Resume runs archive pre-resume streams under
     ``_runtime_evidence_superseded/<label>/`` and restart a clean current
-    stream.  Summaries must read both and deduplicate old vs current rows.
+    stream.  For ``actor_metrics.jsonl``, if a later segment contains rows for
+    a ``global_step`` present in an earlier segment, only the latest segment's
+    rows for that step are retained (preventing resume double-counting while
+    preserving earlier non-overlapping steps and legacy rows without
+    ``global_step``).
     """
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    segments: list[dict[str, Any]] = []
+    per_segment: list[tuple[Path, list[dict[str, Any]]]] = []
     any_file = False
     for seg_dir in _evidence_segment_dirs(run_dir):
         path = seg_dir / filename
@@ -176,8 +178,29 @@ def _read_evidence_stream(
         if rows is None:
             continue
         any_file = True
+        per_segment.append((path, rows))
+    if not any_file:
+        return None, []
+
+    latest_seg_for_step: dict[int, int] = {}
+    if filename == "actor_metrics.jsonl":
+        for seg_idx, (_path, rows) in enumerate(per_segment):
+            for row in rows:
+                gs = row.get("global_step")
+                if isinstance(gs, int) and not isinstance(gs, bool):
+                    latest_seg_for_step[gs] = seg_idx
+
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    segments: list[dict[str, Any]] = []
+    for seg_idx, (path, rows) in enumerate(per_segment):
         kept = 0
         for row in rows:
+            if filename == "actor_metrics.jsonl":
+                gs = row.get("global_step")
+                if isinstance(gs, int) and not isinstance(gs, bool):
+                    if latest_seg_for_step.get(gs) != seg_idx:
+                        continue
             key = _dedupe_key(filename, row)
             if key in seen:
                 continue
@@ -189,8 +212,6 @@ def _read_evidence_stream(
         except ValueError:
             rel = str(path)
         segments.append({"path": rel, "rows": len(rows), "kept": kept})
-    if not any_file:
-        return None, segments
     return merged, segments
 
 
@@ -402,16 +423,215 @@ def _summarize_adv_hook(rows: list[dict[str, Any]] | None) -> dict[str, Any] | N
     return out
 
 
+def _is_finite_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def _pool_bucket_rows(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pool microbatch bucket dicts without naively averaging ESS scalars.
+
+    - ``seqs`` and ``resp_tokens`` are summed.
+    - ``ess`` is pooled via Kish ESS ``(sum w)^2 / (n * sum w^2)`` ONLY when
+      raw ``weight_sum`` / ``weight_sq_sum`` are present on TIS-active rows;
+      legacy rows without raw sums report ``ess=None`` and an explicit mode.
+    - ``is_clip_frac`` uses ``sum(is_clip_count)/sum(toks)`` when counts exist,
+      else token-weighted mean over TIS-active rows with non-null ``is_clip_frac``
+      (skipping non-TIS rows).
+    - ``d_kl`` and ``sc_train_head_mass`` use raw sums when present, else
+      token-weighted means over rows with ``resp_tokens > 0``.
+    """
+    seqs = 0
+    resp_tokens = 0
+    rows_seen = len(entries)
+    tis_active_rows = 0
+    non_tis_rows = 0
+
+    w_sum = 0.0
+    w_sq_sum = 0.0
+    w_tokens = 0
+    has_raw_w = False
+    missing_raw_w_tis = False
+
+    clip_count_sum = 0.0
+    clip_tokens_sum = 0
+    clip_weighted_sum = 0.0
+    clip_weighted_tokens = 0
+
+    dkl_sum = 0.0
+    dkl_tokens = 0
+    thm_sum = 0.0
+    thm_tokens = 0
+
+    for ent in entries:
+        s = ent.get("seqs")
+        if isinstance(s, int) and not isinstance(s, bool):
+            seqs += s
+        elif _is_finite_num(s):
+            seqs += int(round(float(s)))
+
+        nt = ent.get("resp_tokens")
+        if isinstance(nt, int) and not isinstance(nt, bool):
+            ntok = nt
+        elif _is_finite_num(nt):
+            ntok = int(round(float(nt)))
+        else:
+            ntok = 0
+        if ntok > 0:
+            resp_tokens += ntok
+
+        tis_flag = ent.get("tis_active")
+        # Backward compat: legacy rows lack tis_active; treat non-null numeric is_clip_frac as legacy TIS only for clip/dkl.
+        is_explicit_non_tis = tis_flag is False
+        is_explicit_tis = tis_flag is True
+        if is_explicit_non_tis:
+            non_tis_rows += 1
+        elif is_explicit_tis:
+            tis_active_rows += 1
+
+        if not is_explicit_non_tis:
+            ws = ent.get("weight_sum")
+            wqs = ent.get("weight_sq_sum")
+            if _is_finite_num(ws) and _is_finite_num(wqs):
+                if ntok > 0:
+                    w_sum += float(ws)
+                    w_sq_sum += float(wqs)
+                    w_tokens += ntok
+                    has_raw_w = True
+            elif ntok > 0:
+                missing_raw_w_tis = True
+
+            cc = ent.get("is_clip_count")
+            cf = ent.get("is_clip_frac")
+            if ntok > 0:
+                if _is_finite_num(cc):
+                    clip_count_sum += float(cc)
+                    clip_tokens_sum += ntok
+                elif _is_finite_num(cf):
+                    clip_weighted_sum += float(cf) * float(ntok)
+                    clip_weighted_tokens += ntok
+
+        ds = ent.get("d_kl_sum")
+        dt = ent.get("d_kl_tokens")
+        if _is_finite_num(ds) and isinstance(dt, int) and not isinstance(dt, bool) and dt > 0:
+            dkl_sum += float(ds)
+            dkl_tokens += dt
+        elif ntok > 0 and _is_finite_num(ent.get("d_kl")):
+            dkl_sum += float(ent["d_kl"]) * float(ntok)
+            dkl_tokens += ntok
+
+        hs = ent.get("sc_train_head_mass_sum")
+        ht = ent.get("sc_train_head_mass_tokens")
+        if _is_finite_num(hs) and isinstance(ht, int) and not isinstance(ht, bool) and ht > 0:
+            thm_sum += float(hs)
+            thm_tokens += ht
+        elif ntok > 0 and _is_finite_num(ent.get("sc_train_head_mass")):
+            thm_sum += float(ent["sc_train_head_mass"]) * float(ntok)
+            thm_tokens += ntok
+
+    if non_tis_rows > 0 and tis_active_rows == 0 and not has_raw_w and clip_tokens_sum == 0 and clip_weighted_tokens == 0:
+        ess: float | None = None
+        ess_agg_mode = "not_tis_mode"
+    elif has_raw_w and not missing_raw_w_tis and w_tokens > 0 and w_sum > 0.0 and w_sq_sum > 0.0:
+        ess = (w_sum * w_sum) / (float(w_tokens) * w_sq_sum)
+        ess_agg_mode = "kish_pooled"
+    elif has_raw_w and missing_raw_w_tis:
+        ess = None
+        ess_agg_mode = "unavailable_mixed_legacy_rows"
+    elif missing_raw_w_tis:
+        ess = None
+        ess_agg_mode = "unavailable_missing_raw_sums"
+    elif resp_tokens == 0:
+        ess = None if (non_tis_rows > 0 and tis_active_rows == 0) else 0.0
+        ess_agg_mode = "not_tis_mode" if (non_tis_rows > 0 and tis_active_rows == 0) else "empty"
+    else:
+        ess = 0.0
+        ess_agg_mode = "kish_pooled"
+
+    if clip_tokens_sum > 0 and clip_weighted_tokens == 0:
+        is_clip_frac: float | None = clip_count_sum / float(clip_tokens_sum)
+        is_clip_tokens = clip_tokens_sum
+    elif clip_tokens_sum + clip_weighted_tokens > 0:
+        is_clip_frac = (clip_count_sum + clip_weighted_sum) / float(
+            clip_tokens_sum + clip_weighted_tokens
+        )
+        is_clip_tokens = clip_tokens_sum + clip_weighted_tokens
+    else:
+        is_clip_frac = None
+        is_clip_tokens = 0
+
+    return {
+        "seqs": seqs,
+        "resp_tokens": resp_tokens,
+        "ess": ess,
+        "ess_agg_mode": ess_agg_mode,
+        "is_clip_frac": is_clip_frac,
+        "is_clip_tokens": is_clip_tokens,
+        "d_kl": (dkl_sum / float(dkl_tokens)) if dkl_tokens > 0 else None,
+        "sc_train_head_mass": (thm_sum / float(thm_tokens)) if thm_tokens > 0 else None,
+        "weight_sum": w_sum if (has_raw_w and not missing_raw_w_tis) else None,
+        "weight_sq_sum": w_sq_sum if (has_raw_w and not missing_raw_w_tis) else None,
+        "weight_tokens": w_tokens if (has_raw_w and not missing_raw_w_tis) else 0,
+        "rows_seen": rows_seen,
+        "tis_active_rows": tis_active_rows,
+        "non_tis_rows": non_tis_rows,
+    }
+
+
+def _summarize_actor_buckets(
+    rows: list[dict[str, Any]], field: str
+) -> dict[str, Any] | None:
+    any_present = False
+    by_label: dict[str, list[dict[str, Any]]] = {"0": [], "1": [], "2+": []}
+    by_label_step: dict[str, dict[int, list[dict[str, Any]]]] = {
+        "0": {},
+        "1": {},
+        "2+": {},
+    }
+    for r in rows:
+        bdict = r.get(field)
+        if not isinstance(bdict, dict):
+            continue
+        any_present = True
+        gs = r.get("global_step")
+        gs_int = gs if isinstance(gs, int) and not isinstance(gs, bool) else None
+        for label in ("0", "1", "2+"):
+            ent = bdict.get(label)
+            if not isinstance(ent, dict):
+                continue
+            by_label[label].append(ent)
+            if gs_int is not None:
+                by_label_step[label].setdefault(gs_int, []).append(ent)
+    if not any_present:
+        return None
+    out: dict[str, Any] = {}
+    for label in ("0", "1", "2+"):
+        pooled = _pool_bucket_rows(by_label[label])
+        if by_label_step[label]:
+            pooled["by_global_step"] = {
+                str(step): _pool_bucket_rows(by_label_step[label][step])
+                for step in sorted(by_label_step[label])
+            }
+        out[label] = pooled
+    return out
+
+
 def _summarize_actor(
     rows: list[dict[str, Any]] | None, *, num_steps: int | None = None
 ) -> dict[str, Any] | None:
     if rows is None:
         return None
+    bucket_errors = [
+        str(r.get("bucket_metrics_error"))
+        for r in rows
+        if r.get("bucket_metrics_error")
+    ]
     out: dict[str, Any] = {
         "rows": len(rows),
         "loss_modes": sorted({str(r.get("loss_mode")) for r in rows}),
         "fallback_any": any(bool(r.get("fallback")) for r in rows) if rows else None,
         "fallback_count": sum(1 for r in rows if bool(r.get("fallback"))),
+        "bucket_metrics_error_count": len(bucket_errors),
+        "bucket_metrics_errors": sorted(set(bucket_errors))[:5],
         "sc_support_aligned_min": _aggregate(
             [r.get("sc_support_aligned") for r in rows], "min"
         ),
@@ -483,6 +703,9 @@ def _summarize_actor(
         else:
             agg_value = raw_mean
         out[f"{col}_mean"] = agg_value
+
+    out["actor_by_version_span"] = _summarize_actor_buckets(rows, "by_version_span")
+    out["actor_by_staleness"] = _summarize_actor_buckets(rows, "by_staleness")
     return out
 
 
@@ -775,6 +998,9 @@ def summarize(run_dir: Path, hardware: str | None = None) -> dict[str, Any]:
             if re.search(r"\bERROR\b|Traceback \(most recent call last\)|out of memory|CUDA error|NCCL error", line):
                 log_errors += 1
 
+    actor_stats = _summarize_actor(
+        actor_rows, num_steps=len(steps) if steps else None
+    )
     summary = {
         "schema": "gate5b_validation_summary_v1",
         "run_id": run_dir.name,
@@ -791,8 +1017,12 @@ def summarize(run_dir: Path, hardware: str | None = None) -> dict[str, Any]:
         "timeseries": steps,
         "trajectory": _summarize_trajectories(traj_rows),
         "adv_hook": _summarize_adv_hook(adv_rows),
-        "actor_stats": _summarize_actor(
-            actor_rows, num_steps=len(steps) if steps else None
+        "actor_stats": actor_stats,
+        "actor_by_version_span": (
+            actor_stats.get("actor_by_version_span") if actor_stats else None
+        ),
+        "actor_by_staleness": (
+            actor_stats.get("actor_by_staleness") if actor_stats else None
         ),
         "watchdog": _summarize_watchdog(watchdog_summary, events, manifest),
         "log_error_line_count": log_errors,

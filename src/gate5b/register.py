@@ -531,6 +531,13 @@ def v1_advantage_hook(
         taca_v3_strength = _cfg_taca_v3("taca_v3_strength", 0.0, 0.0, 3.0)
         taca_v3_text_weight = _cfg_taca_v3("taca_v3_text_weight", 1.0, 0.1, 1.0)
         zv_fault_budget_ratio = _cfg_taca_v3("zv_fault_budget_ratio", 0.0, 0.0, 0.05)
+
+        filter_groups_enable = _lookup_config_path(
+            config, "algorithm.filter_groups.enable", None
+        )
+        filter_groups_metric = _lookup_config_path(
+            config, "algorithm.filter_groups.metric", None
+        )
         if taca_v3_strength > 0.0 or zv_fault_budget_ratio > 0.0:
             if advantage_mode != "gvpo_taca":
                 _abort(
@@ -542,13 +549,32 @@ def v1_advantage_hook(
                     "gate5b fail-closed: match_protect_redistrib_cap>0 conflicts with "
                     "taca_v3_strength/zv_fault_budget_ratio"
                 )
-
-        filter_groups_enable = _lookup_config_path(
-            config, "algorithm.filter_groups.enable", None
-        )
-        filter_groups_metric = _lookup_config_path(
-            config, "algorithm.filter_groups.metric", None
-        )
+        if taca_v3_strength > 0.0 and (
+            match_protect_alpha > 0.0
+            or c_hard > 0.0
+            or b_exec_enabled
+            or b_max > 0.0
+        ):
+            _abort(
+                "gate5b fail-closed: taca_v3_strength>0 requires legacy TACA-v1/v2 switches "
+                "disabled: match_protect_alpha=0.0, c_hard=0.0, b_exec_enabled=false, b_max=0.0; "
+                f"got alpha={match_protect_alpha}, c_hard={c_hard}, "
+                f"b_exec_enabled={b_exec_enabled}, b_max={b_max}"
+            )
+        if zv_fault_budget_ratio > 0.0:
+            if c_hard > 0.0 or b_exec_enabled:
+                _abort(
+                    "gate5b fail-closed: zv_fault_budget_ratio>0 requires c_hard=0.0 and "
+                    f"b_exec_enabled=false; got c_hard={c_hard}, b_exec_enabled={b_exec_enabled}"
+                )
+            if (
+                filter_groups_enable is True
+                and str(filter_groups_metric or "").strip().lower() == "r_task"
+            ):
+                _abort(
+                    "gate5b fail-closed: zv_fault_budget_ratio>0 conflicts with "
+                    "algorithm.filter_groups.enable=true & metric='r_task'"
+                )
         zero_var_groups_filtered_by_r_task = bool(
             filter_groups_enable is True
             and filter_groups_metric == "r_task"

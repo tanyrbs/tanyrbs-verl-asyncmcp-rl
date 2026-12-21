@@ -25,11 +25,14 @@ closed.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from typing import Any
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_BETA = 0.01
 DEFAULT_LAMBDA_LEAK = 0.5
@@ -859,6 +862,53 @@ def _to_padded_response_field(
     return None
 
 
+def _unwrap_non_tensor_scalar(val: Any) -> int | None:
+    """Unwrap NonTensorData / 0-D Tensor / numpy scalar into an int (reject bool)."""
+    cur = val
+    for _ in range(4):
+        if cur is None or cur is _MISSING:
+            return None
+        if isinstance(cur, bool):
+            return None
+        # verl.utils.tensor.tensordict_utils.NonTensorData stores payload on .data
+        if type(cur).__name__ == "NonTensorData" and hasattr(cur, "data"):
+            cur = cur.data
+            continue
+        if isinstance(cur, torch.Tensor):
+            if cur.dtype == torch.bool or cur.numel() != 1:
+                return None
+            cur = cur.detach().item()
+            continue
+        if hasattr(cur, "item") and callable(cur.item):
+            try:
+                if hasattr(cur, "size") and not callable(cur.size) and int(cur.size) != 1:
+                    return None
+                if hasattr(cur, "numel") and callable(cur.numel) and int(cur.numel()) != 1:
+                    return None
+                cur = cur.item()
+                continue
+            except Exception:  # noqa: BLE001
+                return None
+        break
+    if isinstance(cur, bool) or cur is None or cur is _MISSING:
+        return None
+    if isinstance(cur, int):
+        return int(cur)
+    if isinstance(cur, float):
+        if math.isfinite(cur) and cur.is_integer():
+            return int(cur)
+        return None
+    if isinstance(cur, str):
+        txt = cur.strip()
+        if not txt:
+            return None
+        try:
+            return int(txt)
+        except ValueError:
+            return None
+    return None
+
+
 def _version_span_bucket_metrics(
     *,
     data: Any,
@@ -871,11 +921,17 @@ def _version_span_bucket_metrics(
 ) -> dict[str, Any]:
     """Support-normalized per-version_span / traj_staleness bucket diagnostics.
 
-    M4: IS ratio must use the support-normalized trainer log-prob
+    M4: IS ratio uses the support-normalized trainer log-prob
     ``(log_probs - log_support) - old_log_probs`` (NOT full-vocab
     ``log_probs - old_log_probs``).  Buckets are span=0 / span=1 / span>=2 for
     both ``version_span`` and ``traj_staleness``; padding rows have tag -1 and
     all statistics are masked by ``response_mask``.
+
+    TIS-only fields (``ess``, ``is_clip_frac``, ``is_clip_count``,
+    ``weight_sum``, ``weight_sq_sum``) are emitted ONLY for ``mode == "rsc_tis"``
+    with a validated positive ``rollout_is_threshold``; non-TIS modes
+    (``sfc_kl``, ``ppo_clip``) never silently fall back to ``cap=2.0`` and emit
+    ``None`` for those fields with ``tis_active=False``.
     """
     if not isinstance(response_mask, torch.Tensor):
         return {}
@@ -887,77 +943,88 @@ def _version_span_bucket_metrics(
     raw_st = _data_get_field(data, "traj_staleness")
     if raw_vs is _MISSING and raw_st is _MISSING:
         return {}
-    try:
-        from verl.utils.tensor.padding import no_padding_2_padding
-    except Exception:  # noqa: BLE001
-        return {}
     if not isinstance(m_out, dict):
         return {}
-    raw_lp = m_out.get("log_probs")
-    if raw_lp is None:
-        return {}
-    try:
+
+    tis_active = mode == "rsc_tis"
+    cap: float | None = None
+    raw_is: torch.Tensor | None = None
+    is_weights: torch.Tensor | None = None
+    non_tis_reason: str | None = None if tis_active else f"non_tis_mode:{mode}"
+
+    def _to_padded_2d(raw_tensor: Any) -> torch.Tensor | None:
+        if raw_tensor is None:
+            return None
         if (
-            isinstance(raw_lp, torch.Tensor)
-            and not raw_lp.is_nested
-            and tuple(raw_lp.shape) == (b, t)
+            isinstance(raw_tensor, torch.Tensor)
+            and not raw_tensor.is_nested
+            and tuple(raw_tensor.shape) == (b, t)
         ):
-            log_probs = raw_lp.float()
-        else:
-            log_probs = no_padding_2_padding(raw_lp, data).float()
-    except Exception:  # noqa: BLE001
-        return {}
-    if tuple(log_probs.shape) != (b, t):
-        return {}
-    raw_old = _data_get_field(data, "old_log_probs")
-    if raw_old is _MISSING:
-        return {}
-    old_lp = _to_padded_response_field(
-        raw_old, data, "old_log_probs", (b, t), allow_row_broadcast=False
-    )
-    if old_lp is None:
-        return {}
-    old_lp = old_lp.float()
-    if not isinstance(log_support, torch.Tensor) or tuple(log_support.shape) != (b, t):
-        return {}
-    # Support-normalized IS log ratio (M4 Finding-3 fix).
-    log_ratio = (log_probs - log_support.float()) - old_lp
-    if not bool(torch.isfinite(log_ratio[response_mask]).all().item()):
-        return {}
-    raw_is = torch.exp(torch.clamp(log_ratio, min=-float(TIS_LOG_RATIO_CLAMP), max=float(TIS_LOG_RATIO_CLAMP)))
-    cap = 2.0
-    if rollout_is_threshold is not None and not isinstance(rollout_is_threshold, bool):
-        if isinstance(rollout_is_threshold, (int, float)):
-            fv = float(rollout_is_threshold)
-            if math.isfinite(fv) and fv > 0.0:
-                cap = fv
-        elif isinstance(rollout_is_threshold, str):
-            txt = rollout_is_threshold.strip()
-            try:
-                fv = float(txt.rsplit("_", 1)[-1]) if "_" in txt else float(txt)
+            return raw_tensor.float()
+        from verl.utils.tensor.padding import no_padding_2_padding
+
+        padded = no_padding_2_padding(raw_tensor, data).float()
+        if tuple(padded.shape) != (b, t):
+            return None
+        return padded
+
+    if tis_active:
+        parsed_cap: float | None = None
+        if rollout_is_threshold is not None and not isinstance(rollout_is_threshold, bool):
+            if isinstance(rollout_is_threshold, (int, float)):
+                fv = float(rollout_is_threshold)
                 if math.isfinite(fv) and fv > 0.0:
-                    cap = fv
-            except ValueError:
-                pass
-    is_weights = torch.clamp(raw_is, max=cap)
+                    parsed_cap = fv
+            elif isinstance(rollout_is_threshold, str):
+                txt = rollout_is_threshold.strip()
+                try:
+                    fv = float(txt.rsplit("_", 1)[-1]) if "_" in txt else float(txt)
+                    if math.isfinite(fv) and fv > 0.0:
+                        parsed_cap = fv
+                except ValueError:
+                    parsed_cap = None
+        if parsed_cap is None:
+            raise ValueError(
+                "gate5b fail-closed: rsc_tis bucket metrics require a positive finite "
+                f"rollout_is_threshold, got {rollout_is_threshold!r}"
+            )
+        cap = parsed_cap
+        raw_lp = m_out.get("log_probs")
+        if raw_lp is None:
+            raise ValueError("gate5b: rsc_tis bucket metrics missing model_output['log_probs']")
+        log_probs = _to_padded_2d(raw_lp)
+        if log_probs is None:
+            raise ValueError(
+                f"gate5b: rsc_tis bucket metrics log_probs shape mismatch (expected {(b, t)})"
+            )
+        raw_old = _data_get_field(data, "old_log_probs")
+        if raw_old is _MISSING:
+            raise ValueError("gate5b: rsc_tis bucket metrics missing data['old_log_probs']")
+        old_lp = _to_padded_response_field(
+            raw_old, data, "old_log_probs", (b, t), allow_row_broadcast=False
+        )
+        if old_lp is None:
+            raise ValueError(
+                f"gate5b: rsc_tis bucket metrics old_log_probs shape mismatch (expected {(b, t)})"
+            )
+        old_lp = old_lp.float()
+        if not isinstance(log_support, torch.Tensor) or tuple(log_support.shape) != (b, t):
+            raise ValueError(
+                f"gate5b: rsc_tis bucket metrics log_support shape mismatch (expected {(b, t)})"
+            )
+        # Support-normalized IS log ratio (M4 Finding-3 fix).
+        log_ratio = (log_probs - log_support.float()) - old_lp
+        if not bool(torch.isfinite(log_ratio[response_mask]).all().item()):
+            raise ValueError("gate5b: non-finite support-normalized log_ratio on response_mask")
+        raw_is = torch.exp(
+            torch.clamp(log_ratio, min=-float(TIS_LOG_RATIO_CLAMP), max=float(TIS_LOG_RATIO_CLAMP))
+        )
+        is_weights = torch.clamp(raw_is, max=cap)
 
     dkl_key = "sc_d_kl_fwd_in" if mode == "sfc_kl" else "sc_d_kl_rev_in"
     dkl_padded = None
     if dkl_key in m_out:
-        raw_d = m_out.get(dkl_key)
-        try:
-            if (
-                isinstance(raw_d, torch.Tensor)
-                and not raw_d.is_nested
-                and tuple(raw_d.shape) == (b, t)
-            ):
-                dkl_padded = raw_d.float()
-            else:
-                dkl_padded = no_padding_2_padding(raw_d, data).float()
-        except Exception:  # noqa: BLE001
-            dkl_padded = None
-        if dkl_padded is not None and tuple(dkl_padded.shape) != (b, t):
-            dkl_padded = None
+        dkl_padded = _to_padded_2d(m_out.get(dkl_key))
     thm = None
     if isinstance(train_head_mass, torch.Tensor) and tuple(train_head_mass.shape) == (b, t):
         thm = train_head_mass.float()
@@ -976,18 +1043,31 @@ def _version_span_bucket_metrics(
         row_tags = torch.where(valid_row, row_tags, torch.full_like(row_tags, -1))
         return token_tags, row_tags
 
+    def _empty_bucket(seqs: int) -> dict[str, Any]:
+        return {
+            "seqs": seqs,
+            "resp_tokens": 0,
+            "tis_active": tis_active,
+            "tis_cap": cap,
+            "non_tis_reason": non_tis_reason,
+            "ess": 0.0 if tis_active else None,
+            "is_clip_frac": 0.0 if tis_active else None,
+            "is_clip_count": 0 if tis_active else None,
+            "weight_sum": 0.0 if tis_active else None,
+            "weight_sq_sum": 0.0 if tis_active else None,
+            "d_kl": 0.0,
+            "d_kl_sum": 0.0 if dkl_padded is not None else None,
+            "d_kl_tokens": 0,
+            "sc_train_head_mass": 0.0,
+            "sc_train_head_mass_sum": 0.0 if thm is not None else None,
+            "sc_train_head_mass_tokens": 0,
+        }
+
     def _bucket_stats(
         token_tags: torch.Tensor | None, row_tags: torch.Tensor | None, label: str
     ) -> dict[str, Any]:
         if row_tags is None or token_tags is None:
-            return {
-                "seqs": 0,
-                "resp_tokens": 0,
-                "ess": 0.0,
-                "is_clip_frac": 0.0,
-                "d_kl": 0.0,
-                "sc_train_head_mass": 0.0,
-            }
+            return _empty_bucket(0)
         if label == "0":
             row_cond = row_tags == 0
             tok_cond = token_tags == 0
@@ -1002,30 +1082,63 @@ def _version_span_bucket_metrics(
         seqs = int(row_in.sum().item())
         ntok = int(tok_in.sum().item())
         if ntok <= 0:
-            return {
-                "seqs": seqs,
-                "resp_tokens": 0,
-                "ess": 0.0,
-                "is_clip_frac": 0.0,
-                "d_kl": 0.0,
-                "sc_train_head_mass": 0.0,
-            }
-        w = is_weights[tok_in]
-        mean_w = w.mean()
-        ess = 0.0
-        if float(mean_w.item()) > 0.0:
-            norm = w / (mean_w + 1e-8)
-            ess = float(1.0 / norm.square().mean().item())
-        clip_frac = float((raw_is[tok_in] > cap).float().mean().item())
-        dkl = float(dkl_padded[tok_in].mean().item()) if dkl_padded is not None else 0.0
-        head_mass = float(thm[tok_in].mean().item()) if thm is not None else 0.0
+            return _empty_bucket(seqs)
+
+        if tis_active and is_weights is not None and raw_is is not None and cap is not None:
+            w = is_weights[tok_in].double()
+            weight_sum = float(w.sum().item())
+            weight_sq_sum = float(w.square().sum().item())
+            ess = (
+                float((weight_sum * weight_sum) / (float(ntok) * weight_sq_sum))
+                if weight_sum > 0.0 and weight_sq_sum > 0.0
+                else 0.0
+            )
+            clip_count = int((raw_is[tok_in] > cap).sum().item())
+            clip_frac = float(clip_count) / float(ntok)
+        else:
+            weight_sum = None
+            weight_sq_sum = None
+            ess = None
+            clip_count = None
+            clip_frac = None
+
+        if dkl_padded is not None:
+            dkl_vals = dkl_padded[tok_in].double()
+            dkl_sum = float(dkl_vals.sum().item())
+            dkl_tokens = ntok
+            dkl = dkl_sum / float(ntok)
+        else:
+            dkl_sum = None
+            dkl_tokens = 0
+            dkl = 0.0
+
+        if thm is not None:
+            thm_vals = thm[tok_in].double()
+            thm_sum = float(thm_vals.sum().item())
+            thm_tokens = ntok
+            head_mass = thm_sum / float(ntok)
+        else:
+            thm_sum = None
+            thm_tokens = 0
+            head_mass = 0.0
+
         return {
             "seqs": seqs,
             "resp_tokens": ntok,
+            "tis_active": tis_active,
+            "tis_cap": cap,
+            "non_tis_reason": non_tis_reason,
             "ess": ess,
             "is_clip_frac": clip_frac,
+            "is_clip_count": clip_count,
+            "weight_sum": weight_sum,
+            "weight_sq_sum": weight_sq_sum,
             "d_kl": dkl,
+            "d_kl_sum": dkl_sum,
+            "d_kl_tokens": dkl_tokens,
             "sc_train_head_mass": head_mass,
+            "sc_train_head_mass_sum": thm_sum,
+            "sc_train_head_mass_tokens": thm_tokens,
         }
 
     vs_tok, vs_row = _tag_pair(raw_vs, "version_span")
@@ -1342,8 +1455,7 @@ def mount_support_guarded_kl(
             else:
                 masked_support_scalars["sc_train_head_mass"] = 0.0
 
-    rc_block = _rollout_correction_block(config) or {}
-    bucket_cap = tis_cap_val if mode == "rsc_tis" else _cfg_get(rc_block, "rollout_is_threshold", None)
+    bucket_cap = tis_cap_val if mode == "rsc_tis" else None
     bucket_extra: dict[str, Any] = {}
     try:
         bucket_extra = _version_span_bucket_metrics(
@@ -1355,26 +1467,34 @@ def mount_support_guarded_kl(
             mode=mode,
             rollout_is_threshold=bucket_cap,
         )
-    except Exception:  # noqa: BLE001
-        bucket_extra = {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "gate5b version_span bucket metrics failed (mode=%s, %s: %s); "
+            "recording bucket_metrics_error instead of silent drop",
+            mode,
+            type(exc).__name__,
+            exc,
+        )
+        bucket_extra = {
+            "bucket_metrics_error": f"{type(exc).__name__}: {exc}",
+        }
 
     global_step_val: int | None = None
-    for _source in (data, config):
+    _ntb = getattr(data, "non_tensor_batch", None)
+    _gs_sources = [data]
+    if isinstance(_ntb, dict):
+        _gs_sources.append(_ntb)
+    _gs_sources.append(config)
+    for _source in _gs_sources:
         for _key in ("global_step", "global_steps"):
             try:
                 _raw_gs = _cfg_get(_source, _key, _MISSING)
             except Exception:  # noqa: BLE001
                 _raw_gs = _MISSING
-            if _raw_gs is _MISSING or _raw_gs is None:
-                continue
-            try:
-                if hasattr(_raw_gs, "item"):
-                    _raw_gs = _raw_gs.item()
-                global_step_val = int(_raw_gs)
-            except Exception:  # noqa: BLE001
-                global_step_val = None
-                continue
-            break
+            _parsed_gs = _unwrap_non_tensor_scalar(_raw_gs)
+            if _parsed_gs is not None:
+                global_step_val = _parsed_gs
+                break
         if global_step_val is not None:
             break
 

@@ -1,11 +1,30 @@
-# Arm 1: DAPO Clip-Higher (native bypass ppo_clip + score_centering).
+# Arm 1: DAPO Clip-Higher + Score Centering (unconfounded baseline).
 # The policy loss is verl@9cd40aa's native bypass_mode + loss_type=ppo_clip
 # path: ratio = pi_current / pi_rollout with clip [0.2, 0.28] and
 # score_centering=true; no rollout IS weighting (rollout_is and
-# rollout_is_threshold are null).
+# rollout_is_threshold are null), zero extra KL.
+#
+# Round 5 fix (unconfounded baseline): explicitly override base.yaml legacy
+# TACA-v1 switches to pure group_centered with all penalties/protections off.
+# Historical Round 1-4 runs that omitted these fields inherited gvpo_taca +
+# c_hard=0.25 + b_exec_enabled=true from base.yaml.
+# For true Vanilla DAPO WITHOUT score_centering (no RSC), use --arm arm_no_rsc
+# with explicit CLI overrides: loss_type=ppo_clip, rollout_is=null,
+# rollout_is_threshold=null, advantage_mode=group_centered, c_hard=0.0,
+# b_exec_enabled=false, b_max=0.0.
 gate5b:
   init_model_path: runs/arm0_sft_s2/model/merged
   loss_mode: ppo_clip
+  advantage_mode: group_centered
+  c_hard: 0.0
+  b_exec_enabled: false
+  b_max: 0.0
+  match_protect_alpha: 0.0
+  match_protect_redistrib_cap: 0.0
+  boundary_adv_weight: 1.0
+  taca_v3_strength: 0.0
+  taca_v3_text_weight: 1.0
+  zv_fault_budget_ratio: 0.0
 
 actor_rollout_ref:
   actor:
