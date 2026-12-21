@@ -200,6 +200,18 @@ gate5b:
   # TACA-v2 A3c: Track B terminal advantage scaling only (keep -c_hard intact;
   # override 0.50 for TACA-v2 S2).
   boundary_adv_weight: 1.0
+  # Phase 3 Round 4 TACA v3 (K=8 causal write-history tree, default OFF).
+  # Enabling taca_v3_strength>0 requires legacy switches disabled:
+  # match_protect_alpha=0.0, match_protect_redistrib_cap=0.0, c_hard=0.0,
+  # b_exec_enabled=false, b_max=0.0 (fail-closed in runner_config.compose).
+  # Pre-registered PRIMARY: strength=2.5, text_weight=0.70; robust control:
+  # strength=2.0, text_weight=0.75; do not tune on evaluation sets.
+  taca_v3_strength: 0.0
+  taca_v3_text_weight: 1.0
+  # Orthogonal zero-var normal all-fail fault light-penalty budget ratio
+  # (<= ratio * step_normal_mixed_abs; 0.0 = OFF; requires c_hard=0.0,
+  # b_exec_enabled=false and no filter_groups.enable&metric=r_task conflict).
+  zv_fault_budget_ratio: 0.0
   # P0-6: skip only _update_actor on strict-zero advantage batches.
   skip_strict_zero_actor_update: true
   max_tokens_per_turn: 512

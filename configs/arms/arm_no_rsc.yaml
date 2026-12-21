@@ -1,0 +1,20 @@
+# Arm no_rsc: explicit opt-in true No-RSC ablation.
+# Uses verl native policy_loss path (score_centering=false) with
+# gate5b_loss_mode=no_rsc (rsc_tis/sfc_kl/ppo_clip remain fail-closed on
+# score_centering=true).  CLI override rollout_is=null tests pure vanilla
+# REINFORCE with no TIS weights; rollout_is=token keeps token TIS weighting.
+gate5b:
+  init_model_path: runs/arm0_sft_s2/model/merged
+  loss_mode: no_rsc
+
+actor_rollout_ref:
+  actor:
+    policy_loss:
+      rollout_correction:
+        bypass_mode: true
+        loss_type: reinforce
+        rollout_is: token
+        rollout_is_threshold: 2.0
+        rollout_is_batch_normalize: false
+        rollout_rs: null
+        score_centering: false

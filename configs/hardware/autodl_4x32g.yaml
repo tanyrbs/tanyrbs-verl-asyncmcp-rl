@@ -1,0 +1,53 @@
+# AutoDL single-node 4x32GB hardware overlay (4x RTX 5090/5090D-32GB, sm_120,
+# or equivalent bf16-capable GPUs).  Explicit fsdp2 + bf16 + fsdp_size=4 +
+# offload_policy=false.  REJECT V100-32GB (sm_70): Volta has no native bf16 /
+# flash-attn 2 support, so it is incompatible with the locked torch 2.14.0+cu130
+# / vllm 0.35.0 / flash_attn 2.8.3 runtime.  Verify the actual GPU model and
+# torch.cuda.is_bf16_supported() on the real host before training; do not assume
+# RTX 5090 sm_120 + vllm 0.35.0 + flash_attn 2.8.3 work without a 2-step probe.
+#
+# Probe / budget notes (documentation only; no GPU runs claimed here):
+# - Colab L4 17 CU mechanism budget: 12-step S0 + 12-step TACA-v3 + 5-step
+#   W=3.0 staleness probe + 2-step no_rsc ≈ 31 steps + 4 cold starts ≈ 2.1h
+#   ≈ 10–11 CU < 17 CU; 4B precision claims require the real 4x32GB matrix.
+# - High-staleness probe starts at watermark_batches=2.5 (72 in-flight sessions
+#   at batch=4*n=8) and steps up to W=3.0 only if vllm:num_preemptions stays
+#   flat / zero; on any KV-cache preemption or OOM, step back to W=2.0–2.5 or
+#   lower gpu_memory_utilization.  Monitor vllm:num_preemptions continuously.
+# - Default main path is colocate_async (single 4-GPU pool; verl v1 async
+#   trainer).  CLI overrides are recorded in runs/<run_id>/manifest.json.
+trainer:
+  n_gpus_per_node: 4
+  total_training_steps: 80
+  experiment_name: gate5b_autodl_4x32g
+  default_local_dir: runs/gate5b_autodl_4x32g/checkpoints
+  v1:
+    trainer_mode: colocate_async
+    colocate_async:
+      # Start at 2.5 for the 4x32GB probe; 3.0 only after vllm:num_preemptions
+      # stays flat.  Do not start above 3.0.
+      watermark_batches: 2.5
+    sampler:
+      max_off_policy_threshold: 14
+      max_off_policy_strategy: drop
+      sync_refill_failed_groups: true
+      poll_interval: 2.0
+
+actor_rollout_ref:
+  actor:
+    strategy: fsdp2
+    ppo_mini_batch_size: 16
+    optim:
+      total_training_steps: 80
+    fsdp_config:
+      strategy: fsdp2
+      fsdp_size: 4
+      model_dtype: bf16
+      offload_policy: false
+      param_offload: false
+      optimizer_offload: false
+  rollout:
+    gpu_memory_utilization: 0.60
+
+data:
+  train_batch_size: 16

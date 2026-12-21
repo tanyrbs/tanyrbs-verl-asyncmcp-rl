@@ -1,9 +1,12 @@
-# Production hardware overlay: 1 node x 4xRTX 4090 (<=140 GPU-h).
-# Default main path is colocate_async (single 4-GPU pool; verl v1 async trainer).
-# separate_async requires a genuinely separate rollout pool and a non-IPC
-# checkpoint backend (checked by runner topology preflight); currently only
-# this 4x4090 hardware overlay is checked in. Steps can be overridden via CLI
-# and are recorded in runs/<run_id>/manifest.json.
+# Production hardware overlay: 1 node x 4xRTX 4090 (24GB, <=140 GPU-h).
+# Explicit fsdp2 + bf16 + fsdp_size=4 + offload_policy=false (B3 fix; the old
+# overlay inherited base.yaml fsdp/fp32/offload=true).  Default main path is
+# colocate_async (single 4-GPU pool; verl v1 async trainer).
+# Prefer autodl_4x32g.yaml when rented GPUs are RTX 5090/5090D-32GB (sm_120);
+# REJECT V100-32GB (sm_70): no native bf16 / flash-attn 2 support.
+# Monitor vllm:num_preemptions; high-staleness probes start at W=2.5 on
+# 4x32GB and step up only while preemptions stay flat.  Steps can be
+# overridden via CLI and are recorded in runs/<run_id>/manifest.json.
 trainer:
   n_gpus_per_node: 4
   total_training_steps: 80
@@ -12,7 +15,8 @@ trainer:
   v1:
     trainer_mode: colocate_async
     colocate_async:
-      # Day-1 safe; raise to 1.25-1.5 after Step 0/pilot
+      # Day-1 safe on 24GB; raise to 1.25-1.5 after Step 0/pilot (4x32GB probes
+      # start W=2.5 and step up to 3.0 while monitoring vllm:num_preemptions).
       watermark_batches: 1
     sampler:
       max_off_policy_threshold: 14
@@ -22,11 +26,19 @@ trainer:
 
 actor_rollout_ref:
   actor:
+    strategy: fsdp2
     ppo_mini_batch_size: 16
     optim:
       total_training_steps: 80
     fsdp_config:
+      strategy: fsdp2
       fsdp_size: 4
+      model_dtype: bf16
+      offload_policy: false
+      param_offload: false
+      optimizer_offload: false
+  rollout:
+    gpu_memory_utilization: 0.55
 
 data:
   train_batch_size: 16

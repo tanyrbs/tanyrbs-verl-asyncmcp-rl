@@ -171,15 +171,36 @@ class RolloutCorrectionConfig(BaseConfig):
     def __post_init__(self):
         if self.gate5b_loss_mode is not None:
             mode = str(self.gate5b_loss_mode).strip().lower()
-            if mode not in ("rsc_tis", "sfc_kl", "ppo_clip"):
+            if mode not in ("rsc_tis", "sfc_kl", "ppo_clip", "no_rsc"):
                 raise ValueError(
-                    "gate5b_loss_mode must be one of 'rsc_tis', 'sfc_kl', 'ppo_clip'."
+                    "gate5b_loss_mode must be one of 'rsc_tis', 'sfc_kl', 'ppo_clip', 'no_rsc'."
                 )
             object.__setattr__(self, "gate5b_loss_mode", mode)
         for name in ("rsc_beta", "rsc_lambda_leak", "sfc_beta_0"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) < 0.0:
                 raise ValueError(f"{name} must be a finite non-negative number, got {value!r}.")
+        if self.gate5b_loss_mode == "no_rsc":
+            # Explicit opt-in for the true No-RSC ablation: native ppo_loss path
+            # (score_centering=False). Other gate5b loss modes stay locked to True.
+            if self.score_centering:
+                raise ValueError("gate5b_loss_mode='no_rsc' requires score_centering=False.")
+            if not self.bypass_mode:
+                raise ValueError("gate5b_loss_mode='no_rsc' requires bypass_mode=True.")
+            if self.loss_type not in ("reinforce", "ppo_clip"):
+                raise ValueError("gate5b_loss_mode='no_rsc' requires loss_type='reinforce' or 'ppo_clip'.")
+            if self.rollout_is not in (None, "token"):
+                raise ValueError("gate5b_loss_mode='no_rsc' requires rollout_is=None or rollout_is='token'.")
+            if self.rollout_is_batch_normalize:
+                raise ValueError("gate5b_loss_mode='no_rsc' requires rollout_is_batch_normalize=False.")
+            if self.rollout_rs is not None:
+                raise ValueError("gate5b_loss_mode='no_rsc' requires rollout_rs=None.")
+            return
+        if self.gate5b_loss_mode in ("rsc_tis", "sfc_kl", "ppo_clip") and not self.score_centering:
+            raise ValueError(
+                f"gate5b_loss_mode={self.gate5b_loss_mode!r} requires score_centering=True; "
+                "score_centering=False is only allowed with gate5b_loss_mode='no_rsc'."
+            )
         if not self.score_centering:
             return
         if not self.bypass_mode:

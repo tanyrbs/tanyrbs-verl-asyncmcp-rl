@@ -25,8 +25,8 @@ openenv_summary = "be4c714 Record the sampler's top-k log-probabilities in the c
 [verl_file_hashes]
 "verl/trainer/ppo/score_centering.py" = { lines = 703, sha256 = "8aa9f2d2f405adb4de71513df76a7fe008d7d556a00c87cee88e3bc1322a65fc" }
 "verl/experimental/agent_loop/agent_loop.py" = { lines = 1411, sha256 = "6f46956cc9ed7752d98586539a6b70b33a454e97fa913b81ec759d30a201c1cf" }
-"verl/workers/config/rollout_correction.py" = { lines = 687, sha256 = "75efb6e203dd8c40338531dc688b0f3b48499df522f3c0166ea100ef66bab66b" }
-"verl/trainer/ppo/v1/trainer_base.py" = { lines = 2128, sha256 = "dec44bb4a89c5099b2374ada98549ad86b6bbecb83c3326cdc00d398fa017f3e" }
+"verl/workers/config/rollout_correction.py" = { lines = 708, sha256 = "2e8e25b2d54174371149a959d408af612a38c2d5124f32ff8f8bb06178c4a670" }
+"verl/trainer/ppo/v1/trainer_base.py" = { lines = 2174, sha256 = "7e0dacdf0432fa6ee7c4143d5fd91909d811c3bd9045759d0c55de4772a33496" }
 "verl/trainer/ppo/v1/agent_loop_tq.py" = { lines = 330, sha256 = "61df1754985c39b3c12995ace6ba473c650d382d1c70818e62d581b4477c6f16" }
 "verl/trainer/ppo/v1/streaming_dataloader.py" = { lines = 1461, sha256 = "d248f3d7c5ad70ad641d3e576f74b7b6808409b5fd7525c82e846e3628547d00" }
 

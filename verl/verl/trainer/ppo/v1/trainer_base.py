@@ -1684,6 +1684,11 @@ class PPOTrainer(ABC):
         # Upsampling the batch with padding sequences
         batch_multiple = self._get_required_batch_multiple(dp_size)
         batch = upsample_batch_to_divisible_size(batch, batch_multiple, self.tokenizer.eos_token_id)
+        # M4: synthetic padding rows must carry explicit -1 staleness/span tags.
+        for _tag in batch.tags:
+            if isinstance(_tag, dict) and _tag.get("is_padding", False):
+                _tag["min_global_steps"] = -1
+                _tag["max_global_steps"] = -1
         global_seqlen_lst = torch.tensor([tag["seq_len"] for tag in batch.tags], dtype=torch.int64)
         workload_lst = calculate_workload(global_seqlen_lst)
 
@@ -1810,6 +1815,34 @@ class PPOTrainer(ABC):
         fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob"]
         if self.use_critic:
             fields.append("values")
+        # M4: per-sequence version_span and full-trajectory staleness tags.
+        # Synthetic padding rows are explicitly -1; real rows use
+        # version_span = max_global_steps - min_global_steps and
+        # traj_staleness = (global_steps - 1) - max_global_steps.
+        n_rows = len(batch.keys)
+        version_span_np = np.full(n_rows, -1, dtype=np.int64)
+        traj_staleness_np = np.full(n_rows, -1, dtype=np.int64)
+        for row_idx, tag in enumerate((batch.tags or [])[:n_rows]):
+            if not isinstance(tag, dict) or tag.get("is_padding", False):
+                continue
+            min_gs = tag.get("min_global_steps")
+            max_gs = tag.get("max_global_steps")
+            if (
+                min_gs is None
+                or max_gs is None
+                or isinstance(min_gs, bool)
+                or isinstance(max_gs, bool)
+            ):
+                continue
+            try:
+                min_i = int(min_gs)
+                max_i = int(max_gs)
+            except (TypeError, ValueError):
+                continue
+            vspan = max_i - min_i
+            if vspan >= 0:
+                version_span_np[row_idx] = vspan
+            traj_staleness_np[row_idx] = (int(self.global_steps) - 1) - max_i
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
         response_mask = data["response_mask"]
@@ -1886,6 +1919,18 @@ class PPOTrainer(ABC):
             # Engines read the token-mean denominator from loss_mask: keep it in sync with the
             # RS-filtered response_mask (same sequence offsets).
             output["loss_mask"] = output["response_mask"]
+        if "response_mask" in data.batch:
+            max_resp_len = int(data.batch["response_mask"].shape[-1])
+        else:
+            max_resp_len = int(response_mask.offsets().diff().max().item())
+        version_span_padded = torch.from_numpy(version_span_np).to(torch.int64).unsqueeze(1).expand(
+            n_rows, max_resp_len
+        ).contiguous()
+        traj_staleness_padded = torch.from_numpy(traj_staleness_np).to(torch.int64).unsqueeze(1).expand(
+            n_rows, max_resp_len
+        ).contiguous()
+        output["version_span"] = response_to_nested(version_span_padded, response_mask)
+        output["traj_staleness"] = response_to_nested(traj_staleness_padded, response_mask)
         output = TensorDict(output, batch_size=len(batch))
 
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
@@ -1943,6 +1988,7 @@ class PPOTrainer(ABC):
             "distillation_use_topk": distillation_use_topk,
             "distillation_only": distillation_only,
             "score_centering": score_centering,
+            "global_step": int(self.global_steps),
             "global_batch_size": ppo_mini_batch_size,
             "mini_batch_size": ppo_mini_batch_size,
             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,

@@ -508,6 +508,41 @@ def v1_advantage_hook(
             else int(raw_match_protect_min_k)
         )
         boundary_adv_weight = float(_cfg("boundary_adv_weight", 1.0))
+
+        def _cfg_taca_v3(name: str, default: float, lo: float, hi: float) -> float:
+            raw = _cfg(name, default)
+            if raw is None or isinstance(raw, bool):
+                _abort(
+                    f"gate5b fail-closed: gate5b.{name} must be a finite number in [{lo}, {hi}], "
+                    f"got {raw!r}"
+                )
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                _abort(f"gate5b fail-closed: gate5b.{name} must be numeric, got {raw!r}")
+                raise AssertionError("unreachable")
+            if not math.isfinite(val) or val < lo or val > hi:
+                _abort(
+                    f"gate5b fail-closed: gate5b.{name} must be finite and in [{lo}, {hi}], "
+                    f"got {raw!r}"
+                )
+            return val
+
+        taca_v3_strength = _cfg_taca_v3("taca_v3_strength", 0.0, 0.0, 3.0)
+        taca_v3_text_weight = _cfg_taca_v3("taca_v3_text_weight", 1.0, 0.1, 1.0)
+        zv_fault_budget_ratio = _cfg_taca_v3("zv_fault_budget_ratio", 0.0, 0.0, 0.05)
+        if taca_v3_strength > 0.0 or zv_fault_budget_ratio > 0.0:
+            if advantage_mode != "gvpo_taca":
+                _abort(
+                    "gate5b fail-closed: taca_v3_strength>0 or zv_fault_budget_ratio>0 "
+                    f"requires advantage_mode='gvpo_taca', got {advantage_mode!r}"
+                )
+            if match_protect_redistrib_cap > 0.0:
+                _abort(
+                    "gate5b fail-closed: match_protect_redistrib_cap>0 conflicts with "
+                    "taca_v3_strength/zv_fault_budget_ratio"
+                )
+
         filter_groups_enable = _lookup_config_path(
             config, "algorithm.filter_groups.enable", None
         )
@@ -539,6 +574,7 @@ def v1_advantage_hook(
         if rollout_n is not None and rollout_n <= 0:
             rollout_n = None
 
+        taca_v3_diag: dict[Any, Any] = {}
         if advantage_mode == "gvpo_taca":
             try:
                 kept, adv_list, metrics = compute_gvpo_taca_advantages(
@@ -554,6 +590,10 @@ def v1_advantage_hook(
                     match_protect_min_k=match_protect_min_k,
                     match_protect_redistrib_cap=match_protect_redistrib_cap,
                     boundary_adv_weight=boundary_adv_weight,
+                    taca_v3_strength=float(taca_v3_strength),
+                    taca_v3_text_weight=float(taca_v3_text_weight),
+                    zv_fault_budget_ratio=float(zv_fault_budget_ratio),
+                    diag_out=taca_v3_diag,
                 )
             except Exception as exc:  # noqa: BLE001
                 _ADV_HOOK_STATS["failure_count"] += 1
@@ -661,6 +701,9 @@ def v1_advantage_hook(
                 "match_protect_min_k": int(match_protect_min_k),
                 "match_protect_redistrib_cap": float(match_protect_redistrib_cap),
                 "boundary_adv_weight": float(boundary_adv_weight),
+                "taca_v3_strength": float(taca_v3_strength),
+                "taca_v3_text_weight": float(taca_v3_text_weight),
+                "zv_fault_budget_ratio": float(zv_fault_budget_ratio),
                 "gamma": _lookup_config_path(config, "algorithm.gamma", None),
                 "lam": _lookup_config_path(config, "algorithm.lam", None),
                 "norm_adv_by_std_in_grpo": _lookup_config_path(
@@ -689,6 +732,15 @@ def v1_advantage_hook(
                             if max_gs is None:
                                 max_gs = rinfo.get("max_global_steps")
                     resp_mask_bool = torch.tensor(rec.response_mask, dtype=torch.bool)
+                    taca_v3_turn_map: dict[int, dict[str, Any]] = {}
+                    v3_entries = taca_v3_diag.get((rec.prompt_id, rec.traj_id))
+                    if isinstance(v3_entries, list):
+                        for entry in v3_entries:
+                            if isinstance(entry, dict) and "turn_idx" in entry:
+                                try:
+                                    taca_v3_turn_map[int(entry["turn_idx"])] = entry
+                                except (TypeError, ValueError):
+                                    pass
                     turns_diag = []
                     for sp in rec.turns:
                         s = max(0, int(sp.start_tok))
@@ -702,12 +754,21 @@ def v1_advantage_hook(
                             mean_adv = float(adv_tensor[span_m].mean().item())
                         else:
                             mean_adv = 0.0
+                        label = label_map.get(sp.turn_idx, "good")
+                        v3_td = taca_v3_turn_map.get(int(sp.turn_idx))
+                        role = str(v3_td.get("role", label)) if v3_td is not None else label
+                        if v3_td is not None and v3_td.get("w") is not None:
+                            w_val = float(v3_td["w"])
+                        else:
+                            w_val = 1.0
                         turns_diag.append(
                             {
                                 "idx": int(sp.turn_idx),
-                                "label": label_map.get(sp.turn_idx, "good"),
+                                "label": label,
                                 "tokens": tokens,
                                 "mean_adv": mean_adv,
+                                "role": role,
+                                "w": w_val,
                             }
                         )
                     turn_diag.append(

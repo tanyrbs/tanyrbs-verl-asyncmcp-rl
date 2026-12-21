@@ -47,6 +47,7 @@ _RC_TYPED_FIELDS_BY_LOSS_MODE: dict[str, tuple[str, ...]] = {
     "rsc_tis": ("gate5b_loss_mode", "rsc_beta", "rsc_lambda_leak"),
     "sfc_kl": ("gate5b_loss_mode", "sfc_beta_0"),
     "ppo_clip": ("gate5b_loss_mode",),
+    "no_rsc": ("gate5b_loss_mode",),
 }
 
 
@@ -183,6 +184,78 @@ def _validate_advantage_config(cfg: dict[str, Any]) -> None:
             "gate5b fail-closed: gate5b.boundary_adv_weight must be finite and in [0.0, 1.0], "
             f"got {raw_boundary_adv_weight!r}"
         )
+
+    def _taca_v3_bounded_float(name: str, default: float, lo: float, hi: float) -> float:
+        raw = gate5b_cfg.get(name, default)
+        if raw is None or isinstance(raw, bool):
+            raise RunnerError(
+                f"gate5b fail-closed: gate5b.{name} must be a finite number in [{lo}, {hi}], "
+                f"got {raw!r}"
+            )
+        try:
+            parsed = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise RunnerError(
+                f"gate5b fail-closed: gate5b.{name} must be numeric, got {raw!r}"
+            ) from exc
+        if not math.isfinite(parsed) or parsed < lo or parsed > hi:
+            raise RunnerError(
+                f"gate5b fail-closed: gate5b.{name} must be finite and in [{lo}, {hi}], "
+                f"got {raw!r}"
+            )
+        return parsed
+
+    taca_v3_strength_val = _taca_v3_bounded_float("taca_v3_strength", 0.0, 0.0, 3.0)
+    taca_v3_text_weight_val = _taca_v3_bounded_float("taca_v3_text_weight", 1.0, 0.1, 1.0)
+    zv_fault_budget_ratio_val = _taca_v3_bounded_float("zv_fault_budget_ratio", 0.0, 0.0, 0.05)
+    c_hard_val = float(gate5b_cfg.get("c_hard", 0.25))
+    b_max_val = float(gate5b_cfg.get("b_max", 0.0))
+    if taca_v3_strength_val > 0.0 or zv_fault_budget_ratio_val > 0.0:
+        if mode != "gvpo_taca":
+            raise RunnerError(
+                "gate5b fail-closed: taca_v3_strength>0 or zv_fault_budget_ratio>0 requires "
+                f"gate5b.advantage_mode='gvpo_taca', got {mode_raw!r} (group_centered would "
+                "silently ignore them)"
+            )
+        if match_protect_redistrib_cap_val > 0.0:
+            raise RunnerError(
+                "gate5b fail-closed: gate5b.match_protect_redistrib_cap>0 cannot be combined "
+                "with taca_v3_strength>0 or zv_fault_budget_ratio>0"
+            )
+    if taca_v3_strength_val > 0.0:
+        if (
+            match_protect_alpha_val > 0.0
+            or c_hard_val > 0.0
+            or bool(raw_b_exec_enabled)
+            or b_max_val > 0.0
+        ):
+            raise RunnerError(
+                "gate5b fail-closed: taca_v3_strength>0 requires legacy TACA-v1/v2 switches "
+                "disabled: match_protect_alpha=0.0, c_hard=0.0, b_exec_enabled=false, b_max=0.0; "
+                f"got alpha={match_protect_alpha_val}, c_hard={c_hard_val}, "
+                f"b_exec_enabled={raw_b_exec_enabled}, b_max={b_max_val}"
+            )
+    if zv_fault_budget_ratio_val > 0.0:
+        if c_hard_val > 0.0 or bool(raw_b_exec_enabled):
+            raise RunnerError(
+                "gate5b fail-closed: zv_fault_budget_ratio>0 requires c_hard=0.0 and "
+                f"b_exec_enabled=false; got c_hard={c_hard_val}, b_exec_enabled={raw_b_exec_enabled}"
+            )
+        algorithm_cfg = cfg.get("algorithm")
+        filter_groups_cfg = (
+            algorithm_cfg.get("filter_groups") if isinstance(algorithm_cfg, dict) else None
+        )
+        if (
+            isinstance(filter_groups_cfg, dict)
+            and filter_groups_cfg.get("enable") is True
+            and str(filter_groups_cfg.get("metric", "")).strip().lower() == "r_task"
+        ):
+            raise RunnerError(
+                "gate5b fail-closed: zv_fault_budget_ratio>0 conflicts with "
+                "algorithm.filter_groups.enable=true & metric='r_task' (upstream deletion of "
+                "0/8 zero-var groups would silently disable the zero-var fault budget)"
+            )
+
     raw_skip_strict_zero = gate5b_cfg.get("skip_strict_zero_actor_update", True)
     if not isinstance(raw_skip_strict_zero, bool):
         raise RunnerError(

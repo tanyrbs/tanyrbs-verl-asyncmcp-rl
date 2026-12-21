@@ -160,6 +160,9 @@ def write_run_manifest(
                 "match_protect_redistrib_cap": gate5b_cfg.get("match_protect_redistrib_cap"),
                 "boundary_adv_weight": gate5b_cfg.get("boundary_adv_weight"),
                 "skip_strict_zero_actor_update": gate5b_cfg.get("skip_strict_zero_actor_update"),
+                "taca_v3_strength": gate5b_cfg.get("taca_v3_strength"),
+                "taca_v3_text_weight": gate5b_cfg.get("taca_v3_text_weight"),
+                "zv_fault_budget_ratio": gate5b_cfg.get("zv_fault_budget_ratio"),
             },
             "algorithm": {
                 "filter_groups": {
@@ -180,6 +183,9 @@ def write_run_manifest(
                 "match_protect_min_k": gate5b_cfg.get("match_protect_min_k"),
                 "match_protect_redistrib_cap": gate5b_cfg.get("match_protect_redistrib_cap"),
                 "boundary_adv_weight": gate5b_cfg.get("boundary_adv_weight"),
+                "taca_v3_strength": gate5b_cfg.get("taca_v3_strength"),
+                "taca_v3_text_weight": gate5b_cfg.get("taca_v3_text_weight"),
+                "zv_fault_budget_ratio": gate5b_cfg.get("zv_fault_budget_ratio"),
                 "gamma": algorithm_cfg.get("gamma"),
                 "lam": algorithm_cfg.get("lam"),
                 "norm_adv_by_std_in_grpo": algorithm_cfg.get("norm_adv_by_std_in_grpo"),

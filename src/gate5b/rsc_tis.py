@@ -35,7 +35,7 @@ DEFAULT_BETA = 0.01
 DEFAULT_LAMBDA_LEAK = 0.5
 DEFAULT_TIS_CAP = 2.0
 LOCKED_L_NORM: float = 512.0
-SUPPORTED_LOSS_MODES = ("rsc_tis", "sfc_kl", "ppo_clip")
+SUPPORTED_LOSS_MODES = ("rsc_tis", "sfc_kl", "ppo_clip", "no_rsc")
 TIS_LOG_RATIO_CLAMP = 20.0
 Q_MASS_TOL = 1e-3
 SUPPORT_ALIGN_TOL = 1e-6
@@ -629,10 +629,38 @@ def _assert_arm_matches_rollout_correction(config: Any, mode: str) -> None:
     batch_normalize = bool(_rc_get_present(config, "rollout_is_batch_normalize"))
     rollout_rs = _rc_get_present(config, "rollout_rs")
     score_centering = bool(_rc_get_present(config, "score_centering"))
+    if mode == "no_rsc":
+        # Explicit opt-in true No-RSC ablation: verl native ppo_loss path with
+        # score_centering=False. Other arms stay fail-closed on score_centering=True.
+        if score_centering:
+            raise RuntimeError(
+                "gate5b fail-closed: no_rsc requires score_centering=false "
+                "(explicit opt-in for the true No-RSC ablation)"
+            )
+        if loss_type not in ("reinforce", "ppo_clip"):
+            raise RuntimeError(
+                "gate5b fail-closed: no_rsc requires rollout_correction.loss_type in "
+                f"('reinforce', 'ppo_clip'), got {loss_type!r}"
+            )
+        if rollout_is not in (None, "token"):
+            raise RuntimeError(
+                "gate5b fail-closed: no_rsc requires rollout_correction.rollout_is=None or 'token', "
+                f"got {rollout_is!r}"
+            )
+        if rollout_rs is not None:
+            raise RuntimeError(
+                "gate5b fail-closed: no_rsc requires rollout_correction.rollout_rs=None, "
+                f"got {rollout_rs!r}"
+            )
+        if batch_normalize:
+            raise RuntimeError("gate5b fail-closed: no_rsc requires rollout_is_batch_normalize=False")
+        if rollout_is == "token" and rollout_is_threshold is not None:
+            _validate_positive("rollout_is_threshold", rollout_is_threshold)
+        return
     if not score_centering:
         raise RuntimeError(
             "gate5b fail-closed: score_centering=true is required for Arm 1/2a/2b "
-            f"(mode={mode!r})"
+            f"(mode={mode!r}); score_centering=false requires gate5b_loss_mode='no_rsc'"
         )
     if rollout_rs is not None:
         raise RuntimeError(
@@ -761,6 +789,255 @@ def _emit_actor_metrics(
         append_actor_metrics_evidence(record)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _data_get_field(data: Any, key: str) -> Any:
+    if data is None:
+        return _MISSING
+    try:
+        if hasattr(data, "keys") and key in set(data.keys()):
+            return data[key]
+    except Exception:  # noqa: BLE001
+        pass
+    if isinstance(data, dict) and key in data:
+        return data[key]
+    try:
+        val = data.get(key, _MISSING)
+        if val is not _MISSING and val is not None:
+            return val
+    except Exception:  # noqa: BLE001
+        pass
+    return _MISSING
+
+
+def _to_padded_response_field(
+    raw: Any,
+    data: Any,
+    key: str,
+    target_shape: tuple[int, int],
+    *,
+    allow_row_broadcast: bool = False,
+) -> Any:
+    """Convert a nested / padded / per-row TensorDict field to padded (B, T)."""
+    if not isinstance(raw, torch.Tensor):
+        return None
+    if raw.is_nested:
+        padded = None
+        try:
+            if hasattr(data, "select"):
+                sel = data.select(key)
+                if hasattr(sel, "to_padded_tensor"):
+                    got = sel.to_padded_tensor()
+                    if hasattr(got, "get"):
+                        padded = got.get(key)
+                    if padded is None:
+                        padded = got[key]
+        except Exception:  # noqa: BLE001
+            padded = None
+        if padded is None:
+            try:
+                padded = raw.to_padded_tensor(0)
+            except Exception:  # noqa: BLE001
+                return None
+    else:
+        padded = raw
+    if not isinstance(padded, torch.Tensor):
+        return None
+    b, t = int(target_shape[0]), int(target_shape[1])
+    if padded.ndim == 2:
+        if int(padded.shape[0]) != b:
+            return None
+        width = int(padded.shape[1])
+        if width < t:
+            pad = padded.new_zeros((b, t - width))
+            padded = torch.cat([padded, pad], dim=1)
+        elif width > t:
+            padded = padded[:, :t]
+        return padded
+    if padded.ndim == 1 and int(padded.shape[0]) == b and allow_row_broadcast:
+        return padded.unsqueeze(1).expand(b, t).contiguous()
+    return None
+
+
+def _version_span_bucket_metrics(
+    *,
+    data: Any,
+    response_mask: torch.Tensor,
+    m_out: dict[str, Any],
+    log_support: torch.Tensor,
+    train_head_mass: torch.Tensor | None,
+    mode: str,
+    rollout_is_threshold: Any,
+) -> dict[str, Any]:
+    """Support-normalized per-version_span / traj_staleness bucket diagnostics.
+
+    M4: IS ratio must use the support-normalized trainer log-prob
+    ``(log_probs - log_support) - old_log_probs`` (NOT full-vocab
+    ``log_probs - old_log_probs``).  Buckets are span=0 / span=1 / span>=2 for
+    both ``version_span`` and ``traj_staleness``; padding rows have tag -1 and
+    all statistics are masked by ``response_mask``.
+    """
+    if not isinstance(response_mask, torch.Tensor):
+        return {}
+    response_mask = response_mask.to(torch.bool)
+    if response_mask.ndim != 2:
+        return {}
+    b, t = int(response_mask.shape[0]), int(response_mask.shape[1])
+    raw_vs = _data_get_field(data, "version_span")
+    raw_st = _data_get_field(data, "traj_staleness")
+    if raw_vs is _MISSING and raw_st is _MISSING:
+        return {}
+    try:
+        from verl.utils.tensor.padding import no_padding_2_padding
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(m_out, dict):
+        return {}
+    raw_lp = m_out.get("log_probs")
+    if raw_lp is None:
+        return {}
+    try:
+        if (
+            isinstance(raw_lp, torch.Tensor)
+            and not raw_lp.is_nested
+            and tuple(raw_lp.shape) == (b, t)
+        ):
+            log_probs = raw_lp.float()
+        else:
+            log_probs = no_padding_2_padding(raw_lp, data).float()
+    except Exception:  # noqa: BLE001
+        return {}
+    if tuple(log_probs.shape) != (b, t):
+        return {}
+    raw_old = _data_get_field(data, "old_log_probs")
+    if raw_old is _MISSING:
+        return {}
+    old_lp = _to_padded_response_field(
+        raw_old, data, "old_log_probs", (b, t), allow_row_broadcast=False
+    )
+    if old_lp is None:
+        return {}
+    old_lp = old_lp.float()
+    if not isinstance(log_support, torch.Tensor) or tuple(log_support.shape) != (b, t):
+        return {}
+    # Support-normalized IS log ratio (M4 Finding-3 fix).
+    log_ratio = (log_probs - log_support.float()) - old_lp
+    if not bool(torch.isfinite(log_ratio[response_mask]).all().item()):
+        return {}
+    raw_is = torch.exp(torch.clamp(log_ratio, min=-float(TIS_LOG_RATIO_CLAMP), max=float(TIS_LOG_RATIO_CLAMP)))
+    cap = 2.0
+    if rollout_is_threshold is not None and not isinstance(rollout_is_threshold, bool):
+        if isinstance(rollout_is_threshold, (int, float)):
+            fv = float(rollout_is_threshold)
+            if math.isfinite(fv) and fv > 0.0:
+                cap = fv
+        elif isinstance(rollout_is_threshold, str):
+            txt = rollout_is_threshold.strip()
+            try:
+                fv = float(txt.rsplit("_", 1)[-1]) if "_" in txt else float(txt)
+                if math.isfinite(fv) and fv > 0.0:
+                    cap = fv
+            except ValueError:
+                pass
+    is_weights = torch.clamp(raw_is, max=cap)
+
+    dkl_key = "sc_d_kl_fwd_in" if mode == "sfc_kl" else "sc_d_kl_rev_in"
+    dkl_padded = None
+    if dkl_key in m_out:
+        raw_d = m_out.get(dkl_key)
+        try:
+            if (
+                isinstance(raw_d, torch.Tensor)
+                and not raw_d.is_nested
+                and tuple(raw_d.shape) == (b, t)
+            ):
+                dkl_padded = raw_d.float()
+            else:
+                dkl_padded = no_padding_2_padding(raw_d, data).float()
+        except Exception:  # noqa: BLE001
+            dkl_padded = None
+        if dkl_padded is not None and tuple(dkl_padded.shape) != (b, t):
+            dkl_padded = None
+    thm = None
+    if isinstance(train_head_mass, torch.Tensor) and tuple(train_head_mass.shape) == (b, t):
+        thm = train_head_mass.float()
+
+    valid_row = response_mask.any(dim=1)
+    first_idx = response_mask.to(torch.int64).argmax(dim=1)
+
+    def _tag_pair(raw: Any, key: str) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if raw is _MISSING:
+            return None, None
+        padded = _to_padded_response_field(raw, data, key, (b, t), allow_row_broadcast=True)
+        if padded is None:
+            return None, None
+        token_tags = padded.to(torch.int64)
+        row_tags = token_tags.gather(1, first_idx.unsqueeze(1)).squeeze(1)
+        row_tags = torch.where(valid_row, row_tags, torch.full_like(row_tags, -1))
+        return token_tags, row_tags
+
+    def _bucket_stats(
+        token_tags: torch.Tensor | None, row_tags: torch.Tensor | None, label: str
+    ) -> dict[str, Any]:
+        if row_tags is None or token_tags is None:
+            return {
+                "seqs": 0,
+                "resp_tokens": 0,
+                "ess": 0.0,
+                "is_clip_frac": 0.0,
+                "d_kl": 0.0,
+                "sc_train_head_mass": 0.0,
+            }
+        if label == "0":
+            row_cond = row_tags == 0
+            tok_cond = token_tags == 0
+        elif label == "1":
+            row_cond = row_tags == 1
+            tok_cond = token_tags == 1
+        else:
+            row_cond = row_tags >= 2
+            tok_cond = token_tags >= 2
+        row_in = valid_row & row_cond & (row_tags >= 0)
+        tok_in = response_mask & row_in.unsqueeze(1) & tok_cond
+        seqs = int(row_in.sum().item())
+        ntok = int(tok_in.sum().item())
+        if ntok <= 0:
+            return {
+                "seqs": seqs,
+                "resp_tokens": 0,
+                "ess": 0.0,
+                "is_clip_frac": 0.0,
+                "d_kl": 0.0,
+                "sc_train_head_mass": 0.0,
+            }
+        w = is_weights[tok_in]
+        mean_w = w.mean()
+        ess = 0.0
+        if float(mean_w.item()) > 0.0:
+            norm = w / (mean_w + 1e-8)
+            ess = float(1.0 / norm.square().mean().item())
+        clip_frac = float((raw_is[tok_in] > cap).float().mean().item())
+        dkl = float(dkl_padded[tok_in].mean().item()) if dkl_padded is not None else 0.0
+        head_mass = float(thm[tok_in].mean().item()) if thm is not None else 0.0
+        return {
+            "seqs": seqs,
+            "resp_tokens": ntok,
+            "ess": ess,
+            "is_clip_frac": clip_frac,
+            "d_kl": dkl,
+            "sc_train_head_mass": head_mass,
+        }
+
+    vs_tok, vs_row = _tag_pair(raw_vs, "version_span")
+    st_tok, st_row = _tag_pair(raw_st, "traj_staleness")
+    return {
+        "by_version_span": {
+            label: _bucket_stats(vs_tok, vs_row, label) for label in ("0", "1", "2+")
+        },
+        "by_staleness": {
+            label: _bucket_stats(st_tok, st_row, label) for label in ("0", "1", "2+")
+        },
+    }
 
 
 def _validate_runtime_topk_rows(data: Any, response_mask: torch.Tensor, no_padding_2_padding) -> None:
@@ -906,6 +1183,11 @@ def mount_support_guarded_kl(
         )
     mode = resolve_loss_mode(config, loss_mode)
     _assert_arm_matches_rollout_correction(config, mode)
+    if mode == "no_rsc":
+        raise ValueError(
+            "gate5b fail-closed: no_rsc uses verl native ppo_loss with score_centering=false; "
+            "mount_support_guarded_kl is not applicable"
+        )
 
     beta_val: float | None = None
     lambda_leak_val: float | None = None
@@ -1060,6 +1342,22 @@ def mount_support_guarded_kl(
             else:
                 masked_support_scalars["sc_train_head_mass"] = 0.0
 
+    rc_block = _rollout_correction_block(config) or {}
+    bucket_cap = tis_cap_val if mode == "rsc_tis" else _cfg_get(rc_block, "rollout_is_threshold", None)
+    bucket_extra: dict[str, Any] = {}
+    try:
+        bucket_extra = _version_span_bucket_metrics(
+            data=data,
+            response_mask=response_mask,
+            m_out=m_out,
+            log_support=log_support,
+            train_head_mass=train_head_mass,
+            mode=mode,
+            rollout_is_threshold=bucket_cap,
+        )
+    except Exception:  # noqa: BLE001
+        bucket_extra = {}
+
     global_step_val: int | None = None
     for _source in (data, config):
         for _key in ("global_step", "global_steps"):
@@ -1127,6 +1425,7 @@ def mount_support_guarded_kl(
                     "l_norm": l_norm_val,
                     "native_ppo_clip_loss": True,
                     "loss_type": "ppo_clip",
+                    **bucket_extra,
                 }
             ),
             masked_support_scalars=masked_support_scalars,
@@ -1181,6 +1480,7 @@ def mount_support_guarded_kl(
                     "rsc_lambda_leak": float(lambda_leak_val),
                     "tis_cap": float(tis_cap_val),
                     "l_norm": l_norm_val,
+                    **bucket_extra,
                 }
             ),
             masked_support_scalars=masked_support_scalars,
@@ -1244,6 +1544,7 @@ def mount_support_guarded_kl(
                 "sfc_beta_0": beta_0,
                 "sfc_beta_t": beta_t,
                 "l_norm": l_norm_val,
+                **bucket_extra,
             }
         ),
         masked_support_scalars=masked_support_scalars,

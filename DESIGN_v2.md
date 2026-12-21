@@ -1,6 +1,6 @@
 # VERL / RL 算法设计与工程实现 v2（当前口径）
 
-> 版本：**v2**（2026-12-20 状态同步：已含 Phase 3 Round 3 Wave 1B 终审、Carbon 红队与 `Arm-P1-Fixed`（`match_protect_redistrib_cap`）5 文件实现 + L1 9/9 + 真实 4B 批次 CPU 离线重放；尚无 P1 GPU 结果；并保留此前 Phase 3 Round 2 碳审后 TACA-v2 A1+A3c、Layer 0 定参以及 Colab `A100-SXM4-40GB` `16384/24576` 实证、`S2-Hybrid` 锁定 `S*`、1.7B/4B A100 单卡实验与配对评测最终状态；默认行为保持向后兼容）
+> 版本：**v2**（2026-12-21 状态同步：已含 Phase 3 Round 4 Stage 2 —— TACA v3 核心（`H(m)` 因果写历史 + `valid_mutated` 写锁 + M1 可达性早停 + M2 写后非改库读剥离 Δglob + M3 无越界 fp32 残差 ULP 吸收/切片/独立闭合 + zv 零方差预算开关 + 3 个新配置键 + nm 同分母指标）与 D-Minimal（`no_rsc` 显式 opt-in + `version_span`/`traj_staleness` 三桶支持集归一化诊断 + 锁内 2 个 verl 文件与 `environment.lock` + `arm_no_rsc` / `autodl_4x32g` 配置与 `autodl_4x4090` B3 修正）；单测 106/106、真实 4B Wave 1B S0/S1/S2 去重 50 步 CPU 离线复算硬门槛全绿；**尚无本轮 GPU 结果，GPU 指标全部 `[待实测]`**；并保留此前 Phase 3 Round 3 Wave 1B 终审、Carbon 红队与 `Arm-P1-Fixed` 状态；默认行为保持向后兼容）
 > 状态：**当前基线设计 / 配置参考**；[DESIGN_v1.md](DESIGN_v1.md) 与 [SFT_RL_DESIGN_v1.md](SFT_RL_DESIGN_v1.md) 保留为历史快照，不再作为当前事实依据。
 > **路线与约束说明**：硬底线以 [PROTOCOL.md](PROTOCOL.md) 与 [AGENTS.md](AGENTS.md) 为准，当前进度与执行步骤以 [HANDOFF.md](HANDOFF.md) 为准，已生效与数据驱动决策以 [DECISIONS.md](DECISIONS.md) 为准；超参以 `configs/` 与 `runs/<run_id>/manifest.json` 为准。本文中的 Arm 顺序、硬件配置与预算均为**默认参考，不构成硬性路线锁**，可按 Step 0 / pilot 实测灵活调整。
 > 代码/verl 拉取、模型/数据存储与 Drive 同步见 [README.md](README.md)。
@@ -108,3 +108,35 @@ verl 源码（baseline `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4` + 以下 
 - **验证边界**：`environment.lock` 当前 6 文件哈希（含 `streaming_dataloader.py` 与 P0-6 更新后的 `trainer_base.py`）与内置 `verl/` 精确匹配（本地未提交，`git_dirty=true`），`data/frozen/` 零改动；Phase 3 R2 的 A1/A3c/P0-1..P0-6 仅通过本地 8 项 L1 静态/单元验证（`=== ALL L1 CHECKS GREEN ===`），尚无 Layer 1 GPU 新结果。**仍未验证/未完成项**：`4×RTX 4090` 多卡扩展性与正式主矩阵（B3：`configs/hardware/autodl_4x4090.yaml` 显式 `fsdp2+bf16` + 实机 P0-0 2-step probe；B5：`environment.lock` 补 `streaming_dataloader.py`；当前无实机 → NO-GO）；训练臂 `BFCL v4 Path B` / $\tau^2$-bench finalist 评测；`b_max=0.20` 的 `b_x_z` 正向效果验证（1.7B G 实测 `b_x_applied_groups=0`，未触发；4B 主臂默认 `b_max=0.0`，该投影在 GPU 上仍属未验证）；以及 A100-80GB 单独 RL 吞吐探针（当前单卡 RL 主路径已在 A100-40GB 完成）。任何未实测项绝不提前宣称。
 - **实证拍板结果与下一步**：维持单进程 `awm_env_server.py` + `--session-ttl-sec`（`queue_wait_ms` p95 `0.021ms`，零 5xx）、**归档 GiGPO 负结论**（锚点率 `0.0%`）；长程预算已按 `DEC-018` 实证锁定 **`max_turns=20` + 单轮 `512` + 共享容器 `16384` + 总窗口 `24576`**，`loss_scale_factor=512` 全臂固定；`configs/base.yaml` 默认已切至主池 `runs/pool_frontier_1200/pool_frontier_1200.jsonl` 且 `filter_groups.enable=false`（Scheme A，DEC-023）。**当前阶段状态**：单卡 A100-40GB/80GB 使命已收束（`HANDOFF.md` / `DEC-031` 为准）；下一步在具备 4×4090 实机且 B3/B5 清零后先跑 P0-0 2-step probe，再按 `PLAN_4X4090_MATRIX_AND_BUDGET.md` 执行正式主矩阵与配对 `AWM-Unseen`/`BFCL`/$\tau^2$-bench 评测（长跑统一由 `scripts/watch_run.py` 监管并自动 Drive `rsync`）。
 - **文档迭代**：后续可在 [HANDOFF.md](HANDOFF.md)、[DECISIONS.md](DECISIONS.md) 与本文件直接同步增量，不强制另建 `DESIGN_v3.md`；`DESIGN_v1.md` / `SFT_RL_DESIGN_v1.md` 继续保持只读快照。
+
+---
+
+## 6. Phase 3 Round 4 Stage 2 — TACA v3（M1–M6）与 D-Minimal（2026-12-21）
+
+> 口径：本节数值全部来自 **CPU 确定性单测与真实 4B Wave 1B 归档数据离线重放**，**不是 GPU / OpenEnv 在线结果**；任何在线指标（AWM-Unseen、BFCL、$\tau^2$、长度/`vllm:num_preemptions` 等）均 `[待实测]`。
+
+### 6.1 TACA v3 新增配置键（恰好 3 个，全部进 `runner_config`/`manifest`/`adv_hook`）
+
+| 键 | 默认 | 合法范围 | 说明 / 预注册档位 |
+| :--- | ---: | :--- | :--- |
+| `gate5b.taca_v3_strength` | `0.0`（OFF） | `[0.0, 3.0]` | 水填充温度 $\eta$；**预注册主配置 `2.5`**，稳健对照 `2.0`，禁止在后续评测集上二次调参 |
+| `gate5b.taca_v3_text_weight` | `1.0`（锁定） | `[0.1, 1.0]` | 写库组非故障末文权箱下界（纯只读组自动锁 1.0）；**主配置 `0.70`**，稳健对照 `0.75` |
+| `gate5b.zv_fault_budget_ratio` | `0.0`（OFF） | `[0.0, 0.05]` | 正交零方差轻罚预算比；仅 `normal & is_zero_var & mean_r<0` 的 `protocol_error/tool_not_found/is_dup_noop` 轮；步级封顶 `<= ratio * step_normal_mixed_abs` |
+
+- **fail-closed 互斥**：`(taca_v3_strength>0 or zv_fault_budget_ratio>0)` 时 `advantage_mode` 必须为 `gvpo_taca`（否则 `group_centered` 会静默忽略），并拒绝 `match_protect_redistrib_cap>0`；`taca_v3_strength>0` 还要求 legacy 开关全关（`match_protect_alpha=0.0, c_hard=0.0, b_exec_enabled=false, b_max=0.0`）；`zv_fault_budget_ratio>0` 要求 `c_hard=0.0, b_exec_enabled=false` 且拒绝 `algorithm.filter_groups.enable=true & metric=r_task`（防上游删光 `0/8` 零方差组导致开关静默失效）。所有校验在 `runner_config._validate_advantage_config` 与 `compute_gvpo_taca_advantages` 双重 fail-closed。
+- **`s=0` 逐 bit 等价 `S0` 前提**：`base.yaml` 默认 `b_exec_enabled=true, c_hard=0.25` 仍是旧 TACA-v1；只有同时显式 `c_hard=0.0, b_exec_enabled=false, b_max=0.0, match_protect_alpha=0.0, match_protect_redistrib_cap=0.0, zv_fault_budget_ratio=0.0, taca_v3_strength=0.0` 才与 `S0` 逐 bit 等价。
+- **算法核心**（实现位置 `src/gate5b/gvpo_taca.py`）：仅对 `normal & 非零方差` 组启用；状态键 `H(m)` 为同轨有序有效写历史 `(tool_name,args_hash)`（`valid_mutated` 要求 `mutated_db` + valid hashes + `reward_type=='tool_call_ok'` 且 HTTP 2xx，拒绝 `http_500_app` 等脏写；不使用跨 rollout 墙钟 `db_hash_before`）；K=8 状态-动作图按轨去重并掩蔽循环/重复/`is_dup_noop`；$\tilde p(u)=(k(u)+\kappa p_0)/(n(u)+\kappa)$（$\kappa=2.0$）、$\Delta_{loc}/\Delta_{glob}$；M1 非工具轮早停判据 `s_i<0 and (has_proto or cls=="hard" or (k(u)>0 and k(e)n(u)<k(u)n(e)))`（`k(u)==0` 死胡同错写后末文保留 `fail_postfault_prose`）；M2 成功轨 `s_i>0 and len(H(m))>0 and not valid_mutated(m)` 仅保留 `s_i Δloc`，真实写库轮保留 `Δloc+Δglob`；M3 `paint_fp32_conserved_exact` 严格限制在各轮箱式界内（去掉 `use_global_box` 越界回退）、`adv[s:e]` 切片赋值、残差 `>5e-5` 时同轮/可用解锁轮前 $r$ 有效 token 做 `±1 ULP` 微调至 `<=1e-6`；`taca_v3_strength>0` 的 normal mixed 组独立闭合返回（绕过 legacy `bad_tok_m/b_x_z/二次 clamp`），运行时断言轨内 `|sum-target|<=1e-4`、L1 误差 `<=1e-4`、无翻号与无 `a_clip` 穿透。零方差轻罚两遍扫描按 `step_normal_mixed_abs` 定标，`<=1e-9` 时预算与惩罚 `=0` 保护 P0-6 全零步。输出 `taca_v3_nm_*`（groups/applied_groups/moved_ratio/tool_l1_share/good_tool_bias/l2_var_ratio 等）与 `turn_diag` 每轮 `role/w`。
+
+### 6.2 D-Minimal（锁内仅 2 个 `verl/` 文件 + `environment.lock`）
+
+- `verl/verl/workers/config/rollout_correction.py`：允许 `gate5b_loss_mode="no_rsc"` 且 fail-closed 要求 `score_centering=False, bypass_mode=True, loss_type in ("reinforce","ppo_clip"), rollout_is in (None,"token"), rollout_is_batch_normalize=False, rollout_rs=None`；`rsc_tis/sfc_kl/ppo_clip` 仍锁 `score_centering=True`；`RolloutCorrectionConfig()` 默认行为保留。
+- `verl/verl/trainer/ppo/v1/trainer_base.py`：`_balance_batch` 对 `is_padding=True` 合成行 `min/max_global_steps=-1`；`_compute_advantage` 为每轨迹写 `version_span=max_global_steps-min_global_steps` 与 `traj_staleness=(global_steps-1)-max_global_steps`（padding 行 -1）随 `advantages/returns` 入 TQ；`_update_actor` `extra_info` 补 `global_step`。
+- `src/gate5b/rsc_tis.py`：`SUPPORTED_LOSS_MODES` 加 `no_rsc`、`_assert_arm_matches_rollout_correction` 对 no_rsc 校验、`resolve_loss_mode` 支持、`mount_support_guarded_kl` 拒绝 no_rsc（真 No-RSC 走 verl 原生 `ppo_loss`，无平行 loss）；新增 `_version_span_bucket_metrics`：支持集归一化 `(log_probs - log_support) - old_log_probs`（不是全词表 `log_probs - old_log_probs`），按 `by_version_span` 与 `by_staleness` 三桶（`0/1/2+`）输出 `seqs/resp_tokens/ess/is_clip_frac/d_kl/sc_train_head_mass`（response_mask 掩蔽、tag -1/padding 排除）并落盘 `actor_metrics.jsonl`。
+- `configs/arms/arm_no_rsc.yaml`；`configs/hardware/autodl_4x32g.yaml`（新增）与 `autodl_4x4090.yaml`（B3 修正）：显式 `strategy=fsdp2 + fsdp_config.strategy=fsdp2 + fsdp_size=4 + model_dtype=bf16 + offload_policy=false + param_offload=false + optimizer_offload=false`；4x32g `util=0.60`、`watermark_batches=2.5` 起测，4x4090 `util=0.55`、`watermark_batches=1`。注释写明 **拒绝 V100-32GB（sm_70，无原生 bf16/flash-attn2）**，RTX 5090-32GB（sm_120）须实机核验 `torch 2.14.0+cu130 / vllm 0.35.0 / flash_attn 2.8.3`；L4 17CU 探针预算（12+12+5+2≈31 步 + 4 冷启动 ≈2.1h ≈10–11 CU）与 `W=2.5 -> 3.0` 阶梯及 `vllm:num_preemptions` 监控为待执行计划（**未实跑 GPU**）。
+- `environment.lock` 已更新 `rollout_correction.py`（708 行）/ `trainer_base.py`（2174 行）行数与 SHA256，6/6 文件校验通过。
+
+### 6.3 CPU 验证实测摘要（非 GPU）
+
+- 单测 `phase3_research/checks/p3_r4_stage2_unit_tests.py`：**106/106 PASS**（`p3_r4_stage2_unit_results.json`）。
+- 真实 4B Wave 1B 最终代码离线复算 `phase3_research/checks/p3_r4_stage2_final_verify.py`（`p3_r4_stage2_final_verify_results.json`）：主配置 `(2.5, 0.70)` 在 S0(91)/S1(105)/S2 去重 50 步(96) 全部硬门槛通过：moved `15.77% [14.23,17.18] / 16.44% [15.13,17.66] / 16.00% [14.58,17.24]`；tL1 `78.55/79.21/79.76%`；tAmp `94.13/93.44/94.72%`；cov `85/91, 98/105, 88/96`；Fct `3.05/3.00/3.27×`（med `2.61/2.38/2.44×`）；Pct `2.18/2.37/2.42×`（med `1.78/1.91/1.90×`）；max_alg_err `9.06e-6/1.62e-5/1.62e-5`；flips=0；Track B diff=0.0；`s=0` 逐 bit max diff=0.0；基线与主配置 strict-zero 步保留 `1/2/2`；`zv=0.03/0.05` 步级 penalty share 峰严格 `3.0%/5.0%` 且不改变 normal-mixed 指标；P1 同总体 S0 `2.72% cov 51/91`、S1 `2.57% cov 59/105`、S2 `2.27% cov 47/96`。完整表格与对照差异解释见 `TUNING_AND_PITFALLS.md` §八与 `round4_ds_stage2_worklog.md`。
+- **待执行（GPU `[待实测]`）**：Colab L4 17 CU 上 Qwen3-1.7B 的 12 步 `S0` vs TACA v3 机制冒烟 + 5 步高 staleness 探针（`W=2.5` 起测、监控 `vllm:num_preemptions`）+ 2 步 `arm_no_rsc` 冒烟；AutoDL 4×32GB 实机先确认 GPU 型号/`torch.cuda.is_bf16_supported()`/2-step probe 后跑 4B 矩阵（`S0` vs TACA-v3 80 步、高 staleness `RSC+TIS` vs `No-TIS/No-KL` vs `No-RSC` vs `DAPO`）。
