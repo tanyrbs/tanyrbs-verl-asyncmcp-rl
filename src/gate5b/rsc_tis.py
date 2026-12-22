@@ -1055,10 +1055,10 @@ def _version_span_bucket_metrics(
             "is_clip_count": 0 if tis_active else None,
             "weight_sum": 0.0 if tis_active else None,
             "weight_sq_sum": 0.0 if tis_active else None,
-            "d_kl": 0.0,
+            "d_kl": 0.0 if dkl_padded is not None else None,
             "d_kl_sum": 0.0 if dkl_padded is not None else None,
             "d_kl_tokens": 0,
-            "sc_train_head_mass": 0.0,
+            "sc_train_head_mass": 0.0 if thm is not None else None,
             "sc_train_head_mass_sum": 0.0 if thm is not None else None,
             "sc_train_head_mass_tokens": 0,
         }
@@ -1110,7 +1110,7 @@ def _version_span_bucket_metrics(
         else:
             dkl_sum = None
             dkl_tokens = 0
-            dkl = 0.0
+            dkl = None
 
         if thm is not None:
             thm_vals = thm[tok_in].double()
@@ -1120,7 +1120,7 @@ def _version_span_bucket_metrics(
         else:
             thm_sum = None
             thm_tokens = 0
-            head_mass = 0.0
+            head_mass = None
 
         return {
             "seqs": seqs,
@@ -1498,18 +1498,20 @@ def mount_support_guarded_kl(
         if global_step_val is not None:
             break
 
-    def _with_actor_extra_ctx(extra_fields: dict[str, Any]) -> dict[str, Any]:
-        out_extra = dict(extra_fields)
-        out_extra["resp_tokens"] = int(resp_tokens)
-        if global_step_val is not None:
-            out_extra["global_step"] = int(global_step_val)
-        return out_extra
-
     _validate_runtime_topk_rows(data, response_mask, no_padding_2_padding)
 
     global_batch_info = _validate_global_batch_info(
         _cfg_get(config, "global_batch_info", None), l_norm_val
     )
+    dp_size_val = int(global_batch_info["dp_size"])
+
+    def _with_actor_extra_ctx(extra_fields: dict[str, Any]) -> dict[str, Any]:
+        out_extra = dict(extra_fields)
+        out_extra["resp_tokens"] = int(resp_tokens)
+        out_extra["dp_size"] = dp_size_val
+        if global_step_val is not None:
+            out_extra["global_step"] = int(global_step_val)
+        return out_extra
     loss_agg_mode = str(_cfg_get(actor_cfg, "loss_agg_mode", "") or "").strip()
     if loss_agg_mode != "seq-mean-token-sum-norm":
         raise ValueError(

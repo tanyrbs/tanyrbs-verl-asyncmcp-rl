@@ -79,6 +79,19 @@ STEP_KEYS = [
     "adv/b_exec",
     "adv/c_hard",
     "adv/b_max",
+    "adv/taca_v3_strength",
+    "adv/taca_v3_text_weight",
+    "adv/zv_fault_budget_ratio",
+    "adv/taca_v3_nm_groups",
+    "adv/taca_v3_nm_applied_groups",
+    "adv/taca_v3_nm_moved_ratio",
+    "adv/taca_v3_nm_tool_l1_share",
+    "adv/taca_v3_nm_tool_amp_share",
+    "adv/taca_v3_nm_good_tool_bias",
+    "adv/taca_v3_nm_l2_var_ratio",
+    "adv/zv_fault_penalty_mass",
+    "adv/zv_fault_applied_groups",
+    "adv/zv_fault_zero_budget_guard",
     "critic/score/mean",
     "critic/score/max",
     "critic/score/min",
@@ -365,6 +378,19 @@ def _summarize_adv_hook(rows: list[dict[str, Any]] | None) -> dict[str, Any] | N
         ("b_max", "mean"),
         ("a_clip", "mean"),
         ("first_404_ratio", "mean"),
+        ("taca_v3_strength", "mean"),
+        ("taca_v3_text_weight", "mean"),
+        ("zv_fault_budget_ratio", "mean"),
+        ("taca_v3_nm_groups", "sum"),
+        ("taca_v3_nm_applied_groups", "sum"),
+        ("taca_v3_nm_moved_ratio", "mean"),
+        ("taca_v3_nm_tool_l1_share", "mean"),
+        ("taca_v3_nm_tool_amp_share", "mean"),
+        ("taca_v3_nm_good_tool_bias", "mean"),
+        ("taca_v3_nm_l2_var_ratio", "mean"),
+        ("zv_fault_penalty_mass", "sum"),
+        ("zv_fault_applied_groups", "sum"),
+        ("zv_fault_zero_budget_guard", "sum"),
     ]:
         key = field if not (field == "net_group_adv_mass_total" and op == "mean") else "net_group_adv_mass_total_mean"
         if field == "net_group_adv_mass" and op == "mean":
@@ -515,7 +541,7 @@ def _pool_bucket_rows(entries: list[dict[str, Any]]) -> dict[str, Any]:
         if _is_finite_num(ds) and isinstance(dt, int) and not isinstance(dt, bool) and dt > 0:
             dkl_sum += float(ds)
             dkl_tokens += dt
-        elif ntok > 0 and _is_finite_num(ent.get("d_kl")):
+        elif "d_kl_sum" not in ent and ntok > 0 and _is_finite_num(ent.get("d_kl")):
             dkl_sum += float(ent["d_kl"]) * float(ntok)
             dkl_tokens += ntok
 
@@ -524,7 +550,7 @@ def _pool_bucket_rows(entries: list[dict[str, Any]]) -> dict[str, Any]:
         if _is_finite_num(hs) and isinstance(ht, int) and not isinstance(ht, bool) and ht > 0:
             thm_sum += float(hs)
             thm_tokens += ht
-        elif ntok > 0 and _is_finite_num(ent.get("sc_train_head_mass")):
+        elif "sc_train_head_mass_sum" not in ent and ntok > 0 and _is_finite_num(ent.get("sc_train_head_mass")):
             thm_sum += float(ent["sc_train_head_mass"]) * float(ntok)
             thm_tokens += ntok
 
@@ -667,6 +693,23 @@ def _summarize_actor(
             {r.get("tis_cap") for r in rows if r.get("tis_cap") is not None}
         ),
     }
+    def _valid_dp_size(val: Any) -> int | None:
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+            return int(val)
+        return None
+
+    all_dp_sizes = sorted(
+        {d for d in (_valid_dp_size(r.get("dp_size")) for r in rows) if d is not None}
+    )
+    out["dp_size_values"] = all_dp_sizes
+    dp_by_step: dict[Any, list[int]] = {}
+    for r in rows:
+        gs = r.get("global_step")
+        ds_val = _valid_dp_size(r.get("dp_size"))
+        if gs is not None and ds_val is not None:
+            dp_by_step.setdefault(gs, []).append(ds_val)
+    legacy_dp = max(all_dp_sizes) if all_dp_sizes else 1
+
     has_global_step = bool(rows) and all(r.get("global_step") is not None for r in rows)
     valid_num_steps = int(num_steps) if isinstance(num_steps, int) and num_steps > 0 else None
     if has_global_step:
@@ -677,6 +720,10 @@ def _summarize_actor(
         agg_mode = "raw_row_mean"
     out["actor_agg_mode"] = agg_mode
 
+    # Note: verl agg_loss multiplies per-rank partial sums by dp_size (cancelled
+    # by ReduceOp.AVG in verl logs).  Divide per-step / legacy sums by dp_size
+    # (default 1 for legacy single-GPU rows without dp_size).  Bucket pooling
+    # below accumulates raw token sums directly and must NOT divide by dp_size.
     for col in ("d_kl_rev_in", "d_kl_ps_q", "kl_loss", "leak_barrier"):
         raw_vals = [
             float(v)
@@ -689,16 +736,23 @@ def _summarize_actor(
         if has_global_step:
             by_step: dict[Any, list[float]] = {}
             for r in rows:
-                if r.get("global_step") is None:
+                gs = r.get("global_step")
+                if gs is None:
                     continue
                 v = r.get(col)
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-                    by_step.setdefault(r.get("global_step"), []).append(float(v))
-            step_sums = [sum(vals) for vals in by_step.values() if vals]
+                    by_step.setdefault(gs, []).append(float(v))
+            step_sums = [
+                sum(vals) / float(max(dp_by_step[gs]) if dp_by_step.get(gs) else 1)
+                for gs, vals in by_step.items()
+                if vals
+            ]
             agg_value = statistics.fmean(step_sums) if step_sums else None
         elif valid_num_steps is not None:
             agg_value = (
-                sum(raw_vals) / max(valid_num_steps, 1) if raw_vals else None
+                sum(raw_vals) / (float(max(valid_num_steps, 1)) * float(legacy_dp))
+                if raw_vals
+                else None
             )
         else:
             agg_value = raw_mean
@@ -753,14 +807,25 @@ def _summarize_trajectories(rows: list[dict[str, Any]] | None) -> dict[str, Any]
             key=lambda kv: int(kv[0]),
         )
     )
-    staleness = []
+    # Note: max_global_steps - min_global_steps is version_span (intra-trajectory
+    # weight version span).  trajectories.jsonl does not store consumer
+    # global_steps, so true traj_staleness cannot be computed here;
+    # trajectory_staleness_{mean,max} are retained as historical compat aliases.
+    version_spans = []
     for r in rows:
         lo = r.get("min_global_steps")
         hi = r.get("max_global_steps")
-        if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
-            staleness.append(float(hi) - float(lo))
-    out["trajectory_staleness_mean"] = _aggregate(staleness, "mean")
-    out["trajectory_staleness_max"] = _aggregate(staleness, "max")
+        if (
+            isinstance(lo, (int, float))
+            and not isinstance(lo, bool)
+            and isinstance(hi, (int, float))
+            and not isinstance(hi, bool)
+        ):
+            version_spans.append(float(hi) - float(lo))
+    out["version_span_mean"] = _aggregate(version_spans, "mean")
+    out["version_span_max"] = _aggregate(version_spans, "max")
+    out["trajectory_staleness_mean"] = out["version_span_mean"]
+    out["trajectory_staleness_max"] = out["version_span_max"]
     topk_rows = [r for r in rows if isinstance(r.get("topk_check"), dict)]
     out["topk_total"] = len(topk_rows)
     out["topk_passed"] = sum(1 for r in topk_rows if _topk_passed(r.get("topk_check")))
@@ -902,6 +967,9 @@ def _config_summary(config_path: Path) -> dict[str, Any] | None:
         "b_max": gate5b.get("b_max"),
         "c_hard": gate5b.get("c_hard"),
         "b_exec_enabled": gate5b.get("b_exec_enabled"),
+        "taca_v3_strength": gate5b.get("taca_v3_strength"),
+        "taca_v3_text_weight": gate5b.get("taca_v3_text_weight"),
+        "zv_fault_budget_ratio": gate5b.get("zv_fault_budget_ratio"),
         "loss_mode": gate5b.get("loss_mode"),
         "filter_groups_enable": filter_groups.get("enable"),
         "filter_groups_metric": filter_groups.get("metric"),

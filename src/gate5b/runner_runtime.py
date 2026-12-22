@@ -98,7 +98,7 @@ def find_verl_dir(cli_value: str | None = None) -> Path | None:
     if not candidate:
         return None
     p = Path(candidate)
-    return p if p.exists() else None
+    return p.resolve() if p.exists() else None
 
 
 def build_runtime_env(

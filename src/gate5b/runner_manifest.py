@@ -133,6 +133,12 @@ def write_run_manifest(
                 "n_gpus_per_node": trainer_cfg.get("n_gpus_per_node"),
                 "trainer_mode": (trainer_cfg.get("v1") or {}).get("trainer_mode"),
                 "total_training_steps": trainer_cfg.get("total_training_steps"),
+                "watermark_batches": ((trainer_cfg.get("v1") or {}).get("colocate_async") or {}).get(
+                    "watermark_batches"
+                ),
+                "gpu_memory_utilization": rollout.get("gpu_memory_utilization"),
+                "offload_policy": (actor.get("fsdp_config") or {}).get("offload_policy"),
+                "fsdp_size": (actor.get("fsdp_config") or {}).get("fsdp_size"),
             },
             "model": model.get("path"),
             "init_model": dict(init_model_resolution) if isinstance(init_model_resolution, dict) else {},

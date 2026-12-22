@@ -627,6 +627,7 @@ def compose_verl_config(
     single rollout_correction source into algorithm scope, validates topology
     and JSONL/parquet data paths, and writes the resolved config.
     """
+    verl_dir = Path(verl_dir).resolve()
     config_root = verl_dir / "verl" / "trainer" / "config"
     if not (config_root / "ppo_trainer.yaml").exists():
         raise RunnerError(f"verl config dir not found: {config_root}")
@@ -661,6 +662,13 @@ def compose_verl_config(
     if not isinstance(resolved, dict):
         raise RunnerError("resolved verl config is not a mapping")
     _validate_advantage_config(resolved)
+    from . import rsc_tis
+
+    try:
+        loss_mode = rsc_tis.resolve_loss_mode(resolved)
+        rsc_tis._assert_arm_matches_rollout_correction(resolved, loss_mode)
+    except (ValueError, RuntimeError) as exc:
+        raise RunnerError(str(exc)) from exc
     from .p0_contracts import Gate5bContractError, validate_gate5b_topology
 
     try:

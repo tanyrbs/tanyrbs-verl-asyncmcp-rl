@@ -1,29 +1,29 @@
-"""Dr.GRPO + deterministic turn hard/exec/protocol/budget credit reweighting (`gvpo_turn_drgrpo`).
+"""GVPO turn-level credit reweighting (`gvpo_turn_drgrpo`) incl. TACA v3 (M1-M6).
 
-Honest positioning: this is Dr.GRPO terminal group centering plus deterministic
-turn-level hard/exec/protocol/budget credit reweighting and an optional bounded
-TACA-style ``b_x_z`` tool-token advantage projection.  It is NOT the full paper
-TACA (no Decision Contrast / Supervised Replay) and not a full turn-level MDP.
-There is zero positive process reward: positive advantage comes only from
-terminal success (``A_term > 0``) applied to good tokens; failed trajectories
-never receive a positive token.
+Honest positioning: this module implements two turn-level credit schemes on
+top of Dr.GRPO terminal group centering (``gamma = 1.0``, no std normalization),
+neither of which is the full paper TACA (no Decision Contrast / Supervised
+Replay, not a full turn-level MDP):
+1. Legacy TACA-v1/v2 (``taca_v3_strength=0.0``): deterministic hard/exec/
+   protocol/budget turn reweighting (``c_hard=0.25``, ``b_exec_enabled=True``),
+   optional bounded ``b_x_z`` tool-token projection (default ``b_max=0.0``),
+   and optional A1/A3c/P1-Fixed match protection.
+2. TACA v3 (``taca_v3_strength>0.0``, mutually exclusive with legacy v1/v2
+   penalties and match protection): K=8 intra-group causal write-history DAG
+   ``H(m)`` (M6 ``valid_mutated`` HTTP 2xx lock), hierarchical Bayesian edge
+   contrast (``kappa=2.0``), M1 reachable early-stop/protocol lock, M2
+   post-write non-mutating read credit stripping, pass-trajectory recovered
+   error guard (``cls in ("hard", "exec")`` -> ``pass_recovered_err`` with
+   ``hi_m=1.0``), M3 exact box-constrained water-filling + fp32 conserved
+   painting (zero sign flips, ``a_clip`` invariant), and M5 orthogonal
+   zero-variance normal-all-fail fault budget (``zv_fault_budget_ratio``).
 
-Contract locks:
-- gamma = 1.0, no standard-deviation normalization (group centering only);
-- default ``b_max=0.0`` disables the bounded TACA ``b_x_z`` projection; override
-  ``gate5b.b_max=0.20`` for the projection ablation. Under ``score_centering``
-  the projection is added only on good-tool tokens of ``A_term > 0``
-  trajectories, so a constant shift is NOT strictly cancelled in expectation;
-- turn 3-way split: hard / exec / good;
-- hard turns (incl. protocol_error / budget_truncated): ``min(0, A_term) - c_hard``
-  with c_hard=0.25, never raised positive;
-- exec turns: ``0.0 if A_term > 0 else (1 + b_exec) * A_term`` when
-  ``b_exec_enabled=True`` (default), otherwise treated as good (ablation);
-- bounded TACA-style ``b_x_z = clamp(-bar_A_good_tool, 0, b_max)`` computed over
-  good tool tokens only, zero on Track B (boundary) groups, never added to bad
-  tokens, and only added to good_tool tokens of ``A_term > 0`` trajectories;
-- observation tokens (response_mask == 0) are identically 0;
-- infra-5xx trajectories excluded before group statistics.
+Shared invariants:
+- zero positive process reward: positive advantage comes only from terminal
+  success (``A_term > 0``); failed trajectories never receive a positive token;
+- observation tokens (``response_mask == 0``) are identically 0;
+- infra-5xx trajectories are excluded before group statistics;
+- Track B (boundary) groups are untouched by TACA v3 / ``b_x_z`` / ``zv``.
 """
 
 from __future__ import annotations
@@ -854,7 +854,8 @@ def _compute_taca_v3_group(
         lengths = [int(ft["tokens"]) for ft in feats]
         if len(feats) <= 1 or w_high_traj <= 1.0 + 1e-12 or sum(lengths) <= 0:
             adv = torch.zeros(tr.response_len, dtype=torch.float32)
-            adv[resp_m] = float(a_term)
+            clamped_a = max(-float(a_clip), min(float(a_clip), float(a_term)))
+            adv[resp_m] = clamped_a
             advs.append(adv)
             turn_diag_all.append(
                 [
@@ -908,7 +909,10 @@ def _compute_taca_v3_group(
                         else:
                             role = "fail_other_tool"
                     else:
-                        if ke == ne and phi > 0.05:
+                        if ft["cls"] in ("hard", "exec"):
+                            phi = min(phi, 0.0) - 0.5 * fault_bonus
+                            role = "pass_recovered_err"
+                        elif ke == ne and phi > 0.05:
                             role = "pass_decisive_tool"
                         elif 0 < ke < ne:
                             role = "pass_shared_tool"
@@ -916,7 +920,7 @@ def _compute_taca_v3_group(
                             role = "pass_other_tool"
                 score_m = math.exp(strength * phi)
                 lo_m = w_min
-                hi_m = w_high_traj
+                hi_m = 1.0 if role == "pass_recovered_err" else w_high_traj
             else:
                 tag = "PROTO" if ft["has_proto"] else "STOP"
                 e = (u, tag)
@@ -2024,15 +2028,22 @@ def gate5b_adv_est(
                 match_protect_min_k=int(_cfg("match_protect_min_k", 2)),
                 match_protect_redistrib_cap=float(_cfg("match_protect_redistrib_cap", 0.0)),
                 boundary_adv_weight=float(_cfg("boundary_adv_weight", 1.0)),
-                taca_v3_strength=float(_cfg("taca_v3_strength", 0.0)),
-                taca_v3_text_weight=float(_cfg("taca_v3_text_weight", 1.0)),
-                zv_fault_budget_ratio=float(_cfg("zv_fault_budget_ratio", 0.0)),
+                taca_v3_strength=_cfg("taca_v3_strength", 0.0),
+                taca_v3_text_weight=_cfg("taca_v3_text_weight", 1.0),
+                zv_fault_budget_ratio=_cfg("zv_fault_budget_ratio", 0.0),
             )
         elif advantage_mode == "group_centered":
+            raw_v3_strength = _cfg("taca_v3_strength", 0.0)
+            raw_zv_ratio = _cfg("zv_fault_budget_ratio", 0.0)
+            if isinstance(raw_v3_strength, bool) or isinstance(raw_zv_ratio, bool):
+                raise ValueError(
+                    "gate5b fail-closed: taca_v3_strength/zv_fault_budget_ratio must not be bool "
+                    f"for advantage_mode=group_centered (got {raw_v3_strength!r}, {raw_zv_ratio!r})"
+                )
             try:
                 v3_active = (
-                    float(_cfg("taca_v3_strength", 0.0)) > 0.0
-                    or float(_cfg("zv_fault_budget_ratio", 0.0)) > 0.0
+                    float(raw_v3_strength) > 0.0
+                    or float(raw_zv_ratio) > 0.0
                 )
             except (TypeError, ValueError) as exc:
                 raise ValueError(

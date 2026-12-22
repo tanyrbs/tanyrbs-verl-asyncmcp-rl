@@ -1,6 +1,6 @@
 # 工程提速、调优经验与踩坑实录
 
-> 更新日期：2026-12-21（Phase 3 Round 5：修正原文档重复 `## 八、` 编号冲突，清理过期“未提交边界”表述，并补记 Round 5 六项缺陷修复经验；完整历史原文见 [docs/archive/TUNING_AND_PITFALLS_full_20261221.md](docs/archive/TUNING_AND_PITFALLS_full_20261221.md)）。
+> 更新日期：2026-12-21（Phase 3 Round 6：补记 Round 6 D-01..D-12 修复与多卡/Hydra/观测踩坑；完整历史原文见 [docs/archive/TUNING_AND_PITFALLS_full_20261221.md](docs/archive/TUNING_AND_PITFALLS_full_20261221.md)）。
 
 ## 一、环境与运行时底线
 - **三隔离 venv 唯一来源**：新环境统一使用 `python scripts/bootstrap_repro_env.py --print-install-commands`，避免 `--no-deps` 遗漏 `torchdata`/`einops`/`pyzmq`/`openai`/`transformers`/`flash_attn` 等运行时依赖。
@@ -22,7 +22,7 @@
 ## 四、轮级信用塑形踩坑（Round 3）
 - **Pre-clip 守恒是假守恒**：Track A `r_task ∈ {-1, +1}` 下失败轨 `A_term` 可达 `-1.75`，`1.5×(-1.75)=-2.625` 会被 `a_clip=2.5` 截断；重分配必须基于 `headroom=clamp(raw_adv+a_clip, min=0)` 反向定标并只按实际转移计账。
 - **事后共同子集是 Collider**：`n=827/891/944` 随协议率变化，不可作主判分母；主判必须用训练前由 `S*` 唯一划定的 **`S*-Valid (n=828)` / `S*-Proto (n=166)`** 并同时报全量 Headline。
-- **效应量先量后判**：`Arm-P1-Fixed` 离线仅搬动 mixed 组 `2.6%–2.8%` 梯度质量，1.7B 十几步只能验机制不能测精度；`n=828` 单 seed `SE≈0.74pp`。
+- **效应量先量后判**：`Arm-P1-Fixed` 离线仅搬动 mixed 组 `2.6%–2.8%` 梯度质量，1.7B 十几步只能验机制不能测精度；`n=828`（`S0` `S*-Valid` 精确 `n=827`）单 seed `SE≈0.74pp`。
 
 ## 五、TACA v3 与 D-Minimal 落地踩坑（Round 4，CPU 离线验证）
 - **M6 写成功锁**：`H(m)` 只接收 `valid_mutated`（`tool_call_ok` + HTTP 2xx + 有效 DB hash 变化），拒绝 `http_500_app` 等脏写；不使用墙钟 `db_hash_before` 作状态键。
@@ -37,4 +37,11 @@
 4. **非 TIS 模式不得假装 `cap=2.0`**：`sfc_kl` / `ppo_clip` 不走 token TIS，分桶 `ess`/`is_clip_frac`/`weight_sum`/`weight_sq_sum` 必须为 `None` 并标记 `tis_active=False`；`rsc_tis` 缺合法 threshold 直接 fail-closed。
 5. **Fail-closed 校验必须覆盖全部入口**：只在 `runner_config` 拦截 legacy 冲突不够；`register.py` 与直接调用的 `compute_gvpo_taca_advantages` 必须同步拦截，防止单元测试或脚本绕过 compose 叠加惩罚。
 6. **过滤一致性与指标分母**：`is_readonly_grp` 不可绕过 M6 读原始 `tr.ever_mutated_db`，须读 `grp_feats[*]["mutated"]`；TACA v3 的 `bar_A_good_tool` 不可混入全部 `tool_m`，须严格用 `good_tool_m`。
-7. **YAML 隐藏继承是对比实验头号混杂源**：`arm1_dapo.yaml` 曾静默继承 `base.yaml` 的 `gvpo_taca + c_hard=0.25 + b_exec_enabled=true`；任何基线臂必须显式声明 `advantage_mode` 并归零旧惩罚，并在启动前检查 `manifest.json` 实际生效字段。
+7. **YAML 隐藏继承是对比实验头号混杂源**：`arm1_dapo.yaml`（Round 5 修复）与 `arm_no_rsc.yaml`（Round 6 修复）均曾静默继承 `base.yaml` 的 `gvpo_taca + c_hard=0.25 + b_exec_enabled=true`；任何基线臂必须显式声明 `advantage_mode` 并归零旧惩罚，并在启动前检查 `manifest.json` 实际生效字段。
+
+## 七、Round 6 缺陷修复踩坑（2026-12-21）
+1. **胜轨错误轮不能只靠组内边缘统计识别**：TACA v3 胜轨若未检查 `cls in ("hard","exec")`，偶发并自愈的 `invalid_args`/`http_500_app`/`tool_not_found` 会因 `ke=ne` 被判 `pass_decisive_tool` 并放大至 `2.243×`（Wave 1B 共 110 轮）；已修为 `pass_recovered_err` + `hi_m=1.0`，归零 `0/0/0`。
+2. **多卡 `agg_loss` 含 `* dp_size` 缩放**：`verl` 在 `ReduceOp.AVG` 下抵消该因子，但 `actor_metrics.jsonl` 若不记 `dp_size` 而直接按 `global_step` 求和，4 卡会将 `kl_loss`/`d_kl_rev_in`/`leak_barrier` 精确虚报 4×；分桶池化累加原始和则绝不能除 `dp_size`。
+3. **Hydra `initialize_config_dir` 要求绝对路径**：相对 `--verl-dir ./verl` 必须先 `.resolve()`，否则启动立即报 `HydraException`。
+4. **`score_centering=false`（`arm_no_rsc`）绕过 `actor_metrics.jsonl`**：不扩锁改 `verl/losses.py` 时，须明确 `arm_no_rsc` 从 `verl_run.log` + `trajectories.jsonl` 读取稳定性与 `version_span`/`staleness`。
+5. **缺失指标与提前类型转换会静默洗白故障**：分桶缺失 `d_kl`/`head_mass` 若填 `0.0` 会腰斩聚合均值（须输出 `None` 且仅缺 `*_sum` 键回退旧行）；`gate5b_adv_est` 提前 `float()` 会让 `bool` 绕过 fail-closed；`compose_verl_config` 须在 `--dry-run` 阶段即调用 `_assert_arm_matches_rollout_correction`。

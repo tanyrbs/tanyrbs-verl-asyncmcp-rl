@@ -1,0 +1,139 @@
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -891,6 +891,11 @@
+         if self._is_offload_optimizer:
+             offload_fsdp_optimizer(self.optimizer)
+ 
++    def _sync_weight_dtype(self) -> torch.dtype:
++        """Match rollout weight sync dtype to actor autocast dtype (fp16 on T4, bf16 default)."""
++        dt = getattr(self, "_autocast_dtype", torch.bfloat16)
++        return torch.float16 if dt == torch.float16 else torch.bfloat16
++
+     def get_per_tensor_param_shard(self, **kwargs):
+         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* FSDP shard
+         ``(name, local_flat_shard_bf16, ShardSpec)`` instead of all-gathering the full
+@@ -919,7 +924,7 @@
+                 spec = ShardSpec.from_param(param)
+                 p = param.to(device, non_blocking=True)
+                 if p.is_floating_point():
+-                    p = p.to(torch.bfloat16, non_blocking=True)
++                    p = p.to(self._sync_weight_dtype(), non_blocking=True)
+                 local = p.to_local() if hasattr(p, "to_local") else p
+                 yield name, local.reshape(-1), spec
+ 
+@@ -1058,7 +1063,7 @@
+                 for name, param in params.items():
+                     yield (
+                         name,
+-                        param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
++                        param.to(device, non_blocking=True).full_tensor().to(self._sync_weight_dtype(), non_blocking=True)
+                         if isinstance(param, DTensor)
+                         # clone: plain tensors also alias module storage, and bucketed
+                         # senders may flush after the restore has already run
+@@ -1439,10 +1444,60 @@
+             else torch.autocast(device_type=device_name, dtype=autocast_dtype)
+         )
+         with autocast_ctx:
+-            raw_output = self.module(
+-                **model_inputs,
+-                use_cache=False,
+-            )  # prevent model thinks we are generating
++            attn_impl = getattr(self.model_config.hf_config, "_attn_implementation", None) or getattr(
++                getattr(self.module, "config", None), "_attn_implementation", None
++            )
++            if attn_impl == "sdpa":
++                cu_seqlens = micro_batch["input_ids"].offsets().tolist()
++                total_len = int(model_inputs["input_ids"].size(1))
++                slices = [
++                    (int(cu_seqlens[i]), int(cu_seqlens[i + 1]))
++                    for i in range(len(cu_seqlens) - 1)
++                    if int(cu_seqlens[i + 1]) > int(cu_seqlens[i])
++                ]
++                if cu_seqlens and total_len > int(cu_seqlens[-1]):
++                    slices.append((int(cu_seqlens[-1]), total_len))
++                if len(slices) <= 1:
++                    raw_output = self.module(
++                        **{
++                            k: v
++                            for k, v in model_inputs.items()
++                            if k not in ("cu_seqlens", "cu_seqlens_cpu")
++                        },
++                        use_cache=False,
++                    )
++                else:
++                    if self.use_ulysses_sp:
++                        raise ValueError(
++                            "T4 SDPA patch requires ulysses_sequence_parallel_size=1 for packed inputs"
++                        )
++                    if tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False):
++                        raise ValueError(
++                            "T4 SDPA patch requires use_fused_kernels=False for packed inputs"
++                        )
++                    from types import SimpleNamespace
++
++                    logits_chunks = []
++                    pos = model_inputs.get("position_ids")
++                    base_kwargs = {
++                        k: v
++                        for k, v in model_inputs.items()
++                        if k not in ("input_ids", "attention_mask", "position_ids", "cu_seqlens", "cu_seqlens_cpu")
++                    }
++                    for s, e in slices:
++                        slice_inputs = dict(base_kwargs)
++                        slice_inputs["input_ids"] = model_inputs["input_ids"][:, s:e]
++                        slice_inputs["attention_mask"] = None
++                        if pos is not None:
++                            slice_inputs["position_ids"] = pos[:, :, s:e] if pos.dim() == 3 else pos[:, s:e]
++                        slice_out = self.module(**slice_inputs, use_cache=False)
++                        logits_chunks.append(slice_out.logits)
++                    raw_output = SimpleNamespace(logits=torch.cat(logits_chunks, dim=1))
++            else:
++                raw_output = self.module(
++                    **model_inputs,
++                    use_cache=False,
++                )  # prevent model thinks we are generating
+ 
+             model_output = self.prepare_model_outputs(
+                 output=raw_output, output_args=output_args, micro_batch=micro_batch, logits_processor_func=loss_function
+--- a/verl/workers/engine/fsdp/models/monkey_patch.py
++++ b/verl/workers/engine/fsdp/models/monkey_patch.py
+@@ -102,7 +102,14 @@
+         if patch_qwen3_5_linear_attention(model_type):
+             setattr(model, _PACKED_CU_SEQLENS_ATTR, True)
+ 
+-    patch_flash_attention_for_ulysses()
++    attn_impl = getattr(model.config, "_attn_implementation", None)
++    if ulysses_sp_size > 1 or attn_impl == "flash_attention_2":
++        patch_flash_attention_for_ulysses()
++    else:
++        print(
++            f"Skipping _flash_attention_forward monkey patch for "
++            f"attn_implementation={attn_impl!r} (sp={ulysses_sp_size})"
++        )
+ 
+     patch_forward_with_backends(model, use_fused_kernels=use_fused_kernels, fused_kernels_backend=fused_kernels_backend)
+ 
+--- a/verl/workers/engine/fsdp/models/ulysses.py
++++ b/verl/workers/engine/fsdp/models/ulysses.py
+@@ -17,7 +17,10 @@
+ from typing import Optional
+ 
+ import torch
+-from transformers.modeling_flash_attention_utils import _flash_attention_forward
++try:
++    from transformers.modeling_flash_attention_utils import _flash_attention_forward
++except ImportError:
++    _flash_attention_forward = None
+ 
+ from verl.workers.engine.fsdp.utils.ulysses import (
+     gather_heads_scatter_seq,
+@@ -131,6 +134,9 @@
+ 
+ def patch_flash_attention_for_ulysses() -> None:
+     """Patch HF's global flash attention entrypoint for Ulysses SP and remove-padding."""
++    if _flash_attention_forward is None:
++        print("Skipping _flash_attention_forward patch: flash attention utils unavailable")
++        return
+     from transformers.integrations import flash_attention
+ 
+     flash_attention._flash_attention_forward = _ulysses_flash_attention_forward

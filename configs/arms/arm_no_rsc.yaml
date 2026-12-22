@@ -1,11 +1,26 @@
 # Arm no_rsc: explicit opt-in true No-RSC ablation.
 # Uses verl native policy_loss path (score_centering=false) with
 # gate5b_loss_mode=no_rsc (rsc_tis/sfc_kl/ppo_clip remain fail-closed on
-# score_centering=true).  CLI override rollout_is=null tests pure vanilla
-# REINFORCE with no TIS weights; rollout_is=token keeps token TIS weighting.
+# score_centering=true).  Explicitly zeroes legacy TACA-v1/v2/v3 switches
+# (aligned with arm1_dapo.yaml) so bare --arm arm_no_rsc runs are unconfounded.
+# CLI override loss_type=ppo_clip rollout_is=null rollout_is_threshold=null
+# yields true Vanilla DAPO; default loss_type=reinforce rollout_is=token tests
+# token TIS weighting without score_centering.
+# Note: score_centering=false bypasses mount_support_guarded_kl, so no
+# actor_metrics.jsonl is emitted; inspect verl_run.log + trajectories.jsonl.
 gate5b:
   init_model_path: runs/arm0_sft_s2/model/merged
   loss_mode: no_rsc
+  advantage_mode: group_centered
+  c_hard: 0.0
+  b_exec_enabled: false
+  b_max: 0.0
+  match_protect_alpha: 0.0
+  match_protect_redistrib_cap: 0.0
+  boundary_adv_weight: 1.0
+  taca_v3_strength: 0.0
+  taca_v3_text_weight: 1.0
+  zv_fault_budget_ratio: 0.0
 
 actor_rollout_ref:
   actor:
