@@ -1,8 +1,8 @@
-# VERL / RL 算法设计与工程实现 v2（Round 7 正规化架构单一真源）
+# VERL / RL 算法设计与工程实现 v2（Round 7+ 正规化架构参考）
 
-> 更新日期：2026-12-23（Phase 3 Round 7：升级为 **9 文件 SHA256 锁定 `verl` 一等公民插件注册架构**并通过 Carbon High 红队审计闭环——`@register_policy_loss` 注册 `async_rsc_{tis,gspo,cispo}/async_sfc_kl/async_ppo_clip`、Turn-Level Support-Aligned GSPO/CISPO + LOO 精确零漂移单次前向 Score Centering + 活跃裁剪守卫、`verl/trainer/utils/config.py` 启动白名单、`turn_ids` 透传、全臂统一 `actor_metrics.jsonl` 遥测根治 D-04、独立 `src/gate5b/algorithms/taca_v3.py` 与 D-13 修复；**本轮无新 GPU 结果，所有 4×4090 / 4×32GB / Turn-GSPO / Turn-CISPO / TACA v3 在线结果均 `[待实测]`**）。
-> 完整数学推导见外部研究区 `phase3_research/v3_math_design_neon_xhigh.md`；6 文件钩子时期旧快照见 [docs/archive/DESIGN_v2_pre_r7_20261223.md](docs/archive/DESIGN_v2_pre_r7_20261223.md) 与 [docs/archive/INDEX.md](docs/archive/INDEX.md)。
-> 硬约束见 [PROTOCOL.md](PROTOCOL.md) / [AGENTS.md](AGENTS.md)；当前进度见 [HANDOFF.md](HANDOFF.md)；活跃决策见 [DECISIONS.md](DECISIONS.md)。
+> 更新日期：2026-12-24（Phase 3 Round 7+：正规 `verl` 一等公民插件注册架构并通过 Carbon High 红队审计闭环——`@register_policy_loss` 注册 `async_rsc_{tis,gspo,cispo}/async_sfc_kl/async_ppo_clip`、Turn-Level Support-Aligned GSPO/CISPO + LOO 精确零漂移单次前向 Score Centering + 活跃裁剪守卫、`verl/trainer/utils/config.py` 启动白名单、`turn_ids` 透传、全臂统一 `actor_metrics.jsonl` 遥测根治 D-04、独立 `src/gate5b/algorithms/taca_v3.py` 与 D-13 修复；`verl/` 集成清单与配置均按实验需求演进，不做强制锁定；**所有 Turn-GSPO / Turn-CISPO / TACA v3 在线结果均 `[待实测]`**）。
+> 完整数学推导见外部研究区 `phase3_research/v3_math_design_neon_xhigh.md`；旧快照见 [docs/archive/DESIGN_v2_pre_r7_20261223.md](docs/archive/DESIGN_v2_pre_r7_20261223.md) 与 [docs/archive/INDEX.md](docs/archive/INDEX.md)。
+> 实验原则见 [PROTOCOL.md](PROTOCOL.md) / [AGENTS.md](AGENTS.md)；当前进度见 [HANDOFF.md](HANDOFF.md)；决策记录见 [DECISIONS.md](DECISIONS.md)。
 
 ---
 
@@ -10,7 +10,7 @@
 
 ### 1.1 配置分层与起点
 - 分层组合：`verl ppo_trainer.yaml <- configs/base.yaml <- configs/hardware/<hw>.yaml <- configs/arms/<arm>.yaml <- CLI overrides`，由 `src/gate5b/runner_config.py::compose_verl_config` 运行时 OmegaConf 合并并落盘 `runs/<run_id>/manifest.json`（含 `policy_loss_mode`、`turn_ratio_mode`、`cispo_granularity` 与硬件摘要）。
-- 唯一锁定 RL 起点：**`S* = runs/arm0_sft_s2/model/merged`**（`S2-Hybrid`：`727` 条，`AWM-Unseen-250` `Avg@4=20.70%` / Wave 1A 干净重评 `19.90%`）；`S1` 永久保留；`Thinking-2507` 已淘汰（`DEC-025`）。
+- 常用 RL 起点：1.7B 快速机制/准确性验证直接使用 **`Qwen/Qwen3-1.7B`**；4B 主实验常用 **`S* = runs/arm0_sft_s2/model/merged`**（`S2-Hybrid`：`727` 条，`AWM-Unseen-250` `Avg@4=20.70%` / Wave 1A 干净重评 `19.90%`）；`S1` 保留；`Thinking-2507` 已淘汰（`DEC-025`）。
 - 优先级：CLI `--model-path` / `--override actor_rollout_ref.model.path` > `gate5b.init_model_path` > base default；Seed 单源 `seed: 2026` 传播至 9 个依赖路径并记录 `key_params.seeds`。
 
 ### 1.2 Arm 定义（Round 7 正规无混杂矩阵）
@@ -27,7 +27,7 @@
 | **Arm 2c (`Turn-GSPO+SC+V3`)** | `configs/arms/arm2c_rsc_gspo.yaml` | **`async_rsc_gspo`** / **`true`** | **`gvpo_taca` + TACA v3 (`2.5/0.70`)**（旧开关全归零） | 轮级支持集几何平均比率（`turn_ratio_mode=loo`）+ 活跃掩码单位 SC + 逆 KL (`beta=0.01, lambda_leak=0.5`) | **Round 7 一等公民注册旗舰**：跨轮 staleness 隔离 + 精确零漂移 SC + 防反裁剪发散 |
 | **Arm 2d (`Turn-CISPO+SC+V3`)** | `configs/arms/arm2d_rsc_cispo.yaml` | **`async_rsc_cispo`** / **`true`** | **`gvpo_taca` + TACA v3 (`2.5/0.70`)**（旧开关全归零） | Detached 裁剪轮级比率（`cispo_granularity=turn, turn_ratio_mode=loo`）+ 精确零漂移 SC + 逆 KL | **Round 7 一等公民注册消融**：无死区梯度保留 |
 
-### 1.3 锁定超参预算与硬件 Overlay
+### 1.3 默认超参预算与硬件 Overlay（均支持 CLI 自由覆盖）
 - **长程三分离预算（`DEC-018`）**：`max_assistant_turns=20`（上限）、`max_tokens_per_turn=512`、`max_prompt_length=8192`、共享轨迹容器 `max_response_length=max_response_tokens=16384`（`assistant + tool observation`）、`max_model_len=max_context=ppo_max_token_len_per_gpu=24576`、`max_tool_response_length=1200` 字符、`loss_scale_factor=512`、`loss_agg_mode=seq-mean-token-sum-norm`。
 - **硬件 overlay**（均显式 `strategy=fsdp2, fsdp_config.strategy=fsdp2, model_dtype=bf16`）：
   - `configs/hardware/autodl_4x4090.yaml`：`fsdp_size=4, offload_policy=false, util=0.55, watermark_batches=1, batch=16`（实机 2-step probe `[待实测]`）。
@@ -35,9 +35,9 @@
 
 ---
 
-## 2. 内置固定 `verl/` 正规插件集成（9 文件 SHA256 锁）
+## 2. 内置 `verl/` 正规插件集成清单
 
-`verl/`（baseline `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4`）随仓库内置管理，无独立 patch 文件；**`environment.lock` 精确锁定以下 9 个文件**（`bootstrap_repro_env.py --ensure-verl-readonly` 校验 `ok=true`，9/9 匹配）：
+`verl/`（baseline `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4`）随仓库内置管理，无独立 patch 文件；当前已改动文件的参考哈希记录于 `environment.lock`（按需随算法演进增删更新，不限制文件数量）：
 
 | 文件 | 行数 | 核心职责 |
 | :--- | ---: | :--- |

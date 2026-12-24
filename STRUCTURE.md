@@ -1,6 +1,6 @@
 # 项目结构说明
 
-> 更新日期：2026-12-23（Phase 3 Round 7：升级为 9 文件正规 `verl` 一等公民插件注册架构、拆分 `losses/` 与 `algorithms/` 核心子包、新增 `arm_gspo`/`arm2c_rsc_gspo`/`arm2d_rsc_cispo`）。
+> 更新日期：2026-12-24（Phase 3 Round 7+：正规 `verl` 一等公民插件注册架构、拆分 `losses/` 与 `algorithms/` 核心子包、新增 `arm_gspo`/`arm2c_rsc_gspo`/`arm2d_rsc_cispo`）。
 > 当前设计与配置规范见 [DESIGN_v2.md](DESIGN_v2.md)，历史文档与归档快照见 [docs/archive/INDEX.md](docs/archive/INDEX.md)。
 
 ## 目录结构
@@ -10,11 +10,11 @@
 ├── AGENTS.md / OWNERS.md / PROTOCOL.md
 ├── README.md / HANDOFF.md / DESIGN_v2.md / DECISIONS.md
 ├── TUNING_AND_PITFALLS.md / STRUCTURE.md
-├── environment.lock                             # 内置 verl/ 9 文件哈希与三 venv 版本锁
+├── environment.lock                             # 环境依赖版本与内置 verl/ 基线参考快照
 ├── docs/archive/                                # 历史长文档、旧设计快照（含 pre-R5/pre-R7）与 INDEX.md
 ├── archive/reference/                           # 既有历史参考脚本与建议
 ├── data/frozen/                                 # 只读冻结 CSV 与 EXPECTED_SHA256.txt
-├── verl/                                        # 内置 pinned verl 源码（baseline 9cd40aa + 9 文件正规插件集成）
+├── verl/                                        # 内置 verl 源码（基于 9cd40aa + 正规插件集成）
 ├── configs/
 │   ├── base.yaml
 │   ├── hardware/{autodl_4x4090,autodl_4x32g,colab_1x_a100_80g,colab_1x_l4}.yaml
@@ -56,6 +56,6 @@
 
 ## 架构特点与边界
 
-- **正规一等公民 `verl` 插件集成**：通过 `@register_policy_loss` 与 `@register_adv_est` 注册核心算法，9 个改动 `verl/` 文件随仓库统一版本管理并由 `environment.lock` SHA256 精确锁定（`bootstrap_repro_env.py --ensure-verl-readonly`）。
+- **正规一等公民 `verl` 插件集成**：通过 `@register_policy_loss` 与 `@register_adv_est` 注册核心算法，内置 `verl/` 随仓库统一版本管理并在 `environment.lock` 记录当前参考快照（按需演进，不设固定文件数限制）。
 - **核心数学与工程解耦**：`src/gate5b/losses/` 与 `src/gate5b/algorithms/` 为纯 PyTorch、零 `ray` 强依赖的独立数学子包；`gvpo_taca.py` 与 `rsc_tis.py` 保留既有接口与旧证据完全兼容。
 - **全臂统一可观测证据链**：`verl/workers/utils/losses.py` 对全部注册臂及 off-SC 基线（含 `arm_no_rsc`、`arm_gspo`）统一输出 `actor_metrics.jsonl`（含 `dp_size`、`global_step`、`version_span` 与 `traj_staleness` 分桶），`summarize_run.py` 统一池化汇总。

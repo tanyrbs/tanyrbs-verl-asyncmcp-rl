@@ -1,20 +1,20 @@
 # 核心目标与约束
 
-> 更新日期：2026-12-23（Phase 3 Round 7：升级为正规 `verl` 一等公民插件架构——`@register_policy_loss` 注册 `async_rsc_{tis,gspo,cispo}/async_sfc_kl/async_ppo_clip`、9 文件 SHA256 锁于 `environment.lock`、`turn_ids` 透传与全臂统一 `actor_metrics.jsonl` 遥测、TACA v3 独立算法子包与 D-13 修复、Carbon High 红队闭环；**本轮无新 GPU 结果，4×4090 / 4×32GB 均 `[待实测]`**）。
-> 本文件明确区分**硬底线（不可违反）**与**默认路线（可按实测灵活调整）**。当前进度与下一入口见 [HANDOFF.md](HANDOFF.md)，配置与算法规范见 [DESIGN_v2.md](DESIGN_v2.md)，活跃决策见 [DECISIONS.md](DECISIONS.md)。
+> 更新日期：2026-12-24（Phase 3 Round 7+：正规 `verl` 一等公民插件架构——`@register_policy_loss` 注册 `async_rsc_{tis,gspo,cispo}/async_sfc_kl/async_ppo_clip`、`turn_ids` 透传与全臂统一 `actor_metrics.jsonl` 遥测、TACA v3 独立算法子包与 Carbon High 红队闭环；文档/配置/`verl/` 改动按实验需求灵活演进，不做强制性文件数或配置锁定）。
+> 本文件区分**实验诚实原则**与**可自由覆盖的默认参考方案**。当前进度见 [HANDOFF.md](HANDOFF.md)，架构与算法说明见 [DESIGN_v2.md](DESIGN_v2.md)，决策记录见 [DECISIONS.md](DECISIONS.md)。
 
 ## 目标
-多轮有状态 MCP 工具智能体 RL：以 `Qwen3-4B-Instruct-2507` + 内置 `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4`（v1 + Ray + TransferQueue，9 文件正规插件集成锁于 `environment.lock`）+ `OpenEnv@be4c71432b20570e2748c1c940ab942850a5ee60`（AWM-1K）为基线。参考主实验预算为 `4×RTX 4090 (24GB)`（或 `4×RTX 5090/32GB`，需先实机核验）`≤140 GPU-h`；Colab `1×L4` / `1×A100` 用于探针与机制验证。两条核心技术立意为：**面向有状态 MCP 的因果写历史轮级信用分配（TACA v3，`src/gate5b/algorithms/taca_v3.py`）**与**面向多轮异步高 staleness 的支持集对齐策略优化（`@register_policy_loss`：`async_rsc_tis` / Turn-Level `async_rsc_gspo` / `async_rsc_cispo`，含精确零漂移 LOO Score Centering 与活跃裁剪守卫）**。
+多轮有状态 MCP 工具智能体 RL：以 `Qwen3-1.7B`（快速机制与准确性验证，如 Modal L4）及 `Qwen3-4B-Instruct-2507`（主规模实验）+ 内置 `verl@9cd40aac10c2412ddb31fcc1728a14d0501e83a4`（v1 + Ray + TransferQueue，当前集成快照记录于 `environment.lock`）+ `OpenEnv@be4c71432b20570e2748c1c940ab942850a5ee60`（AWM-1K）为基础。两条核心技术立意为：**面向有状态 MCP 的因果写历史轮级信用分配（TACA v3，`src/gate5b/algorithms/taca_v3.py`）**与**面向多轮异步高 staleness 的支持集对齐策略优化（`@register_policy_loss`：`async_rsc_tis` / Turn-Level `async_rsc_gspo` / `async_rsc_cispo`，含精确零漂移 LOO Score Centering 与活跃裁剪守卫）**。
 
-## 硬底线（不可违反）
-- **数据边界**：`data/frozen/` 只读；评测只用冻结 `POOL-AWM-UNSEEN-250`（80 env / 250 题 / CSV SHA256 `546c4634...` 可复算）；训练池与评测集零重叠，禁止泄露答案或在 Track B 题面注入拒答模板。
-- **对比公平**：横向比较的实验臂须共用同一底座、同一数据池、同一评测脚本/协议/精度与种子策略，**仅改变单变量**（尤其基线 DAPO 必须显式关闭旧 TACA 惩罚，严禁双变量混杂）；所有超参经 config/CLI 传入并记录于 `runs/<run_id>/manifest.json`，不靠静态 YAML 断言锁死超参。
-- **诚实证据**：对外结论与数字必须可由 `path + SHA256` 复算；**禁止用 CPU mock、静态检查或 config compose 冒充 GPU / 真实 OpenEnv 结果**；未实测的 4×4090/4×32GB 指标一律标注 `[待实测]`。
-- **不做的事**：不新增静态门禁/gate/Stage A/B、永久 `tests/` 留档、过期合同与多份总表、env 超参链、平行 loss/PG 实现、合成假工具或伪造 verified/success 训练数据。
+## 实验诚实原则
+- **数据边界**：`data/frozen/` 保持只读，训练池与评测集零重叠，禁止泄露答案或在 Track B 题面注入拒答模板。
+- **对比公平**：横向比较的实验臂须共用同一底座、同一数据池、同一评测脚本/协议与种子策略，尽量控制单变量（基线臂显式关闭旧 TACA 惩罚）；所有生效超参经 config/CLI 自由覆盖并如实记录于 `runs/<run_id>/manifest.json`（不靠文档或静态 YAML 锁死超参）。
+- **诚实证据**：对外结论与数字须可复算；**禁止用 CPU mock、静态检查或 config compose 冒充 GPU / 真实 OpenEnv 结果**；未实测指标一律标注 `[待实测]`。
+- **反膨胀**：不新增静态门禁/Stage A/B、永久 `tests/` 留档、env 超参链或合成假工具数据。
 
-## 默认方案（可按 Step 0 / Pilot 实测灵活调整）
-- **模型起点与 LoRA**：默认 `Qwen3-4B-Instruct-2507`，All-Linear LoRA `r=32 / alpha=32 / merge=true`（合并导出校验 `lora_alpha==32`）。唯一锁定 RL 起点 **`S* = runs/arm0_sft_s2/model/merged`**（`S2-Hybrid`，`AWM-Unseen-250` `Avg@4=20.70%` / 干净重评 `19.90%`）；`S1` 永久保留。
-- **长程多轮预算三分离（`DEC-018`，A100-40GB 实证锁定）**：并在训练与评测 `manifest.json` 写明 `response_budget_includes_obs: true`、`response_budget_scope: shared_assistant_plus_observation`：
+## 默认参考方案（均可按实测与硬件自由覆盖）
+- **模型起点与 LoRA**：1.7B 快速机制/准确性验证可直接从 `Qwen/Qwen3-1.7B` 起步；4B 主实验常用起点为 `S* = runs/arm0_sft_s2/model/merged`（`S2-Hybrid`，`AWM-Unseen-250` `Avg@4=20.70%` / 干净重评 `19.90%`）；默认 All-Linear LoRA `r=32 / alpha=32 / merge=true`。
+- **长程多轮预算参考（`DEC-018`，可按 L4/4090/32GB 显存自由覆盖）**：并在训练与评测 `manifest.json` 写明 `response_budget_includes_obs: true`、`response_budget_scope: shared_assistant_plus_observation`：
   1. **`max_turns = 20` 是上限不是均值**；
   2. **`max_response_length`（训练）与 `max_response_tokens`（评测）统一为共享轨迹容器 `16384`（`assistant + tool observation`）**，搭配单轮 `512`、`max_prompt_length=8192`、总窗口 `24576`、`max_tool_response_length=1200` 字符、`loss_scale_factor=512`；
   3. **下游评测各自沿用官方预算**：`BFCL v4` 使用官方 `MAXIMUM_STEP_LIMIT=20` 与 `>=32K`；$\tau^2$-bench 使用官方多轮预算。

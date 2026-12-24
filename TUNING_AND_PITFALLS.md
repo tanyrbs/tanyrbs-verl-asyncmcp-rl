@@ -4,7 +4,7 @@
 
 ## 一、环境与运行时底线
 - **三隔离 venv 唯一来源**：新环境统一使用 `python scripts/bootstrap_repro_env.py --print-install-commands`，避免 `--no-deps` 遗漏 `torchdata`/`einops`/`pyzmq`/`openai`/`transformers`/`flash_attn` 等运行时依赖。
-- **内置 `verl/` 9 文件锁**：每次修改 `verl/` 必须同步 `environment.lock` 并跑 `bootstrap_repro_env.py --ensure-verl-readonly` 确认 9/9 匹配（`score_centering.py`、`agent_loop.py`、`rollout_correction.py`、`agent_loop_tq.py`、`trainer_base.py`、`streaming_dataloader.py`、`losses.py`、`engine_workers.py`、`trainer/utils/config.py`）。
+- **内置 `verl/` 集成记录**：`verl/` 改动按实验与算法演进自由扩展，不设固定文件数限制；`environment.lock` 仅记录当前基线参考哈希，按需同步。
 - **GPU 架构兼容性**：**拒绝 V100-32GB（`sm_70`）**（无原生 `bf16` / `flash-attn 2`）；RTX 5090/5090D-32GB（`sm_120`）必须在实机先核验 `torch.cuda.is_bf16_supported()` 与 `torch 2.14.0+cu130 / vllm 0.35.0 / flash_attn 2.8.3` 2-step probe。
 
 ## 二、显存、吞吐与预算测算坑

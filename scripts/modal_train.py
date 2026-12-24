@@ -1,0 +1,1023 @@
+#!/usr/bin/env python3
+"""Modal 1xGPU runner for AsyncMCP-RL-v2 (prepare assets, train verl, eval AWM-Unseen).
+
+Uses the exact pinned dependency stack from ``environment.lock`` /
+``scripts/bootstrap_repro_env.py`` inside two isolated venvs (``/opt/venvs/verl``
+and ``/opt/venvs/openenv``) so Modal's own system Python stays clean.
+
+Usage (clear proxy env vars on Windows before running Modal CLI):
+  modal run scripts/modal_train.py --action prepare
+  modal run scripts/modal_train.py --action train --arm arm2c_rsc_gspo --run-id probe_2step --steps 2
+  modal run scripts/modal_train.py --action eval --model-dir /vol/models/Qwen3-1.7B --eval-name base_1p7b
+  modal run scripts/modal_train.py --action inspect --run-id probe_2step
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import modal
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REMOTE_REPO = "/workspace/AsyncMCP-RL-v2"
+VOL_MOUNT = "/vol"
+VOL_NAME = "asyncmcp-rl-vol"
+WANDB_SECRET_NAME = "wandb-secret"
+
+VERL_PYTHON = "/opt/venvs/verl/bin/python"
+OPENENV_PYTHON = "/opt/venvs/openenv/bin/python"
+OPENENV_DIR = "/opt/OpenEnv"
+OPENENV_COMMIT = "be4c71432b20570e2748c1c940ab942850a5ee60"
+FLASH_ATTN_WHEEL = (
+    "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/"
+    "v0.10.0/flash_attn-2.8.3%2Bcu130torch2.14-cp312-cp312-linux_x86_64.whl"
+)
+
+LOCAL_IGNORE = [
+    ".git",
+    ".git/**",
+    "runs",
+    "runs/**",
+    "archive",
+    "archive/**",
+    "docs/archive",
+    "docs/archive/**",
+    "kaggle_t4",
+    "kaggle_t4/**",
+    "**/__pycache__",
+    "**/*.pyc",
+    ".venv",
+    ".venv/**",
+    ".pytest_cache",
+    "*.egg-info",
+    "**/*.egg-info",
+]
+
+app = modal.App("asyncmcp-rl-v2")
+vol = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
+
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install(
+        "git",
+        "curl",
+        "build-essential",
+        "libnuma1",
+        "sqlite3",
+        "ca-certificates",
+        "procps",
+    )
+    .run_commands("pip install --no-cache-dir uv pyyaml")
+    # Layer 1: pinned OpenEnv checkout + isolated openenv venv
+    .run_commands(
+        f"git clone --filter=blob:none --no-checkout https://github.com/meta-pytorch/OpenEnv.git {OPENENV_DIR}",
+        f"git -C {OPENENV_DIR} fetch --depth 1 origin {OPENENV_COMMIT}",
+        f"git -C {OPENENV_DIR} checkout --detach --force {OPENENV_COMMIT}",
+        f'test "$(git -C {OPENENV_DIR} rev-parse HEAD)" = "{OPENENV_COMMIT}"',
+        "uv venv /opt/venvs/openenv --python 3.12",
+        (
+            f"uv pip install --python {OPENENV_PYTHON} "
+            "mcp==1.26.0 fastmcp==2.12.2 fastapi-mcp==0.4.0 sqlalchemy==2.1.10 "
+            "transformers==5.18.0 jinja2 openai websockets requests aiohttp "
+            "fastapi uvicorn pydantic httpx pyyaml"
+        ),
+        f"uv pip install --python {OPENENV_PYTHON} --no-deps -e {OPENENV_DIR}",
+        (
+            f"printf '{REMOTE_REPO}/src\\n{OPENENV_DIR}/src\\n{OPENENV_DIR}/envs\\n' "
+            "> /opt/venvs/openenv/lib/python3.12/site-packages/asyncmcp_paths.pth"
+        ),
+    )
+    # Layer 2: pinned verl + vLLM + FlashAttention-2 venv (CUDA 13.0)
+    .run_commands(
+        "uv venv /opt/venvs/verl --python 3.12",
+        (
+            f"uv pip install --python {VERL_PYTHON} "
+            "--index-url https://download.pytorch.org/whl/cu130 "
+            "torch==2.14.0+cu130"
+        ),
+        (
+            f"uv pip install --python {VERL_PYTHON} "
+            "--extra-index-url https://download.pytorch.org/whl/cu130 "
+            "--index-strategy unsafe-best-match "
+            "torch==2.14.0+cu130 vllm==0.35.0 peft==0.19.1 transformers==5.18.0 ray==2.55.1 "
+            "TransferQueue==0.2.0 tensordict==0.14.3 httpx==0.29.0 aiohttp==3.14.5 "
+            "torchdata einops pyzmq codetiming hydra-core omegaconf pyyaml pandas pyarrow "
+            "datasets accelerate sentencepiece protobuf scipy dill pybind11 pylatexenc "
+            "wandb tensorboard tilelang huggingface-hub hf-transfer"
+        ),
+        f'uv pip install --python {VERL_PYTHON} --no-deps "{FLASH_ATTN_WHEEL}"',
+        (
+            f"printf '{REMOTE_REPO}/src\\n{REMOTE_REPO}/verl\\n' "
+            "> /opt/venvs/verl/lib/python3.12/site-packages/asyncmcp_paths.pth"
+        ),
+        (
+            f'{VERL_PYTHON} -c "import torch, vllm, flash_attn, ray, transformers, peft, '
+            "transfer_queue, wandb; print('VERL_VENV_OK:', torch.__version__, vllm.__version__, "
+            'flash_attn.__version__, transformers.__version__)"'
+        ),
+    )
+    # Layer 3: mount local repository (copy=False -> instant rebuild on code/config edits)
+    .add_local_dir(REPO_ROOT, remote_path=REMOTE_REPO, copy=False, ignore=LOCAL_IGNORE)
+)
+
+
+def _gpu_info() -> dict[str, Any]:
+    proc = subprocess.run(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,memory.total,driver_version",
+            "--format=csv,noheader",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    gpu_line = (proc.stdout or "").strip()
+    shm = subprocess.run(["df", "-h", "/dev/shm"], capture_output=True, text=True).stdout.strip()
+    return {
+        "nvidia_smi": gpu_line,
+        "cpu_count": os.cpu_count(),
+        "dev_shm": shm,
+    }
+
+
+def _wait_http_health(url: str, *, timeout_sec: float = 120.0, proc: subprocess.Popen | None = None) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_sec
+    last_err = ""
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"sidecar process exited early with rc={proc.returncode}")
+        try:
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                if resp.status == 200:
+                    try:
+                        return json.loads(body)
+                    except Exception:
+                        return {"status": 200, "raw": body[:200]}
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        time.sleep(1.5)
+    raise TimeoutError(f"health check timed out for {url} after {timeout_sec}s (last_err={last_err})")
+
+
+def _stop_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=15)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _export_unseen_csv_to_jsonl(csv_path: Path, out_jsonl: Path) -> dict[str, Any]:
+    code = f"""
+import csv, json
+from pathlib import Path
+from gate5b.env_adapter import sha256_file
+from gate5b.runner_pool_export import normalize_pool_row_to_verl
+
+csv_path = Path({str(csv_path)!r})
+out_jsonl = Path({str(out_jsonl)!r})
+csv_sha = sha256_file(csv_path)
+out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+count = 0
+with csv_path.open("r", encoding="utf-8", newline="") as f_in, out_jsonl.open("w", encoding="utf-8", newline="\\n") as f_out:
+    for row in csv.DictReader(f_in):
+        norm = normalize_pool_row_to_verl(
+            {{
+                "scenario": row["scenario"],
+                "task_idx": int(row["task_idx"]),
+                "task": row["task"],
+                "schema_sig": row.get("schema_sig", ""),
+                "num_tables": int(row.get("num_tables") or 0),
+                "num_tools": int(row.get("num_tools") or 0),
+                "boundary_mode": "normal",
+            }},
+            source_name=csv_path.name,
+            source_sha256=csv_sha,
+            source_csv_sha256=csv_sha,
+        )
+        f_out.write(json.dumps(norm, ensure_ascii=False, sort_keys=True) + "\\n")
+        count += 1
+print(json.dumps({{"path": str(out_jsonl), "count": count, "csv_sha256": csv_sha}}))
+"""
+    proc = subprocess.run(
+        [VERL_PYTHON, "-c", code],
+        cwd=REMOTE_REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+@app.function(
+    image=image,
+    cpu=4,
+    memory=16384,
+    timeout=1800,
+    volumes={VOL_MOUNT: vol},
+)
+def prepare_assets(
+    model_repo: str = "Qwen/Qwen3-1.7B",
+    awm_dataset_repo: str = "Snowflake/AgentWorldModel-1K",
+    force_rebuild_datasets: bool = False,
+) -> dict[str, Any]:
+    """Download Qwen3-1.7B + AWM-1K dataset to /vol and build train/val JSONLs."""
+    vol.reload()
+    env = dict(os.environ)
+    env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    env["HF_HOME"] = f"{VOL_MOUNT}/hf_cache"
+
+    model_dir = Path(VOL_MOUNT) / "models" / model_repo.split("/")[-1]
+    awm_dir = Path(VOL_MOUNT) / "awm_data"
+    datasets_dir = Path(VOL_MOUNT) / "datasets"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    awm_dir.mkdir(parents=True, exist_ok=True)
+    datasets_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Download model if not already present
+    if not (model_dir / "config.json").is_file():
+        print(f"[prepare] Downloading model {model_repo} -> {model_dir}", flush=True)
+        subprocess.run(
+            [
+                VERL_PYTHON,
+                "-c",
+                (
+                    "from huggingface_hub import snapshot_download; "
+                    f"snapshot_download({model_repo!r}, local_dir={str(model_dir)!r})"
+                ),
+            ],
+            env=env,
+            check=True,
+        )
+    else:
+        print(f"[prepare] Model already cached at {model_dir}", flush=True)
+
+    # 2. Download Snowflake/AgentWorldModel-1K dataset if not already present
+    if not any(awm_dir.glob("*.jsonl")):
+        print(f"[prepare] Downloading AWM dataset {awm_dataset_repo} -> {awm_dir}", flush=True)
+        subprocess.run(
+            [
+                VERL_PYTHON,
+                "-c",
+                (
+                    "from huggingface_hub import snapshot_download; "
+                    f"snapshot_download({awm_dataset_repo!r}, repo_type='dataset', "
+                    f"local_dir={str(awm_dir)!r})"
+                ),
+            ],
+            env=env,
+            check=True,
+        )
+    else:
+        print(f"[prepare] AWM data already cached at {awm_dir}", flush=True)
+
+    # 3. Verify OpenEnv AWMDataLoader loads /vol/awm_data cleanly
+    loader_check = subprocess.run(
+        [
+            OPENENV_PYTHON,
+            "-c",
+            (
+                "from agent_world_model_env.server.data_loader import AWMDataLoader; "
+                f"l = AWMDataLoader({str(awm_dir)!r}); "
+                "scs = l.list_scenarios() if hasattr(l, 'list_scenarios') else list(getattr(l, 'scenarios', [])); "
+                "print('AWM_LOADER_OK scenarios=', len(scs))"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    print(f"[prepare] {loader_check.stdout.strip()}", flush=True)
+
+    # 4. Build train/val verl prompt JSONLs from frozen CSVs (zero Drive dependency)
+    cand_dir = datasets_dir / "candidates"
+    train_dir = datasets_dir / "verl_train"
+    train_jsonl = train_dir / "gate5b_prompts.jsonl"
+    train_le32_dir = datasets_dir / "verl_train_le32"
+    train_le32_jsonl = train_le32_dir / "gate5b_prompts.jsonl"
+    val_jsonl = datasets_dir / "verl_val" / "awm_unseen_250.jsonl"
+
+    if force_rebuild_datasets or not train_jsonl.is_file():
+        print("[prepare] Generating screening candidates + verl train JSONL...", flush=True)
+        subprocess.run(
+            [
+                VERL_PYTHON,
+                f"{REMOTE_REPO}/scripts/build_prod_pool_2000.py",
+                "--emit-screening-candidates",
+                "--out-dir",
+                str(cand_dir),
+            ],
+            cwd=REMOTE_REPO,
+            check=True,
+        )
+        subprocess.run(
+            [
+                VERL_PYTHON,
+                f"{REMOTE_REPO}/scripts/build_prod_pool_2000.py",
+                "--export-verl",
+                str(cand_dir / "candidates.jsonl"),
+                "--out-dir",
+                str(train_dir),
+                "--limit",
+                "2000",
+            ],
+            cwd=REMOTE_REPO,
+            check=True,
+        )
+    if force_rebuild_datasets or not train_le32_jsonl.is_file():
+        subprocess.run(
+            [
+                VERL_PYTHON,
+                f"{REMOTE_REPO}/scripts/build_prod_pool_2000.py",
+                "--export-verl",
+                str(cand_dir / "candidates.jsonl"),
+                "--out-dir",
+                str(train_le32_dir),
+                "--max-num-tools",
+                "32",
+                "--no-boundary",
+                "--limit",
+                "512",
+            ],
+            cwd=REMOTE_REPO,
+            check=True,
+        )
+    if force_rebuild_datasets or not val_jsonl.is_file():
+        val_info = _export_unseen_csv_to_jsonl(
+            Path(REMOTE_REPO) / "data" / "frozen" / "awm_unseen_250.csv",
+            val_jsonl,
+        )
+    else:
+        val_info = {"path": str(val_jsonl), "count": sum(1 for _ in val_jsonl.open(encoding="utf-8"))}
+
+    # 5. Export Drive-synced pool_1p7b_mixed if present
+    drive_pool_src = Path(VOL_MOUNT) / "drive_assets" / "runs" / "pool_1p7b_mixed" / "pool_1p7b_mixed.jsonl"
+    drive_pool_out_dir = Path(VOL_MOUNT) / "drive_assets" / "verl_ready" / "pool_1p7b_mixed"
+    drive_pool_jsonl = drive_pool_out_dir / "gate5b_prompts.jsonl"
+    drive_pool_rows = 0
+    if drive_pool_src.is_file():
+        print(f"[prepare] Exporting Drive pool {drive_pool_src} -> {drive_pool_jsonl}", flush=True)
+        # Count rows and pass --limit N so boundary rows are interleaved first (PyArrow JSON schema safety)
+        n_src = sum(1 for line in drive_pool_src.open(encoding="utf-8") if line.strip())
+        # Note: export_pool_to_verl_jsonl only reorders boundary first when limit < len(rows) or we verify schema;
+        # we normalize and sort boundary rows before normal rows so PyArrow infers string/struct types in chunk 0.
+        subprocess.run(
+            [
+                VERL_PYTHON,
+                "-c",
+                (
+                    "import json; from pathlib import Path; "
+                    "from gate5b.runner_pool_export import export_pool_to_verl_jsonl; "
+                    f"res = export_pool_to_verl_jsonl({str(drive_pool_src)!r}, {str(drive_pool_out_dir)!r}); "
+                    f"p = Path({str(drive_pool_jsonl)!r}); "
+                    "rows = [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines() if l.strip()]; "
+                    "b_rows = [r for r in rows if (r.get('extra_info') or {}).get('boundary_mode', 'normal') != 'normal']; "
+                    "n_rows = [r for r in rows if (r.get('extra_info') or {}).get('boundary_mode', 'normal') == 'normal']; "
+                    "ordered = b_rows + n_rows; "
+                    "p.write_text('\\n'.join(json.dumps(r, ensure_ascii=False, sort_keys=True) for r in ordered) + '\\n', encoding='utf-8'); "
+                    "import datasets; d = datasets.load_dataset('json', data_files=str(p))['train']; "
+                    "print('DRIVE_POOL_OK', len(d), 'boundary=', len(b_rows), 'normal=', len(n_rows))"
+                ),
+            ],
+            cwd=REMOTE_REPO,
+            check=True,
+        )
+        drive_pool_rows = n_src
+
+    # 6. Verify verl + gate5b imports and HuggingFace datasets JSON loading
+    verl_check = subprocess.run(
+        [
+            VERL_PYTHON,
+            "-c",
+            (
+                "import datasets, torch, vllm, flash_attn, verl, gate5b; "
+                f"d1 = datasets.load_dataset('json', data_files={str(train_jsonl)!r})['train']; "
+                f"d2 = datasets.load_dataset('json', data_files={str(train_le32_jsonl)!r})['train']; "
+                f"d3 = datasets.load_dataset('json', data_files={str(val_jsonl)!r})['train']; "
+                "print('VERL_AND_GATE5B_OK', len(d1), len(d2), len(d3))"
+            ),
+        ],
+        cwd=REMOTE_REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    vol.commit()
+    return {
+        "model_dir": str(model_dir),
+        "awm_dir": str(awm_dir),
+        "awm_files": sorted(p.name for p in awm_dir.iterdir())[:20],
+        "loader_check": loader_check.stdout.strip(),
+        "verl_check": verl_check.stdout.strip(),
+        "train_jsonl": str(train_jsonl),
+        "train_rows": sum(1 for _ in train_jsonl.open(encoding="utf-8")),
+        "train_le32_jsonl": str(train_le32_jsonl),
+        "train_le32_rows": sum(1 for _ in train_le32_jsonl.open(encoding="utf-8")),
+        "drive_pool_1p7b_jsonl": str(drive_pool_jsonl) if drive_pool_jsonl.is_file() else None,
+        "drive_pool_1p7b_rows": drive_pool_rows,
+        "drive_awm_data_exists": (Path(VOL_MOUNT) / "drive_assets" / "awm_data").is_dir(),
+        "val_info": val_info,
+    }
+
+
+@app.function(
+    image=image,
+    gpu=["L4", "A10G"],
+    cpu=8,
+    memory=49152,
+    timeout=3600,
+    secrets=[modal.Secret.from_name(WANDB_SECRET_NAME)],
+    volumes={VOL_MOUNT: vol},
+)
+def train_arm(
+    *,
+    arm: str,
+    run_id: str,
+    steps: int,
+    hardware: str = "colab_1x_l4",
+    model_dir: str = f"{VOL_MOUNT}/models/Qwen3-1.7B",
+    awm_data_dir: str = "",
+    train_files: str = f"{VOL_MOUNT}/datasets/verl_train/gate5b_prompts.jsonl",
+    val_files: str = f"{VOL_MOUNT}/datasets/verl_val/awm_unseen_250.jsonl",
+    seed: int = 2026,
+    trainer_mode: str = "colocate_async",
+    save_freq: int = 10,
+    enable_thinking: bool = False,
+    wandb_project: str = "AsyncMCP-RL-v2",
+    wandb_name: str | None = None,
+    use_wandb: bool = True,
+    extra_overrides: list[str] | None = None,
+    train_timeout_sec: float = 3000.0,
+) -> dict[str, Any]:
+    """Launch awm_env_server sidecar + train_verl.py + summarize_run.py on Modal GPU."""
+    vol.reload()
+    hw_info = _gpu_info()
+    print(f"[train_arm] GPU info: {hw_info}", flush=True)
+
+    run_dir = Path(VOL_MOUNT) / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    server_log = run_dir / "awm_env_server.log"
+
+    resolved_awm_data = awm_data_dir.strip()
+    if not resolved_awm_data:
+        drive_awm = Path(VOL_MOUNT) / "drive_assets" / "awm_data"
+        resolved_awm_data = str(drive_awm) if drive_awm.is_dir() else f"{VOL_MOUNT}/awm_data"
+
+    # Start AWM OpenEnv HTTP sidecar in /opt/venvs/openenv
+    server_cmd = [
+        OPENENV_PYTHON,
+        f"{REMOTE_REPO}/scripts/awm_env_server.py",
+        "--openenv-dir",
+        OPENENV_DIR,
+        "--awm-data-dir",
+        resolved_awm_data,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18900",
+        "--shm-root",
+        "/dev/shm",
+        "--session-ttl-sec",
+        "600",
+    ]
+    print(f"[train_arm] Starting AWM sidecar: {' '.join(server_cmd)}", flush=True)
+    server_f = server_log.open("wb")
+    server_proc = subprocess.Popen(
+        server_cmd,
+        cwd=REMOTE_REPO,
+        stdout=server_f,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+    try:
+        health = _wait_http_health("http://127.0.0.1:18900/health", timeout_sec=90.0, proc=server_proc)
+        print(f"[train_arm] AWM sidecar healthy: {health}", flush=True)
+
+        env = dict(os.environ)
+        env["GATE5B_AWM_SERVER_URL"] = "http://127.0.0.1:18900"
+        env["GATE5B_SHM_DIR"] = "/dev/shm"
+        env["HF_HOME"] = f"{VOL_MOUNT}/hf_cache"
+        env["WANDB_DIR"] = str(run_dir / "wandb")
+        Path(env["WANDB_DIR"]).mkdir(parents=True, exist_ok=True)
+        # Ensure Ray does not fight over dashboard/metrics ports inside single container
+        env.setdefault("RAY_DEDUP_LOGS", "0")
+        env.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+        exp_name = wandb_name or run_id
+        logger_val = "[console,wandb]" if use_wandb else "[console]"
+        overrides: list[str] = [
+            f"seed={seed}",
+            f"trainer.logger={logger_val}",
+            f"trainer.project_name={wandb_project}",
+            f"trainer.experiment_name={exp_name}",
+            f"trainer.default_local_dir={run_dir / 'checkpoints'}",
+            f"trainer.save_freq={save_freq}",
+            f"trainer.v1.trainer_mode={trainer_mode}",
+            f"data.apply_chat_template_kwargs.enable_thinking={'true' if enable_thinking else 'false'}",
+        ]
+        if extra_overrides:
+            overrides.extend(extra_overrides)
+
+        train_cmd = [
+            VERL_PYTHON,
+            f"{REMOTE_REPO}/scripts/train_verl.py",
+            "--verl-dir",
+            f"{REMOTE_REPO}/verl",
+            "--hardware",
+            hardware,
+            "--arm",
+            arm,
+            "--model-path",
+            model_dir,
+            "--train-files",
+            train_files,
+            "--val-files",
+            val_files,
+            "--steps",
+            str(steps),
+            "--out-dir",
+            str(run_dir),
+            "--timeout-seconds",
+            str(int(train_timeout_sec)),
+        ]
+        for ov in overrides:
+            train_cmd.extend(["--override", ov])
+
+        print(f"[train_arm] Launching train_verl.py ({arm}, steps={steps}, run_id={run_id})", flush=True)
+        t0 = time.time()
+        proc = subprocess.run(
+            train_cmd,
+            cwd=REMOTE_REPO,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        wall = time.time() - t0
+        print(f"[train_arm] train_verl.py finished rc={proc.returncode} in {wall:.1f}s", flush=True)
+        if proc.stdout:
+            print(proc.stdout[-2000:], flush=True)
+        if proc.stderr:
+            print(proc.stderr[-2000:], flush=True)
+
+        # Always run summarize_run.py
+        summary_data: dict[str, Any] | None = None
+        sum_proc = subprocess.run(
+            [
+                VERL_PYTHON,
+                f"{REMOTE_REPO}/scripts/summarize_run.py",
+                "--run-dir",
+                str(run_dir),
+                "--hardware",
+                hardware,
+            ],
+            cwd=REMOTE_REPO,
+            capture_output=True,
+            text=True,
+        )
+        summary_path = run_dir / "validation_summary.json"
+        if summary_path.is_file():
+            summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+
+        # Extract WandB URL and log tail from verl_run.log
+        log_path = run_dir / "verl_run.log"
+        wandb_urls: list[str] = []
+        log_tail = ""
+        if log_path.is_file():
+            raw_log = log_path.read_text(encoding="utf-8", errors="replace")
+            wandb_urls = sorted(set(re.findall(r"https://[^\s\x1b]*wandb[^\s\x1b]*", raw_log)))
+            lines = raw_log.splitlines()
+            tail_n = 100 if proc.returncode != 0 else 25
+            log_tail = "\n".join(lines[-tail_n:])
+
+        # Record GPU hardware metadata alongside manifest
+        (run_dir / "modal_hw_info.json").write_text(
+            json.dumps(
+                {
+                    "gpu_info": hw_info,
+                    "arm": arm,
+                    "run_id": run_id,
+                    "steps_requested": steps,
+                    "wandb_urls": wandb_urls,
+                    "returncode": proc.returncode,
+                    "wall_seconds": round(wall, 2),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        # Check saved checkpoints
+        ckpt_dir = run_dir / "checkpoints"
+        ckpts = sorted(str(p.relative_to(run_dir)) for p in ckpt_dir.glob("global_step_*")) if ckpt_dir.is_dir() else []
+
+        return {
+            "run_id": run_id,
+            "arm": arm,
+            "gpu_info": hw_info,
+            "returncode": proc.returncode,
+            "wall_seconds": round(wall, 2),
+            "wandb_urls": wandb_urls,
+            "checkpoints": ckpts,
+            "summarize_rc": sum_proc.returncode,
+            "steps_completed": summary_data.get("steps_completed") if summary_data else None,
+            "timing": summary_data.get("timing") if summary_data else None,
+            "actor_stats": summary_data.get("actor_stats") if summary_data else None,
+            "adv_hook": summary_data.get("adv_hook") if summary_data else None,
+            "trajectory": summary_data.get("trajectory") if summary_data else None,
+            "timeseries": summary_data.get("timeseries") if summary_data else None,
+            "log_error_line_count": summary_data.get("log_error_line_count") if summary_data else None,
+            "log_tail": log_tail,
+        }
+    finally:
+        _stop_proc(server_proc)
+        server_f.close()
+        vol.commit()
+
+
+def _prepare_eval_model_dir(model_or_ckpt: str, base_model_dir: str, out_merged_dir: Path) -> Path:
+    """Resolve HF model directory; merge verl FSDP2/LoRA checkpoint if needed."""
+    p = Path(model_or_ckpt)
+    if (p / "config.json").is_file() and (
+        any(p.glob("*.safetensors")) or any(p.glob("*.bin"))
+    ):
+        return p
+
+    # Check for verl checkpoint structure (global_step_N/actor or actor directly)
+    actor_dir = p / "actor" if (p / "actor").is_dir() else p
+    lora_dir = actor_dir / "lora_adapter"
+
+    if out_merged_dir.is_dir() and (out_merged_dir / "config.json").is_file():
+        print(f"[eval] Reusing merged checkpoint at {out_merged_dir}", flush=True)
+        return out_merged_dir
+
+    out_merged_dir.mkdir(parents=True, exist_ok=True)
+    if lora_dir.is_dir() and (lora_dir / "adapter_config.json").is_file():
+        print(f"[eval] Merging LoRA adapter {lora_dir} into base {base_model_dir} -> {out_merged_dir}", flush=True)
+        merge_code = (
+            "import torch; "
+            "from transformers import AutoModelForCausalLM, AutoTokenizer; "
+            "from peft import PeftModel; "
+            f"base = AutoModelForCausalLM.from_pretrained({base_model_dir!r}, torch_dtype=torch.bfloat16); "
+            f"model = PeftModel.from_pretrained(base, {str(lora_dir)!r}); "
+            "merged = model.merge_and_unload(); "
+            f"merged.save_pretrained({str(out_merged_dir)!r}, safe_serialization=True); "
+            f"tok = AutoTokenizer.from_pretrained({base_model_dir!r}); "
+            f"tok.save_pretrained({str(out_merged_dir)!r}); "
+            "print('LORA_MERGE_OK')"
+        )
+        subprocess.run([VERL_PYTHON, "-c", merge_code], check=True)
+        return out_merged_dir
+
+    # Otherwise try verl.model_merger for FSDP checkpoint
+    print(f"[eval] Running verl.model_merger on {actor_dir} -> {out_merged_dir}", flush=True)
+    subprocess.run(
+        [
+            VERL_PYTHON,
+            "-m",
+            "verl.model_merger",
+            "merge",
+            "--backend",
+            "fsdp",
+            "--local_dir",
+            str(actor_dir),
+            "--target_dir",
+            str(out_merged_dir),
+        ],
+        cwd=REMOTE_REPO,
+        check=True,
+    )
+    return out_merged_dir
+
+
+def _compute_extended_eval_metrics(eval_dir: Path) -> dict[str, Any]:
+    """Compute tau2-Bench style pass^1 / pass^4 + error/loop diagnostics from eval outputs."""
+    per_seed_p = eval_dir / "per_seed.jsonl"
+    traj_p = eval_dir / "trajectories.jsonl"
+    if not per_seed_p.is_file():
+        return {}
+    rows = [json.loads(line) for line in per_seed_p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    by_task: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for r in rows:
+        key = (str(r["scenario"]), int(r["task_idx"]))
+        by_task.setdefault(key, []).append(r)
+
+    n_tasks = len(by_task)
+    pass_hat_1_vals: list[float] = []
+    pass_hat_k_vals: list[float] = []
+    pass_at_k_vals: list[float] = []
+    k_set: set[int] = set()
+    for grp in by_task.values():
+        k = len(grp)
+        k_set.add(k)
+        c = sum(1 for r in grp if float(r.get("r_task") or 0.0) > 0.5)
+        pass_hat_1_vals.append(c / max(k, 1))
+        pass_hat_k_vals.append(1.0 if c == k else 0.0)
+        pass_at_k_vals.append(1.0 if c >= 1 else 0.0)
+
+    # Trajectory-level tool error & loop rates
+    total_tool_calls = 0
+    hard_err_calls = 0
+    loop_turns = 0
+    total_traj = 0
+    if traj_p.is_file():
+        for line in traj_p.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            tr = json.loads(line)
+            total_traj += 1
+            seen_calls: set[tuple[str, str]] = set()
+            for step in tr.get("steps") or tr.get("turns") or []:
+                if not isinstance(step, dict):
+                    continue
+                tcalls = step.get("tool_calls") or []
+                if isinstance(tcalls, list):
+                    for tc in tcalls:
+                        total_tool_calls += 1
+                        sig = (str(tc.get("name", "")), json.dumps(tc.get("arguments", ""), sort_keys=True))
+                        if sig in seen_calls:
+                            loop_turns += 1
+                        seen_calls.add(sig)
+                err = str(step.get("error") or step.get("tool_error") or "")
+                if err:
+                    hard_err_calls += 1
+
+    ext = {
+        "n_tasks": n_tasks,
+        "n_rows": len(rows),
+        "k_per_task": sorted(k_set),
+        "pass_pow_1": round(sum(pass_hat_1_vals) / max(n_tasks, 1), 6),
+        "pass_pow_k": round(sum(pass_hat_k_vals) / max(n_tasks, 1), 6),
+        "pass_at_k_any": round(sum(pass_at_k_vals) / max(n_tasks, 1), 6),
+        "protocol_error_rate": round(
+            sum(1 for r in rows if (r.get("protocol_errors") or r.get("n_parse_errors"))) / max(len(rows), 1), 6
+        ),
+        "mean_turns": round(sum(float(r.get("num_turns") or 0) for r in rows) / max(len(rows), 1), 4),
+        "mean_tool_calls": round(sum(float(r.get("tool_calls") or 0) for r in rows) / max(len(rows), 1), 4),
+        "total_tool_calls_in_traj": total_tool_calls,
+        "hard_err_rate_in_traj": round(hard_err_calls / max(total_tool_calls, 1), 6) if total_tool_calls else None,
+        "loop_turn_rate_in_traj": round(loop_turns / max(total_tool_calls, 1), 6) if total_tool_calls else None,
+    }
+    (eval_dir / "extended_metrics.json").write_text(json.dumps(ext, indent=2), encoding="utf-8")
+    return ext
+
+
+@app.function(
+    image=image,
+    gpu=["L4", "A10G"],
+    cpu=8,
+    memory=32768,
+    timeout=3600,
+    volumes={VOL_MOUNT: vol},
+)
+def eval_awm_unseen(
+    *,
+    model_or_ckpt: str,
+    eval_name: str,
+    base_model_dir: str = f"{VOL_MOUNT}/models/Qwen3-1.7B",
+    awm_data_dir: str = "",
+    enable_thinking: bool = False,
+    limit_tasks: int = 0,
+    limit_seeds: int = 0,
+    concurrency: int = 16,
+    paired_baseline_dir: str | None = None,
+) -> dict[str, Any]:
+    """Run AWM-Unseen evaluation via standalone vLLM server + eval_base_awm_unseen.py."""
+    vol.reload()
+    hw_info = _gpu_info()
+    print(f"[eval] GPU info: {hw_info}", flush=True)
+
+    eval_out = Path(VOL_MOUNT) / "evals" / eval_name
+    eval_out.mkdir(parents=True, exist_ok=True)
+    merged_dir = Path(VOL_MOUNT) / "evals" / f"_merged_{eval_name}"
+    resolved_model = _prepare_eval_model_dir(model_or_ckpt, base_model_dir, merged_dir)
+
+    # Write temporary eval YAML with Qwen3-1.7B non-thinking setting
+    import yaml
+
+    base_eval_cfg = yaml.safe_load((Path(REMOTE_REPO) / "configs" / "eval" / "awm_unseen.yaml").read_text(encoding="utf-8"))
+    base_eval_cfg["model"] = str(resolved_model)
+    base_eval_cfg["apply_chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
+    tmp_cfg = Path("/tmp") / f"eval_cfg_{eval_name}.yaml"
+    tmp_cfg.write_text(yaml.safe_dump(base_eval_cfg, sort_keys=False), encoding="utf-8")
+
+    # Launch standalone vLLM server
+    vllm_log = eval_out / "vllm_server.log"
+    vllm_cmd = [
+        VERL_PYTHON,
+        "-m",
+        "vllm.entrypoints.openai.api_server",
+        "--model",
+        str(resolved_model),
+        "--served-model-name",
+        str(resolved_model),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "24576",
+        "--gpu-memory-utilization",
+        "0.85",
+        "--trust-remote-code",
+    ]
+    print(f"[eval] Starting vLLM server for {resolved_model}", flush=True)
+    vllm_f = vllm_log.open("wb")
+    vllm_proc = subprocess.Popen(
+        vllm_cmd,
+        cwd=REMOTE_REPO,
+        stdout=vllm_f,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        _wait_http_health("http://127.0.0.1:8000/health", timeout_sec=180.0, proc=vllm_proc)
+        print("[eval] vLLM server healthy; running eval_base_awm_unseen.py...", flush=True)
+
+        resolved_awm_data = awm_data_dir.strip()
+        if not resolved_awm_data:
+            drive_awm = Path(VOL_MOUNT) / "drive_assets" / "awm_data"
+            resolved_awm_data = str(drive_awm) if drive_awm.is_dir() else f"{VOL_MOUNT}/awm_data"
+
+        eval_cmd = [
+            OPENENV_PYTHON,
+            f"{REMOTE_REPO}/scripts/eval_base_awm_unseen.py",
+            "--config",
+            str(tmp_cfg),
+            "--model",
+            str(resolved_model),
+            "--local-model-path",
+            str(resolved_model),
+            "--server",
+            "http://127.0.0.1:8000",
+            "--openenv-dir",
+            OPENENV_DIR,
+            "--awm-data-dir",
+            resolved_awm_data,
+            "--out-dir",
+            str(eval_out),
+            "--concurrency",
+            str(concurrency),
+            "--overwrite",
+        ]
+        if limit_tasks > 0:
+            eval_cmd.extend(["--limit-tasks", str(limit_tasks)])
+        if limit_seeds > 0:
+            eval_cmd.extend(["--limit-seeds", str(limit_seeds)])
+        if paired_baseline_dir:
+            eval_cmd.extend(["--paired-baseline-dir", paired_baseline_dir])
+
+        t0 = time.time()
+        proc = subprocess.run(eval_cmd, cwd=REMOTE_REPO, capture_output=True, text=True)
+        wall = time.time() - t0
+        print(f"[eval] eval finished rc={proc.returncode} in {wall:.1f}s", flush=True)
+        if proc.stdout:
+            print(proc.stdout[-2000:], flush=True)
+        if proc.stderr:
+            print(proc.stderr[-2000:], flush=True)
+
+        summary_p = eval_out / "summary.json"
+        summary = json.loads(summary_p.read_text(encoding="utf-8")) if summary_p.is_file() else None
+        ext = _compute_extended_eval_metrics(eval_out) if summary_p.is_file() else {}
+        return {
+            "eval_name": eval_name,
+            "model_dir": str(resolved_model),
+            "gpu_info": hw_info,
+            "returncode": proc.returncode,
+            "wall_seconds": round(wall, 2),
+            "summary": summary,
+            "extended_metrics": ext,
+        }
+    finally:
+        _stop_proc(vllm_proc)
+        vllm_f.close()
+        vol.commit()
+
+
+@app.function(image=image, cpu=2, memory=4096, timeout=120, volumes={VOL_MOUNT: vol})
+def inspect_run(run_id: str) -> dict[str, Any]:
+    vol.reload()
+    run_dir = Path(VOL_MOUNT) / "runs" / run_id
+    if not run_dir.is_dir():
+        runs_root = Path(VOL_MOUNT) / "runs"
+        avail = sorted(p.name for p in runs_root.iterdir()) if runs_root.is_dir() else []
+        return {"exists": False, "available_runs": avail}
+    out: dict[str, Any] = {
+        "exists": True,
+        "files": sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*") if p.is_file())[:80],
+    }
+    for name in ("validation_summary.json", "modal_hw_info.json"):
+        p = run_dir / name
+        if p.is_file():
+            out[name] = json.loads(p.read_text(encoding="utf-8"))
+    return out
+
+
+def _apply_options(fn, *, gpu: str, timeout_sec: int):
+    opts: dict[str, Any] = {"timeout": int(timeout_sec)}
+    g = (gpu or "").strip()
+    if g and g.lower() != "auto" and "," not in g:
+        opts["gpu"] = g
+    return fn.with_options(**opts)
+
+
+@app.local_entrypoint()
+def main(
+    action: str = "prepare",
+    force_rebuild_datasets: bool = False,
+    arm: str = "arm2c_rsc_gspo",
+    run_id: str = "probe_2step_1p7b",
+    steps: int = 2,
+    hardware: str = "colab_1x_l4",
+    gpu: str = "auto",
+    seed: int = 2026,
+    trainer_mode: str = "colocate_async",
+    save_freq: int = 10,
+    train_files: str = f"{VOL_MOUNT}/datasets/verl_train/gate5b_prompts.jsonl",
+    awm_data_dir: str = "",
+    extra_override: str = "",
+    use_wandb: bool = True,
+    timeout_sec: int = 3600,
+    model_dir: str = f"{VOL_MOUNT}/models/Qwen3-1.7B",
+    eval_name: str = "base_1p7b",
+    limit_tasks: int = 0,
+    limit_seeds: int = 0,
+    concurrency: int = 16,
+    paired_baseline_dir: str = "",
+):
+    if action == "prepare":
+        res = prepare_assets.remote(force_rebuild_datasets=bool(force_rebuild_datasets))
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    if action == "train":
+        extras = [x.strip() for x in extra_override.split(";;") if x.strip()] if extra_override else []
+        fn = _apply_options(train_arm, gpu=gpu, timeout_sec=int(timeout_sec))
+        res = fn.remote(
+            arm=arm,
+            run_id=run_id,
+            steps=int(steps),
+            hardware=hardware,
+            awm_data_dir=awm_data_dir,
+            train_files=train_files,
+            seed=int(seed),
+            trainer_mode=trainer_mode,
+            save_freq=int(save_freq),
+            use_wandb=bool(use_wandb),
+            extra_overrides=extras,
+            train_timeout_sec=float(max(300, int(timeout_sec) - 300)),
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if res.get("returncode", 1) != 0:
+            raise SystemExit(int(res["returncode"]))
+        return
+
+    if action == "eval":
+        fn = _apply_options(eval_awm_unseen, gpu=gpu, timeout_sec=int(timeout_sec))
+        res = fn.remote(
+            model_or_ckpt=model_dir,
+            eval_name=eval_name,
+            awm_data_dir=awm_data_dir,
+            limit_tasks=int(limit_tasks),
+            limit_seeds=int(limit_seeds),
+            concurrency=int(concurrency),
+            paired_baseline_dir=paired_baseline_dir or None,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if res.get("returncode", 1) != 0:
+            raise SystemExit(int(res["returncode"]))
+        return
+
+    if action == "inspect":
+        res = inspect_run.remote(run_id)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    raise SystemExit(f"Unknown --action {action!r}; choose prepare|train|eval|inspect")
