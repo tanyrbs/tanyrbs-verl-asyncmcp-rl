@@ -767,11 +767,90 @@ def train_arm(
         vol.commit()
 
 
+def _merge_peft_and_verify(
+    base_dir: Path,
+    lora_dir: Path,
+    target_dir: Path,
+    *,
+    source_ckpt: str,
+) -> Path:
+    """Merge a PEFT LoRA adapter into base weights and fail-closed verify non-zero weight delta."""
+    import shutil
+
+    stage_dir = target_dir.parent / f"{target_dir.name}._merge_stage"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    sentinel_path = stage_dir / ".lora_merged_verified.json"
+
+    merge_code = (
+        "import json, shutil\n"
+        "from pathlib import Path\n"
+        "import torch\n"
+        "from transformers import AutoModelForCausalLM, AutoTokenizer\n"
+        "from peft import PeftModel\n"
+        f"base_dir = Path({str(base_dir)!r})\n"
+        f"lora_dir = Path({str(lora_dir)!r})\n"
+        f"stage_dir = Path({str(stage_dir)!r})\n"
+        f"sentinel_path = Path({str(sentinel_path)!r})\n"
+        f"source_ckpt = {source_ckpt!r}\n"
+        "adapter_cfg = json.loads((lora_dir / 'adapter_config.json').read_text(encoding='utf-8'))\n"
+        "lora_r = int(adapter_cfg.get('r') or 0)\n"
+        "lora_alpha = float(adapter_cfg.get('lora_alpha') or 0.0)\n"
+        "if lora_r <= 0 or lora_alpha <= 0:\n"
+        "    raise RuntimeError(f'Invalid LoRA metadata in {lora_dir}: r={lora_r}, lora_alpha={lora_alpha}')\n"
+        "base = AutoModelForCausalLM.from_pretrained(str(base_dir), torch_dtype=torch.bfloat16, trust_remote_code=True)\n"
+        "target_mods = tuple(adapter_cfg.get('target_modules') or ['q_proj'])\n"
+        "probe_key = None\n"
+        "for k in base.state_dict().keys():\n"
+        "    if any(k.endswith(f'.{m}.weight') for m in target_mods):\n"
+        "        probe_key = k\n"
+        "        break\n"
+        "if probe_key is None:\n"
+        "    raise RuntimeError(f'Could not find any LoRA target module weight matching {target_mods} in {base_dir}')\n"
+        "pre_w = base.state_dict()[probe_key].detach().float().cpu().clone()\n"
+        "model = PeftModel.from_pretrained(base, str(lora_dir))\n"
+        "merged = model.merge_and_unload()\n"
+        "post_w = merged.state_dict()[probe_key].detach().float().cpu()\n"
+        "diff = post_w - pre_w\n"
+        "max_abs_diff = float(diff.abs().max().item())\n"
+        "l2_diff = float(diff.norm().item())\n"
+        "print(f'LORA_MERGE_VERIFY probe={probe_key} r={lora_r} alpha={lora_alpha} max_abs_diff={max_abs_diff:.6e} l2_diff={l2_diff:.6e}', flush=True)\n"
+        "if not (max_abs_diff > 1e-6):\n"
+        "    raise RuntimeError(f'LoRA merge fail-closed: {probe_key} did not change after merge_and_unload (max_abs_diff={max_abs_diff})')\n"
+        "merged.save_pretrained(str(stage_dir), safe_serialization=True)\n"
+        "tok = AutoTokenizer.from_pretrained(str(base_dir), trust_remote_code=True)\n"
+        "tok.save_pretrained(str(stage_dir))\n"
+        "gen_cfg = base_dir / 'generation_config.json'\n"
+        "if gen_cfg.is_file() and not (stage_dir / 'generation_config.json').is_file():\n"
+        "    shutil.copy2(gen_cfg, stage_dir / 'generation_config.json')\n"
+        "sentinel_path.write_text(json.dumps({\n"
+        "    'source_ckpt': source_ckpt,\n"
+        "    'lora_merged': True,\n"
+        "    'lora_r': lora_r,\n"
+        "    'lora_alpha': lora_alpha,\n"
+        "    'probe_key': probe_key,\n"
+        "    'max_abs_diff': max_abs_diff,\n"
+        "    'l2_diff': l2_diff,\n"
+        "}, indent=2, sort_keys=True) + '\\n', encoding='utf-8')\n"
+        "print('LORA_MERGE_OK', flush=True)\n"
+    )
+    subprocess.run([VERL_PYTHON, "-c", merge_code], check=True)
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    stage_dir.rename(target_dir)
+    return target_dir
+
+
 def _prepare_eval_model_dir(model_or_ckpt: str, base_model_dir: str, out_merged_dir: Path) -> Path:
-    """Resolve HF model directory; merge verl FSDP2/LoRA checkpoint if needed."""
+    """Resolve HF model directory; extract & truly merge verl FSDP2/LoRA checkpoint with verification."""
+    import shutil
+
     p = Path(model_or_ckpt)
-    if (p / "config.json").is_file() and (
-        any(p.glob("*.safetensors")) or any(p.glob("*.bin"))
+    if (
+        (p / "config.json").is_file()
+        and (any(p.glob("*.safetensors")) or any(p.glob("*.bin")))
+        and not (p / "lora_adapter").exists()
     ):
         return p
 
@@ -779,47 +858,69 @@ def _prepare_eval_model_dir(model_or_ckpt: str, base_model_dir: str, out_merged_
     actor_dir = p / "actor" if (p / "actor").is_dir() else p
     lora_dir = actor_dir / "lora_adapter"
 
-    if out_merged_dir.is_dir() and (out_merged_dir / "config.json").is_file():
-        print(f"[eval] Reusing merged checkpoint at {out_merged_dir}", flush=True)
-        return out_merged_dir
+    sentinel = out_merged_dir / ".lora_merged_verified.json"
+    if (
+        out_merged_dir.is_dir()
+        and (out_merged_dir / "config.json").is_file()
+        and sentinel.is_file()
+        and not (out_merged_dir / "lora_adapter").exists()
+    ):
+        meta = json.loads(sentinel.read_text(encoding="utf-8"))
+        if meta.get("source_ckpt") == model_or_ckpt:
+            print(f"[eval] Reusing verified merged checkpoint at {out_merged_dir} ({meta})", flush=True)
+            return out_merged_dir
 
-    out_merged_dir.mkdir(parents=True, exist_ok=True)
+    # Direct LoRA adapter directory (non-FSDP layout)
     if lora_dir.is_dir() and (lora_dir / "adapter_config.json").is_file():
         print(f"[eval] Merging LoRA adapter {lora_dir} into base {base_model_dir} -> {out_merged_dir}", flush=True)
-        merge_code = (
-            "import torch; "
-            "from transformers import AutoModelForCausalLM, AutoTokenizer; "
-            "from peft import PeftModel; "
-            f"base = AutoModelForCausalLM.from_pretrained({base_model_dir!r}, torch_dtype=torch.bfloat16); "
-            f"model = PeftModel.from_pretrained(base, {str(lora_dir)!r}); "
-            "merged = model.merge_and_unload(); "
-            f"merged.save_pretrained({str(out_merged_dir)!r}, safe_serialization=True); "
-            f"tok = AutoTokenizer.from_pretrained({base_model_dir!r}); "
-            f"tok.save_pretrained({str(out_merged_dir)!r}); "
-            "print('LORA_MERGE_OK')"
-        )
-        subprocess.run([VERL_PYTHON, "-c", merge_code], check=True)
-        return out_merged_dir
+        return _merge_peft_and_verify(Path(base_model_dir), lora_dir, out_merged_dir, source_ckpt=model_or_ckpt)
 
-    # Otherwise try verl.model_merger for FSDP checkpoint
-    print(f"[eval] Running verl.model_merger on {actor_dir} -> {out_merged_dir}", flush=True)
-    subprocess.run(
-        [
-            VERL_PYTHON,
-            "-m",
-            "verl.model_merger",
-            "merge",
-            "--backend",
-            "fsdp",
-            "--local_dir",
-            str(actor_dir),
-            "--target_dir",
-            str(out_merged_dir),
-        ],
-        cwd=REMOTE_REPO,
-        check=True,
-    )
-    return out_merged_dir
+    # FSDP/FSDP2 checkpoint: verl.model_merger extracts base weights into raw_dir
+    # AND strips LoRA parameters into raw_dir/lora_adapter/ WITHOUT merging them!
+    # We must merge raw_dir/lora_adapter back into raw_dir before serving with vLLM.
+    raw_dir = out_merged_dir.parent / f"{out_merged_dir.name}._verl_raw"
+    if raw_dir.exists():
+        shutil.rmtree(raw_dir)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        print(f"[eval] Running verl.model_merger on {actor_dir} -> {raw_dir}", flush=True)
+        subprocess.run(
+            [
+                VERL_PYTHON,
+                "-m",
+                "verl.model_merger",
+                "merge",
+                "--backend",
+                "fsdp",
+                "--local_dir",
+                str(actor_dir),
+                "--target_dir",
+                str(raw_dir),
+            ],
+            cwd=REMOTE_REPO,
+            check=True,
+        )
+        extracted_lora = raw_dir / "lora_adapter"
+        if extracted_lora.is_dir() and (extracted_lora / "adapter_config.json").is_file():
+            print(
+                f"[eval] verl.model_merger extracted LoRA adapter at {extracted_lora}; "
+                f"running PeftModel.merge_and_unload() -> {out_merged_dir}",
+                flush=True,
+            )
+            return _merge_peft_and_verify(raw_dir, extracted_lora, out_merged_dir, source_ckpt=model_or_ckpt)
+
+        # Full-parameter checkpoint (no LoRA adapter extracted)
+        if out_merged_dir.exists():
+            shutil.rmtree(out_merged_dir)
+        raw_dir.rename(out_merged_dir)
+        (out_merged_dir / ".lora_merged_verified.json").write_text(
+            json.dumps({"source_ckpt": model_or_ckpt, "lora_merged": False}, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        return out_merged_dir
+    finally:
+        if raw_dir.exists():
+            shutil.rmtree(raw_dir)
 
 
 def _compute_extended_eval_metrics(eval_dir: Path, paired_baseline_dir: str | None = None) -> dict[str, Any]:
