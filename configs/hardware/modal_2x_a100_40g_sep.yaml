@@ -59,3 +59,14 @@ actor_rollout_ref:
 
 data:
   train_batch_size: 16
+
+ray_kwargs:
+  ray_init:
+    runtime_env:
+      env_vars:
+        # Align actor (GPU 0) and vLLM rollout (GPU 1) NCCL cuMem mode.
+        # verl platform_cuda.rollout_env_vars() defaults NCCL_CUMEM_ENABLE=0 on rollout only;
+        # leaving it unset on actor (NCCL 2.27+ default=1) crashes vllm_nccl ncclCommInitRank
+        # with ncclProxyClientGetFd failed : 6 / Cuda failure 'invalid argument'.
+        NCCL_CUMEM_ENABLE: "0"
+        NCCL_CUMEM_HOST_ENABLE: "0"

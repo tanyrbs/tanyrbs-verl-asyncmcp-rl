@@ -624,6 +624,9 @@ def train_arm(
         # Ensure Ray does not fight over dashboard/metrics ports inside single container
         env.setdefault("RAY_DEDUP_LOGS", "0")
         env.setdefault("TOKENIZERS_PARALLELISM", "false")
+        # Align NCCL cuMem state across actor & standalone vLLM rollout workers (separate_async)
+        env.setdefault("NCCL_CUMEM_ENABLE", "0")
+        env.setdefault("NCCL_CUMEM_HOST_ENABLE", "0")
 
         exp_name = wandb_name or run_id
         logger_val = "[console,wandb]" if use_wandb else "[console]"
