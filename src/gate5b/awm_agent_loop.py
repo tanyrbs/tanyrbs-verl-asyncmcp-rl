@@ -1529,31 +1529,43 @@ class AWMMCPAgentLoop(_Base):
                         parse_errors_record = list(parse_errors) + list(tag_errors)
                         tool_calls_seen = len(calls)
                         proto_fault_start_tok: int | None = None
-                        if (
-                            not parse_errors
-                            and not tag_errors
-                            and len(calls) > self.max_parallel_calls
-                            and assistant_end > assistant_start
-                        ):
+                        if assistant_end > assistant_start and self.max_parallel_calls >= 1:
                             try:
-                                turn_tok_ids = self._response_ids[assistant_start:assistant_end]
-                                lo, hi = 1, len(turn_tok_ids)
-                                found_k: int | None = None
-                                while lo <= hi:
-                                    mid = (lo + hi) // 2
-                                    prefix_dec = self._decode_ids(turn_tok_ids[:mid])
-                                    if prefix_dec.count("</tool_call>") >= self.max_parallel_calls:
-                                        found_k = mid
-                                        hi = mid - 1
-                                    else:
-                                        lo = mid + 1
-                                if found_k is not None:
-                                    cand = assistant_start + found_k
-                                    if (
-                                        assistant_start < cand < assistant_end
-                                        and any(self._response_mask[cand:assistant_end])
-                                    ):
-                                        proto_fault_start_tok = cand
+                                matches = list(TOOL_CALL_RE.finditer(text))
+                                if len(matches) >= self.max_parallel_calls:
+                                    prefix_end_char = matches[self.max_parallel_calls - 1].end()
+                                    suffix_text = text[prefix_end_char:]
+                                    if suffix_text.strip():
+                                        prefix_calls, prefix_errs = parse_hermes_tool_calls(
+                                            text[:prefix_end_char]
+                                        )
+                                        if (
+                                            not prefix_errs
+                                            and len(prefix_calls) == self.max_parallel_calls
+                                        ):
+                                            turn_tok_ids = self._response_ids[
+                                                assistant_start:assistant_end
+                                            ]
+                                            lo, hi = 1, len(turn_tok_ids)
+                                            found_k: int | None = None
+                                            while lo <= hi:
+                                                mid = (lo + hi) // 2
+                                                prefix_dec = self._decode_ids(turn_tok_ids[:mid])
+                                                if (
+                                                    prefix_dec.count("</tool_call>")
+                                                    >= self.max_parallel_calls
+                                                ):
+                                                    found_k = mid
+                                                    hi = mid - 1
+                                                else:
+                                                    lo = mid + 1
+                                            if found_k is not None:
+                                                cand = assistant_start + found_k
+                                                if (
+                                                    assistant_start < cand < assistant_end
+                                                    and any(self._response_mask[cand:assistant_end])
+                                                ):
+                                                    proto_fault_start_tok = cand
                             except Exception:  # noqa: BLE001
                                 proto_fault_start_tok = None
                         self._turns.append(

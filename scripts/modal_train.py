@@ -434,10 +434,25 @@ def prepare_assets(
     if "pool_frontier_1200" in drive_pools_exported and "pool_mixed_292" in drive_pools_exported:
         comb_d = Path(VOL_MOUNT) / "drive_assets" / "verl_ready" / "pool_combined"
         comb_j = comb_d / "gate5b_prompts.jsonl"
-        if force_rebuild_datasets or not comb_j.is_file():
+        meta_j = comb_d / "source_meta.json"
+        f_path = drive_pools_exported["pool_frontier_1200"]["path"]
+        m_path = drive_pools_exported["pool_mixed_292"]["path"]
+        import hashlib as _hashlib
+
+        def _sha(p_str: str) -> str:
+            h = _hashlib.sha256()
+            with open(p_str, "rb") as _fh:
+                for _chunk in iter(lambda: _fh.read(1 << 20), b""):
+                    h.update(_chunk)
+            return h.hexdigest()
+
+        cur_meta = {
+            "pool_frontier_1200_sha256": _sha(f_path),
+            "pool_mixed_292_sha256": _sha(m_path),
+        }
+        prev_meta = json.loads(meta_j.read_text(encoding="utf-8")) if meta_j.is_file() else {}
+        if force_rebuild_datasets or not comb_j.is_file() or prev_meta != cur_meta:
             comb_d.mkdir(parents=True, exist_ok=True)
-            f_path = drive_pools_exported["pool_frontier_1200"]["path"]
-            m_path = drive_pools_exported["pool_mixed_292"]["path"]
             print(f"[prepare] Building deduplicated pool_combined -> {comb_j}", flush=True)
             subprocess.run(
                 [
@@ -446,17 +461,22 @@ def prepare_assets(
                     (
                         "import csv, json; from pathlib import Path; import datasets; "
                         f"unseen = {{(r['scenario'], int(r['task_idx'])) for r in csv.DictReader(open({str(Path(REMOTE_REPO) / 'data' / 'frozen' / 'awm_unseen_250.csv')!r}, encoding='utf-8'))}}; "
-                        "seen = set(); b_rows = []; n_rows = []; "
+                        "seen = set(); seen_pids = {}; b_rows = []; n_rows = []; "
                         f"for src in ({f_path!r}, {m_path!r}):\n"
                         "    for line in Path(src).read_text(encoding='utf-8').splitlines():\n"
                         "        if not line.strip(): continue\n"
                         "        row = json.loads(line); ei = row.get('extra_info') or {}\n"
-                        "        sc = str(ei.get('scenario', '')); ti = int(ei.get('task_idx', -1))\n"
-                        "        bm = str(ei.get('boundary_mode', 'normal'))\n"
+                        "        sc = str(ei.get('scenario') or '').strip(); raw_ti = ei.get('task_idx')\n"
+                        "        if not sc or raw_ti is None or isinstance(raw_ti, bool) or int(raw_ti) < 0:\n"
+                        "            raise RuntimeError(f'pool_combined fail-closed: invalid scenario/task_idx in {src}: {ei!r}')\n"
+                        "        ti = int(raw_ti); bm = str(ei.get('boundary_mode') or 'normal').strip()\n"
                         "        if (sc, ti) in unseen: raise RuntimeError(f'unseen overlap: {(sc, ti)}')\n"
                         "        key = (sc, ti, bm)\n"
                         "        if key in seen: continue\n"
-                        "        seen.add(key)\n"
+                        "        pid = str(ei.get('prompt_id') or row.get('prompt_id') or f'{sc}::{ti}::{bm}')\n"
+                        "        if pid in seen_pids and seen_pids[pid] != bm:\n"
+                        "            raise RuntimeError(f'pool_combined fail-closed: prompt_id {pid!r} collides across boundary_mode {seen_pids[pid]!r} vs {bm!r}')\n"
+                        "        seen.add(key); seen_pids[pid] = bm\n"
                         "        (b_rows if bm != 'normal' else n_rows).append(row)\n"
                         "ordered = b_rows + n_rows\n"
                         f"out_p = Path({str(comb_j)!r})\n"
@@ -468,6 +488,7 @@ def prepare_assets(
                 cwd=REMOTE_REPO,
                 check=True,
             )
+            meta_j.write_text(json.dumps(cur_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         drive_pools_exported["pool_combined"] = {
             "path": str(comb_j),
             "rows": sum(1 for l in comb_j.open(encoding="utf-8") if l.strip()),
@@ -613,6 +634,8 @@ def train_arm(
         if extra_overrides:
             overrides.extend(extra_overrides)
 
+        gpu_lines = [l for l in (hw_info.get("nvidia_smi") or "").splitlines() if l.strip()]
+        detected_gpus = len(gpu_lines)
         train_cmd = [
             VERL_PYTHON,
             f"{REMOTE_REPO}/scripts/train_verl.py",
@@ -635,6 +658,8 @@ def train_arm(
             "--timeout-seconds",
             str(int(train_timeout_sec)),
         ]
+        if detected_gpus > 0:
+            train_cmd.extend(["--max-gpus", str(detected_gpus)])
         for ov in overrides:
             train_cmd.extend(["--override", ov])
 
@@ -1036,6 +1061,10 @@ def eval_bfcl_v4(
     max_model_len = int(bfcl_cfg.get("max_model_len") or 32768)
 
     vllm_log = eval_out / "vllm_bfcl_server.log"
+    served_aliases: list[str] = []
+    for alias in (served_model_name, served_model_name.removesuffix("-FC"), str(resolved_model)):
+        if alias and alias not in served_aliases:
+            served_aliases.append(alias)
     vllm_cmd = [
         VERL_PYTHON,
         "-m",
@@ -1043,7 +1072,7 @@ def eval_bfcl_v4(
         "--model",
         str(resolved_model),
         "--served-model-name",
-        served_model_name,
+        *served_aliases,
         "--host",
         "127.0.0.1",
         "--port",
@@ -1056,7 +1085,7 @@ def eval_bfcl_v4(
         "0.88",
         "--trust-remote-code",
     ]
-    print(f"[eval_bfcl] Starting vLLM server for {resolved_model} as {served_model_name} (max_len={max_model_len})", flush=True)
+    print(f"[eval_bfcl] Starting vLLM server for {resolved_model} as {served_aliases} (max_len={max_model_len})", flush=True)
     vllm_f = vllm_log.open("wb")
     vllm_proc = subprocess.Popen(
         vllm_cmd,
@@ -1084,7 +1113,7 @@ def eval_bfcl_v4(
             "127.0.0.1",
             "--server-port",
             "8000",
-            "--out-dir",
+            "--run-root",
             str(eval_out),
             "--log-dir",
             str(log_dir),
@@ -1153,8 +1182,13 @@ def _apply_options(
 ):
     opts: dict[str, Any] = {"timeout": int(timeout_sec)}
     g = (gpu or "").strip()
-    if g and g.lower() != "auto" and "," not in g:
-        opts["gpu"] = g
+    if g and g.lower() != "auto":
+        if "," in g:
+            cands = [x.strip() for x in g.split(",") if x.strip()]
+            if cands:
+                opts["gpu"] = cands
+        else:
+            opts["gpu"] = g
     if cpu is not None and int(cpu) > 0:
         opts["cpu"] = int(cpu)
     if memory_mb is not None and int(memory_mb) > 0:
@@ -1199,12 +1233,15 @@ def main(
 
     if action == "train":
         extras = [x.strip() for x in extra_override.split(";;") if x.strip()] if extra_override else []
-        is_multi_gpu = ":" in (gpu or "")
+        eff_gpu = gpu.strip() if gpu else "auto"
+        if eff_gpu.lower() == "auto" and hardware == "modal_2x_a100_40g_sep":
+            eff_gpu = "A100-40GB:2"
+        is_multi_gpu = ":" in eff_gpu
         eff_cpu = int(cpu) if int(cpu) > 0 else (16 if is_multi_gpu else None)
         eff_mem_mb = int(memory_gb) * 1024 if int(memory_gb) > 0 else (98304 if is_multi_gpu else None)
         fn = _apply_options(
             train_arm,
-            gpu=gpu,
+            gpu=eff_gpu,
             timeout_sec=int(timeout_sec),
             cpu=eff_cpu,
             memory_mb=eff_mem_mb,

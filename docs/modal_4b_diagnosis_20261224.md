@@ -98,20 +98,20 @@
 
 1. **手术刀级 M5 零方差故障预算 + 合并前沿池（`pool_combined`）**
    - 放宽配置上限：`zv_fault_budget_ratio ∈ [0.0, 0.20]`，暴露可配置 `zv_fault_c_zv ∈ [0.0, 0.50]`（默认 `0.15` 保持向后兼容）。
-   - **首个 `</tool_call>` 越界后缀精准掩码**：在 `awm_agent_loop.py` 触发 `too_many_tool_calls > max_parallel_calls` 时定位首个 `</tool_call>` 结束偏移 `proto_fault_start_tok`；M5 仅对 `[proto_fault_start_tok, end_tok)` 施加负优势，保留第 1 个合法工具调用为 `0.0`（其他 JSON/tag 解析错自动回退整轮 `start_tok`），兼顾击穿 `16.4%` 协议墙、保护 `S*-Valid` 与防 `BFCL v4` `parallel` 负迁移。
-   - V1 快验采用稳健组合 **`zv_fault_budget_ratio=0.08, zv_fault_c_zv=0.20`** + `pool_frontier_1200` 与 `pool_mixed_292` 去重合并池 `pool_combined`。
+   - **首个 `</tool_call>` 越界后缀精准掩码**：只要前 `max_parallel_calls` 个闭合 `<tool_call>` 块合法且其后存在越界并发或 512-token 截断后缀，`awm_agent_loop.py` 均二分定位第 `max_parallel_calls` 个 `</tool_call>` 结束偏移 `proto_fault_start_tok`；M5 仅对 `[proto_fault_start_tok, end_tok)` 施加负优势，保留合法工具调用为 `0.0`（其余解析错回退整轮 `start_tok`），兼顾击穿 `16.4%` 协议墙、保护 `S*-Valid` 与防 `BFCL v4` `parallel` 负迁移。
+   - 在线实跑采用稳健组合 **`zv_fault_budget_ratio=0.08, zv_fault_c_zv=0.20`** + `pool_frontier_1200` 与 `pool_mixed_292` 去重合并池 `pool_combined`（带源池 SHA256 与 `prompt_id` 唯一性校验）。
 2. **高 staleness 超参校准**
-   - `lr: 1e-5 → 2e-5`（V1 监控 `S* 4/4` 保持率底线 `≥ 35/38`，若掉点超 3 题则主表回微调至 `1.5e-5`）；`beta: 0.01 → 0.003`（`lambda_leak=0.5`，避免高 staleness 下锚定滞后 2–4 步行为策略 $q$ 的橡皮筋阻力）；暂不新写 SAPO，必要时复用已注册的 `arm2d_rsc_cispo`。
+   - `lr: 1e-5 → 2e-5`（`optim.total_training_steps` 由 `runner_config` 自动按 `steps × parameter_sync_step` 同步，25 步 → `50` 次更新、`lr_warmup_steps=10`，杜绝半程触底反弹）；`beta: 0.01 → 0.003`（`lambda_leak=0.5`，避免高 staleness 下锚定滞后 2–4 步行为策略 $q$ 的橡皮筋阻力）；暂不新写 SAPO，必要时复用已注册的 `arm2d_rsc_cispo`。
 3. **`separate_async` 多卡排雷闭环（`configs/hardware/modal_2x_a100_40g_sep.yaml`）**
    - 物理隔离拓扑：`trainer.n_gpus_per_node=1`（GPU 1 Learner）+ `rollout.n_gpus_per_node=1`（GPU 0 Standalone Rollout），`hybrid_rollout.enable_switch=false`，`standalone_gpu_memory_utilization=0.82`，`watermark_batches=1.5`，`max_outstanding_batches=3`，`train_batch_size=16, ppo_mini_batch_size=8, parameter_sync_step=2`。
    - **P0 排雷 ①**：改用 `checkpoint_engine.backend=vllm_nccl`（规避 `nccl` 缺 `cupy` 启动即崩）。
    - **P0 排雷 ②**：`_update_actor` 透传 `local_trigger_step` 至 `actor_metrics.jsonl`，`summarize_run.py` 按 `(global_step, local_trigger_step)` 分组求和消除 `parameter_sync_step=2` 下的 `2×` 遥测虚报。
-   - **P1 镜像缓存保护**：`modal_train.py` 新增独立 `bfcl_image`（不碰现有 Layer 1/2 缓存）支持最优 ckpt 的 `BFCL v4 Path B`（20 类）评测。
-4. **双账号预算切分与 5 臂递进主表（严格归因解耦）**
-   - **1 号账号（`haotaotan5`，余 `~$10`）**：V1 单卡 `arm2c` 25 步 + `1×A10G` 评测（`~$3.3`）→ V2 `2×A100-40GB separate_async` 4 步工程冒烟定标步时与 `stale_mean`（`~$0.8`）→ 余款 `~$5.5` 承担全量 5 臂 `1×A10G` `AWM-Unseen-250` 评测。
-   - **2 号账号（`tanhaotao758`，全新 `$30`）**：全额投入 `2×A100-40GB separate_async` 完整 **5 臂 × `26–28` global_steps**（= `416–448` prompts、`52–56` 次 `mini_batch=8` 更新，超 Wave 1B 50 步样本量）+ 最优 ckpt `BFCL v4 Path B`：
-     1. **`arm_grpo` (Vanilla GRPO)**：`policy_loss.loss_mode=vanilla`, 对称 `clip=[0.2, 0.2]`, `advantage_mode=grpo_std`, `loss_agg_mode=seq-mean-token-mean`, 无 KL；
-     2. **`arm_no_rsc` (Vanilla DAPO)**：`clip=[0.2, 0.28]`, `group_centered`, `loss_scale_factor=512`, 无 SC/KL；
-     3. **`arm_gspo` (Native Seq-GSPO)**：原生序列级 GSPO, `clip=[0.2, 0.28]`, `group_centered`, 无 SC/KL；
-     4. **`arm2c_opt_only` (Ours-Opt-Only)**：`async_rsc_gspo` (Turn-GSPO + LOO SC + `beta=0.003`), `group_centered`（零 TACA v3/M5，纯粹衡量优化层增量）；
-     5. **`arm2c_rsc_gspo` (Ours-Full)**：`async_rsc_gspo` + `TACA v3 (2.5/0.70)` + 手术刀 M5（`ratio=0.08, c_zv=0.20`，纯粹衡量信用分配增量）。
+   - **P0/P1 红队二次闭环**：`eval_bfcl_v4` 修复 `--run-root` 参数与多别名 `--served-model-name`；`modal_train.py` 自动传 `--max-gpus` 与双卡默认 `A100-40GB:2`；`topology_contracts.py` 预检 `train_batch_size == parameter_sync_step * ppo_mini_batch_size`。
+4. **唯一 `$30` 预算切分与 4+1 臂主表（零废片串行探路 — `tanhaotao758`）**
+   - 取消单独单卡 V1（省 `$3.3`），直接复用 Drive 已有 `S*` (`19.90%`) 与 Base `BFCL v4` (`66.55%`) 基线（省 `$2.8`）；
+   - **必留 4 臂 × `25` global_steps（= `400` prompts、`50` 次更新，1:1 对标 Wave 1B 样本量）+ 4 次 `1×A10G` 评测 + 最优 ckpt `BFCL v4 Path B`（合计 `~$26.5`，留 `$3.5` 缓冲）**：
+     1. **`arm2c_rsc_gspo` (Ours-Full，第 1 臂先跑)**：前 4 步兼职多卡冒烟，跑满 25 步立刻评测验过关再放行后续臂；
+     2. **`arm_gspo` (Native Seq-GSPO)**：原生序列级 GSPO, `clip=[0.2, 0.28]`, `group_centered`, 无 SC/KL；
+     3. **`arm_no_rsc` (Vanilla DAPO)**：`clip=[0.2, 0.28]`, `group_centered`, `loss_scale_factor=512`, 无 SC/KL；
+     4. **`arm2c_opt_only` (Ours-Opt-Only)**：`async_rsc_gspo` (Turn-GSPO + LOO SC + `beta=0.003`), `group_centered`（零 TACA v3/M5，100% 解耦优化层 vs 信用层贡献）。
+   - **视余额补跑第 5 臂（`~$6.0`）**：若前 4 臂实付低于估算且余额 `>= $6.0`，补跑 **`arm_grpo` (Vanilla GRPO)**（`policy_loss=vanilla`, 对称 `clip=[0.2, 0.2]`, `grpo_std`, `seq-mean-token-mean`, 无 KL）。

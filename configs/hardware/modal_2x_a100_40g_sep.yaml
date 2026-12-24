@@ -14,7 +14,7 @@
 trainer:
   nnodes: 1
   n_gpus_per_node: 1
-  total_training_steps: 28
+  total_training_steps: 25
   experiment_name: gate5b_modal_2xa100_sep
   default_local_dir: runs/gate5b_modal_2xa100_sep/checkpoints
   v1:
@@ -39,7 +39,8 @@ actor_rollout_ref:
     ppo_mini_batch_size: 8
     optim:
       lr: 2.0e-5
-      total_training_steps: 28
+      lr_warmup_steps: 10
+      total_training_steps: 50
     fsdp_config:
       strategy: fsdp2
       fsdp_size: 1

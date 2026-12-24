@@ -20,15 +20,11 @@
 - **CPU 回归全绿**：`bootstrap_repro_env.py --ensure-verl-readonly` **`ok=true`**；手术刀 M5 / `grpo_std` / `local_trigger_step` 单测全过；`modal_2x_a100_40g_sep` 6 臂 `--dry-run` 全 `rc=0` 且非法组合 fail-closed `rc=2`。
 
 ### C. 待上机实测（`[待实测]`）
-- Modal 1 号账号 V1（`1×A100` 25-step 手术刀 M5 + `pool_combined` 快验）与 V2（`2×A100-40GB separate_async` 4-step 多卡冒烟）。
-- Modal 2 号账号 `2×A100-40GB separate_async` 5 臂主表（`26–28` global_steps）与最优 checkpoint `BFCL v4 Path B`（20 类）评测。
+- Modal 2 号账号 `tanhaotao758`（唯一 `$30` 预算，旧号已无额度）`2×A100-40GB separate_async` 4 臂必留主表（`25` global_steps = `400` prompts / `50` 次更新，视余额补第 5 臂 `arm_grpo`）与最优 checkpoint `BFCL v4 Path B`（20 类）评测。
 
-## 2. 下一入口
+## 2. 下一入口（唯一 `$30` 零废片作战表 — `tanhaotao758`）
 
-1. **Modal 1 号账号（`haotaotan5`，余 `~$10`）**：
-   - 运行 `--action prepare` 构建去重零 unseen 重叠的 `pool_combined`；
-   - **V1（`~$3.3`）**：`arm2c_rsc_gspo` 25 步（`pool_combined`, `lr=2e-5`, `beta=0.003`, `zv_fault_budget_ratio=0.08`, `zv_fault_c_zv=0.20`）+ `1×A10G` 完整 `AWM-Unseen-250`（门槛：`proto_err <= 10%`、`Avg@4 >= 24.5%`、`S* 4/4 >= 35/38`、零长度膨胀）；
-   - **V2（`~$0.8`）**：`2×A100-40GB` + `--hardware modal_2x_a100_40g_sep` 4 步冒烟测步时、`vllm_nccl` 与 `stale_mean`；
-   - 余款 `~$5.5` 预留给主表 5 臂的 `1×A10G` 完整 `AWM-Unseen-250` 评测。
-2. **Modal 2 号账号（`tanhaotao758`，全新 `$30`，profile 已配好）**：
-   - 补建 `wandb-secret` 与初始化 Volume 后，全额投入 `2×A100-40GB separate_async` 5 臂主表（`arm_grpo` / `arm_no_rsc` / `arm_gspo` / `arm2c_opt_only` / `arm2c_rsc_gspo`）+ `--action eval_bfcl`（`BFCL v4 Path B`）。
+1. **初始化（`~$0.5`）**：在 `tanhaotao758` 建 `wandb-secret`，从 Google Drive 同步 `S*` 权重、`S*` 已有 `AWM-Unseen-250` 配对基线（`19.90%`，不重跑省 `$2.8`）与源池，运行 `--action prepare` 构建带 SHA256 校验的 `pool_combined`。
+2. **Arm 1 探路兼主表（`~$5.2 + $0.8`）**：直接用 `2×A100-40GB separate_async` 启动 **`Ours-Full`（`arm2c_rsc_gspo`，25 步 = `50` 更新，`save_freq=12`，`lr=2e-5, beta=0.003, zv=0.08/0.20`）**——前 4 步实时盯日志完成多卡工程验收（`vllm_nccl`、零 OOM、`stale_mean ~ 2–4`、`local_trigger_step` 遥测），健康则不断电跑满 25 步，立刻花 `$0.8` 跑 `1×A10G` 完整 `AWM-Unseen-250`（达标 `>=24.5%` & 零长度膨胀再放行后续臂）。
+3. **必留对照 3 臂 + 评测 + BFCL v4（`~$20.0`）**：依次跑完 **`Native Seq-GSPO` (`arm_gspo`)**、**`Vanilla DAPO` (`arm_no_rsc`)**、**`Ours-Opt-Only` (`arm2c_opt_only`)** 各 25 步 + 3 次 `1×A10G` 完整评测 + 最优 ckpt `--action eval_bfcl`（`BFCL v4 Path B` 20 类，对照已有 Base `66.55%`），总计 `~$26.5`（留 `$3.5` 缓冲）。
+4. **视余额加跑**：若前 4 臂实付低于估算且余额 `>= $6.0`，补跑 **`Vanilla GRPO` (`arm_grpo`)** 25 步 + 评测凑齐 5 臂；否则延后至后续算力。

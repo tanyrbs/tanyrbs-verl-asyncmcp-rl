@@ -90,7 +90,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         overrides["data.val_files"] = str(Path(args.val_files).resolve())
     if args.steps is not None:
         overrides["trainer.total_training_steps"] = int(args.steps)
-        overrides["actor_rollout_ref.actor.optim.total_training_steps"] = int(args.steps)
     for item in args.override:
         key, value = _parse_override(item)
         overrides[key] = value

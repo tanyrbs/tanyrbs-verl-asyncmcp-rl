@@ -1375,6 +1375,11 @@ def compute_gvpo_taca_advantages(
     zv_fault_c_zv = _strict_taca_v3_number(
         "zv_fault_c_zv", zv_fault_c_zv, 0.0, 0.50
     )
+    if zv_fault_budget_ratio > 0.0 and zv_fault_c_zv <= 0.0:
+        raise ValueError(
+            "gate5b fail-closed: zv_fault_budget_ratio > 0 requires zv_fault_c_zv > 0 "
+            f"(got ratio={zv_fault_budget_ratio}, zv_fault_c_zv={zv_fault_c_zv})"
+        )
     if (
         taca_v3_strength > 0.0 or zv_fault_budget_ratio > 0.0
     ) and float(match_protect_redistrib_cap) > 0.0:
@@ -2060,19 +2065,28 @@ def gate5b_adv_est(
         elif advantage_mode in ("group_centered", "grpo_std"):
             raw_v3_strength = _cfg("taca_v3_strength", 0.0)
             raw_zv_ratio = _cfg("zv_fault_budget_ratio", 0.0)
-            if isinstance(raw_v3_strength, bool) or isinstance(raw_zv_ratio, bool):
+            raw_zv_c = _cfg("zv_fault_c_zv", _TACA_V3_ZV_C_ZV)
+            if (
+                isinstance(raw_v3_strength, bool)
+                or isinstance(raw_zv_ratio, bool)
+                or isinstance(raw_zv_c, bool)
+                or raw_zv_c is None
+            ):
                 raise ValueError(
-                    "gate5b fail-closed: taca_v3_strength/zv_fault_budget_ratio must not be bool "
-                    f"for advantage_mode={advantage_mode} (got {raw_v3_strength!r}, {raw_zv_ratio!r})"
+                    "gate5b fail-closed: taca_v3_strength/zv_fault_budget_ratio/zv_fault_c_zv invalid "
+                    f"for advantage_mode={advantage_mode} (got {raw_v3_strength!r}, {raw_zv_ratio!r}, {raw_zv_c!r})"
                 )
             try:
+                zv_c_val = float(raw_zv_c)
+                if not math.isfinite(zv_c_val) or zv_c_val < 0.0 or zv_c_val > 0.50:
+                    raise ValueError
                 v3_active = (
                     float(raw_v3_strength) > 0.0
                     or float(raw_zv_ratio) > 0.0
                 )
             except (TypeError, ValueError) as exc:
                 raise ValueError(
-                    "gate5b fail-closed: invalid taca_v3_strength/zv_fault_budget_ratio "
+                    "gate5b fail-closed: invalid taca_v3_strength/zv_fault_budget_ratio/zv_fault_c_zv "
                     f"for advantage_mode={advantage_mode}"
                 ) from exc
             if v3_active:

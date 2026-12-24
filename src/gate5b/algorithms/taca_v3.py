@@ -143,6 +143,11 @@ class TacaV3Config:
             "zv_fault_c_zv",
             _strict_bounded_float("zv_fault_c_zv", self.zv_fault_c_zv, 0.0, 0.50),
         )
+        if self.zv_fault_budget_ratio > 0.0 and self.zv_fault_c_zv <= 0.0:
+            raise ValueError(
+                "taca_v3 fail-closed: zv_fault_budget_ratio > 0 requires zv_fault_c_zv > 0 "
+                f"(got ratio={self.zv_fault_budget_ratio}, zv_fault_c_zv={self.zv_fault_c_zv})"
+            )
         object.__setattr__(self, "a_clip", _strict_positive_float("a_clip", self.a_clip))
         object.__setattr__(
             self,

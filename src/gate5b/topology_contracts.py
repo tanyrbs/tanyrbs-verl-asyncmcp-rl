@@ -97,6 +97,30 @@ def validate_gate5b_topology(
                 f"{context}: separate_async requires a non-IPC checkpoint_engine.backend "
                 f"(not naive/vllm_ipc), got {backend_raw!r}"
             )
+        train_bs = _as_int(_lookup("data.train_batch_size", None), "data.train_batch_size")
+        mini_bs = _as_int(
+            _lookup("actor_rollout_ref.actor.ppo_mini_batch_size", None),
+            "actor_rollout_ref.actor.ppo_mini_batch_size",
+        )
+        sync_step = _as_int(
+            _lookup("trainer.v1.separate_async.parameter_sync_step", 1),
+            "trainer.v1.separate_async.parameter_sync_step",
+        )
+        if sync_step is not None and sync_step <= 0:
+            errors.append(
+                f"{context}: trainer.v1.separate_async.parameter_sync_step must be > 0, got {sync_step}"
+            )
+        if (
+            train_bs is not None
+            and mini_bs is not None
+            and sync_step is not None
+            and sync_step > 0
+            and train_bs != sync_step * mini_bs
+        ):
+            errors.append(
+                f"{context}: separate_async requires data.train_batch_size ({train_bs}) == "
+                f"parameter_sync_step ({sync_step}) * ppo_mini_batch_size ({mini_bs})"
+            )
         total_gpus = (
             trainer_gpus + (rollout_nnodes * rollout_npg)
             if trainer_gpus is not None and rollout_nnodes and rollout_npg

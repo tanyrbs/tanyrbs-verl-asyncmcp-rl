@@ -536,6 +536,11 @@ def v1_advantage_hook(
         taca_v3_text_weight = _cfg_taca_v3("taca_v3_text_weight", 1.0, 0.1, 1.0)
         zv_fault_budget_ratio = _cfg_taca_v3("zv_fault_budget_ratio", 0.0, 0.0, 0.20)
         zv_fault_c_zv = _cfg_taca_v3("zv_fault_c_zv", 0.15, 0.0, 0.50)
+        if zv_fault_budget_ratio > 0.0 and zv_fault_c_zv <= 0.0:
+            _abort(
+                "gate5b fail-closed: zv_fault_budget_ratio>0 requires zv_fault_c_zv>0 "
+                f"(got ratio={zv_fault_budget_ratio}, zv_fault_c_zv={zv_fault_c_zv})"
+            )
 
         filter_groups_enable = _lookup_config_path(
             config, "algorithm.filter_groups.enable", None

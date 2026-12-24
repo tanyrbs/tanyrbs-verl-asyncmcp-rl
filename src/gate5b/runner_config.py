@@ -262,7 +262,12 @@ def _validate_advantage_config(cfg: dict[str, Any]) -> None:
     taca_v3_strength_val = _taca_v3_bounded_float("taca_v3_strength", 0.0, 0.0, 3.0)
     taca_v3_text_weight_val = _taca_v3_bounded_float("taca_v3_text_weight", 1.0, 0.1, 1.0)
     zv_fault_budget_ratio_val = _taca_v3_bounded_float("zv_fault_budget_ratio", 0.0, 0.0, 0.20)
-    _taca_v3_bounded_float("zv_fault_c_zv", 0.15, 0.0, 0.50)
+    zv_fault_c_zv_val = _taca_v3_bounded_float("zv_fault_c_zv", 0.15, 0.0, 0.50)
+    if zv_fault_budget_ratio_val > 0.0 and zv_fault_c_zv_val <= 0.0:
+        raise RunnerError(
+            "gate5b fail-closed: zv_fault_budget_ratio>0 requires zv_fault_c_zv>0 "
+            f"(got ratio={zv_fault_budget_ratio_val}, zv_fault_c_zv={zv_fault_c_zv_val})"
+        )
     c_hard_val = float(gate5b_cfg.get("c_hard", 0.25))
     b_max_val = float(gate5b_cfg.get("b_max", 0.0))
     if taca_v3_strength_val > 0.0 or zv_fault_budget_ratio_val > 0.0:
@@ -719,6 +724,26 @@ def compose_verl_config(
     resolved = OmegaConf.to_container(merged_oc, resolve=True)
     if not isinstance(resolved, dict):
         raise RunnerError("resolved verl config is not a mapping")
+    # Sync actor.optim.total_training_steps with actual optimizer step count:
+    # separate_async calls _update_actor parameter_sync_step times per global_step.
+    if "actor_rollout_ref.actor.optim.total_training_steps" not in overrides_dict:
+        tr_cfg = resolved.get("trainer") if isinstance(resolved.get("trainer"), dict) else {}
+        v1_cfg = tr_cfg.get("v1") if isinstance(tr_cfg.get("v1"), dict) else {}
+        t_mode = str(v1_cfg.get("trainer_mode") or "").strip().lower()
+        t_steps = tr_cfg.get("total_training_steps")
+        if isinstance(t_steps, int) and not isinstance(t_steps, bool) and t_steps > 0:
+            sync_mult = 1
+            if t_mode == "separate_async":
+                sep_cfg = v1_cfg.get("separate_async") if isinstance(v1_cfg.get("separate_async"), dict) else {}
+                raw_sync = sep_cfg.get("parameter_sync_step", 1)
+                if isinstance(raw_sync, int) and not isinstance(raw_sync, bool) and raw_sync > 0:
+                    sync_mult = raw_sync
+            if "trainer.total_training_steps" in overrides_dict or sync_mult > 1:
+                arr_cfg = resolved.get("actor_rollout_ref")
+                if isinstance(arr_cfg, dict) and isinstance(arr_cfg.get("actor"), dict):
+                    optim_cfg = arr_cfg["actor"].get("optim")
+                    if isinstance(optim_cfg, dict):
+                        optim_cfg["total_training_steps"] = int(t_steps) * int(sync_mult)
     _validate_advantage_config(resolved)
     from . import rsc_tis
 

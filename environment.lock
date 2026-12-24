@@ -18,7 +18,7 @@ verl_repo_url = "https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git"
 verl_commit = "b253dad75584b59d22dac788a5a4295778d63259"
 verl_tag = "asyncmcp-rl-v1"
 verl_baseline_commit = "9cd40aac10c2412ddb31fcc1728a14d0501e83a4"
-verl_summary = "asyncmcp-rl verl snapshot: baseline 9cd40aa + 9-file formal plugin integration (first-class @register_policy_loss async_rsc_{tis,gspo,cispo}/async_sfc_kl/async_ppo_clip, SC startup config validation, turn_ids TQ plumbing, unified actor telemetry across all loss modes, topk/support, RSC typed config, failure routing, advantage hook, deterministic dispatch/materialize, safe strict-zero actor skip)"
+verl_summary = "asyncmcp-rl verl snapshot: baseline 9cd40aa + 9-file formal plugin integration (first-class @register_policy_loss async_rsc_{tis,gspo,cispo}/async_sfc_kl/async_ppo_clip, SC startup config validation, turn_ids TQ plumbing, local_trigger_step telemetry passthrough, unified actor telemetry across all loss modes, topk/support, RSC typed config, failure routing, advantage hook, deterministic dispatch/materialize, safe strict-zero actor skip)"
 openenv_commit = "be4c71432b20570e2748c1c940ab942850a5ee60"
 openenv_summary = "be4c714 Record the sampler's top-k log-probabilities in the capture proxy (#1840)"
 

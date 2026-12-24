@@ -16,7 +16,7 @@
 | **Ours-CISPO** | `configs/arms/arm2d_rsc_cispo.yaml` | `async_rsc_cispo` / `true` | `gvpo_taca` + TACA v3 (`2.5/0.70`) | 轮级 Detached 裁剪比率（无死区梯度保留消融） |
 | **Token RSC+TIS / SFC+KL / DAPO+SC** | `arm2b_rsc` / `arm2a_sfc` / `arm1_dapo` | `bypass_mode` / `true` | 按实验显式声明 | Token 级 TIS / 支持集前向 KL / Clip-Higher+SC 对照 |
 
-**多卡异步硬件 Overlay（`configs/hardware/modal_2x_a100_40g_sep.yaml`）**：物理隔离 `separate_async`——GPU 0 独立 vLLM Rollout（`rollout.n_gpus_per_node=1, standalone_gpu_memory_utilization=0.82`）+ GPU 1 独立 FSDP2 Learner（`trainer.n_gpus_per_node=1, fsdp_size=1, offload_policy=false, hybrid_rollout.enable_switch=false`），使用 `checkpoint_engine.backend=vllm_nccl`、`train_batch_size=16, ppo_mini_batch_size=8, parameter_sync_step=2`、`watermark_batches=1.5, max_outstanding_batches=3`。其余单/多卡 overlay 位于 `configs/hardware/`。
+**多卡异步硬件 Overlay（`configs/hardware/modal_2x_a100_40g_sep.yaml`）**：物理隔离 `separate_async`——GPU 0 独立 vLLM Rollout（`rollout.n_gpus_per_node=1, standalone_gpu_memory_utilization=0.82`）+ GPU 1 独立 FSDP2 Learner（`trainer.n_gpus_per_node=1, fsdp_size=1, offload_policy=false, hybrid_rollout.enable_switch=false`），使用 `checkpoint_engine.backend=vllm_nccl`、`train_batch_size=16, ppo_mini_batch_size=8, parameter_sync_step=2`、`total_training_steps=25`（`runner_config` 自动按 `steps × parameter_sync_step` 同步 `optim.total_training_steps=50`, `lr_warmup_steps=10`）、`watermark_batches=1.5, max_outstanding_batches=3`。其余单/多卡 overlay 位于 `configs/hardware/`。
 
 ## 2. 内置 `verl/` 插件集成清单
 
@@ -44,7 +44,7 @@
 
 ### 3.2 因果写历史轮级信用分配（`src/gate5b/algorithms/taca_v3.py`）
 - **规范化写历史锚点 `H(m)`（M6）**：仅由成功 HTTP 2xx DB 改写构建，配合层次贝叶斯收缩（$\kappa=2.0$）、M1 可达性早停锁、M2 胜轨写后读剥离、D-01/D-13 胜轨错误与冗余循环上界锁（`hi_m=1.0`）、M3 fp64 箱式水填充 + fp32 `±1 ULP` 精确守恒涂色（零翻号、零长度膨胀）。注：不含完整论文 TACA 的 Decision Contrast / Supervised Replay。
-- **手术刀级 M5 正交零方差故障预算**：仅作用于 normal all-fail `0/8` 组的 `protocol_error / tool_not_found / is_dup_noop` 轮，总质量受控于 `zv_fault_budget_ratio * step_normal_mixed_abs`（`ratio ∈ [0.0, 0.20]`, `zv_fault_c_zv ∈ [0.0, 0.50]`）。对于 `too_many_tool_calls > max_parallel_calls`，`awm_agent_loop.py` 二分定位首个 `</tool_call>` 结束偏移 `proto_fault_start_tok`，**仅惩罚越界并发后缀 `[proto_fault_start_tok, end_tok)`，保护第 1 个合法工具调用为 `0.0`**。
+- **手术刀级 M5 正交零方差故障预算**：仅作用于 normal all-fail `0/8` 组的 `protocol_error / tool_not_found / is_dup_noop` 轮，总质量受控于 `zv_fault_budget_ratio * step_normal_mixed_abs`（`ratio ∈ [0.0, 0.20]`, `zv_fault_c_zv ∈ [0.0, 0.50]`，且 `ratio > 0 => c_zv > 0` fail-closed）。只要前 `max_parallel_calls` 个闭合 `<tool_call>` 块合法且其后存在越界并发或 512-token 截断后缀，`awm_agent_loop.py` 均二分定位第 `max_parallel_calls` 个 `</tool_call>` 结束偏移 `proto_fault_start_tok`，**仅惩罚越界并发后缀 `[proto_fault_start_tok, end_tok)`，保护前 `max_parallel_calls` 个合法工具调用为 `0.0`**。
 - **三层互斥 fail-closed**：`runner_config` / `register` / `gvpo_taca` 同步校验 `advantage_mode ∈ {gvpo_taca, group_centered, grpo_std}`，禁止 TACA v3/`zv` 与旧开关或非 `gvpo_taca` 混用。
 
 ## 4. 全臂统一遥测与 Modal 执行器
