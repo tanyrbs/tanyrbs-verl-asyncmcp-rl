@@ -1,6 +1,6 @@
 # Handoff（当前状态与下一入口）
 
-> 更新日期：2026-12-24（Phase 3 Round 7+：完成 `DEC-041` 正规 `verl` 一等公民插件注册架构升级并通过 Carbon High 独立红队审计修复全部实证问题——`@register_policy_loss` 注册 `async_rsc_{tis,gspo,cispo}/async_sfc_kl/async_ppo_clip`、Turn-GSPO/CISPO + LOO 精确零漂移 SC、全臂统一遥测根治 D-04、独立 `taca_v3.py` 与 D-13 修复；`environment.lock` 校验 ok、166/166 单测全绿、6 臂 `--dry-run` 全过、Wave 1B 离线复算 **ALL_OK**；当前转入 Modal `1×L4` + `Qwen3-1.7B` 真实 GPU 验证基线与算法准确性）。
+> 更新日期：2026-12-24（**Modal 1.7B + 4B `S*` 实机验证完成 & 全量同步 Google Drive**：已完成 Modal `1×A10G` 1.7B 20-step 3 臂头对头与 `3 × 1×A100-80GB` 4B `S*` 40-step 3 臂头对头 + 4 路 `1×A10G` `AWM-Unseen-250` 完整配对评测；全部训练日志、配置与评测产物已备份至 Google Drive `/content/drive/MyDrive/AsyncMCP-RL/modal_runs_20261224/`。详细实测诊断与下一阶段 `2×A100-40GB separate_async` 主表规划见 [docs/modal_4b_diagnosis_20261224.md](docs/modal_4b_diagnosis_20261224.md)）。
 > 完整历史日志与阶段报告见 [docs/archive/INDEX.md](docs/archive/INDEX.md)（含原 96.8KB [HANDOFF_full_20261221.md](docs/archive/HANDOFF_full_20261221.md)）。
 > 必读顺序：[PROTOCOL.md](PROTOCOL.md) → 本文件 → [DECISIONS.md](DECISIONS.md) → [DESIGN_v2.md](DESIGN_v2.md) → [TUNING_AND_PITFALLS.md](TUNING_AND_PITFALLS.md)。
 
@@ -19,7 +19,8 @@
 | 1.7B 机制闭环 / AWM sanity | `1×L4` / `1×A100-40GB` | Base `11.20%` vs ArmA `11.10%` (`-0.10pp`, 不显著)；`b_max=0.20` 0 触发 | 仅机制/工程闭环 |
 | 旧 4B `S*` Arm A / B (80-step) | `1×A100-40GB` | 初评 `26.20% / 25.40%`；Wave 1A 干净重评 **`25.10% / 26.60%`** (B−A `+1.50pp [+0.10,+3.05]`) | preliminary，单卡 |
 | Wave 1B `S0 / S1 / S2` (50-step `sync`) | `1×A100-40GB` | Headline `24.40% / 25.30% / 24.70%`；`protocol_error 9.9%/6.1%/5.2%`；`S*-Valid` `S0 vs S* +2.30pp (p=0.0066, n=827)`、`S1 +1.33pp (n=828)`、`S2 +0.72pp (n=828)`；Track B `R_B/M_B = 52.50/30.00, 52.50/30.42, 53.75/30.00` | `S1/S2` 领先源于协议修复加速且均长 `+38%`，触发 TACA v3 改造 |
-| **Modal 1.7B 20-step 头对头（Round 7 实机首跑）** | `1×A10G (23GiB)` | `Base 11.20%` (`pass^4 7.60%`) vs `arm_no_rsc 11.00%` (`-0.20pp`, `pass^4 8.00%`) vs `arm_gspo 11.40%` (`+0.20pp`, `pass^4 8.00%`, peak `grad_norm 0.142`) vs **`arm2c_rsc_gspo 11.40%`** (`+0.20pp [-0.30,+0.80]`, non-proto `20.36%`, **`pass^4 8.40%`**, peak `grad_norm 0.098`, `hard_tok 11.86%`) | 0 OOM（峰值 `6.24 GiB`）、0 fallback、0 `/dev/shm` 泄漏；`kl_loss` 14 位一致；20 步 `lr=1e-5` 步长尚小（`pg_clipfrac=0`, `turn_ratio_max=1.085`），1.7B 协议错误墙 `43.6%–44.0%`，须升 4B `S*` 50–80 步检验显著增益 |
+| **Modal 1.7B 20-step 头对头（Round 7 实机首跑）** | `1×A10G (23GiB)` | `Base 11.20%` (`pass^4 7.60%`) vs `arm_no_rsc 11.00%` (`-0.20pp`, `pass^4 8.00%`) vs `arm_gspo 11.40%` (`+0.20pp`, `pass^4 8.00%`, peak `grad_norm 0.142`) vs **`arm2c_rsc_gspo 11.40%`** (`+0.20pp [-0.30,+0.80]`, non-proto `20.36%`, **`pass^4 8.40%`**, peak `grad_norm 0.098`, `hard_tok 11.86%`) | 0 OOM（峰值 `6.24 GiB`）、0 fallback、0 `/dev/shm` 泄漏；`kl_loss` 14 位一致；20 步 `lr=1e-5` 步长尚小，1.7B 协议错误墙 `43.6%–44.0%` |
+| **Modal 4B `S*` 40-step 头对头（Round 7 诊断跑，全同步 Drive）** | `3 × 1×A100-80GB` 训 + `4 × 1×A10G` 评 | `S* 19.90%` (`pass^4 15.20%`) vs `arm_no_rsc 20.20%` (`+0.30pp`, `pass^4 14.40%`, `S*-Valid +0.00pp`, `S*-mixed 51.0%`) vs `arm_gspo 21.40%` (`+1.50pp, p=0.048`, `pass^4 15.60%`, `S*-mixed 53.1%`, peak `grad_norm 0.183`, `pg_clipfrac=0`) vs **`arm2c_rsc_gspo 21.20% (s20) → 21.40% (s40)`**（**显著胜 DAPO `+1.20pp [+0.10,+2.52], p=0.0496`**、**`pass^4 16.00%` 最高**、**`S*-mixed 59.4% (+10.4pp)` 为 GSPO 2.5×**、peak `grad_norm 0.124` **-32.4% vs GSPO**、零长度膨胀 `out_tok 404.1`、无熵崩塌 `0.138→0.194`） | 全程 0 OOM / 0 infra5xx；暴露 4 项瓶颈：`too_many_tool_calls>1` 协议错误墙 `16.4%` 未修（`zv_fault_budget_ratio=0`）、`pool_mixed_292` 过窄导致 s20 后平台期、温和 off-policy (`ppo_kl≈0.0021`) 未拉开 Turn-GSPO vs Seq-GSPO 代差、`beta=0.01` KL 不对称；详析见 [docs/modal_4b_diagnosis_20261224.md](docs/modal_4b_diagnosis_20261224.md) |
 
 ### B. CPU 离线验证（非 GPU，不得写成 GPU 结论）
 - **Round 5–6 缺陷修复（`DEC-039`、`DEC-040`）**：Round 5 修复 Kish ESS 分桶池化、`NonTensorData` 解包、非 TIS 不冒充 `cap=2.0`、三层互斥 fail-closed、M6 `is_readonly_grp` 与 `arm1_dapo.yaml`；Round 6 修复胜轨 `hard/exec` 错误轮降权（`pass_recovered_err`, `hi_m=1.0`）、4-GPU `dp_size` 写入与 `summarize_run.py` 步级/旧模式除 `dp_size`、`--verl-dir ./verl` 相对路径 `.resolve()`、`arm_no_rsc.yaml` 无混杂默认 + `compose_verl_config` `rollout_correction` fail-closed、缺失 `d_kl`/`head_mass` 写 `None` 不再腰斩均值、`version_span_mean/max` 别名澄清与 TACA v3 字段补齐、`gate5b_adv_est` 拒 `bool`、早返 clamp 与 manifest hardware 摘要（注：`arm_no_rsc` 遥测缺口 D-04 已在 Round 7 统一 `actor_metrics.jsonl` 架构中根治）。
@@ -40,7 +41,7 @@
 
 ## 2. 下一入口
 
-1. 阅读外部研究区 `D:\00_project\AsyncMCP-RL-v2_audit_review\phase3_research\round5_4x4090_gpu_plan.md`（可执行矩阵、命令、预算与 Go/Conditional/Stop 判据）。
-2. 如需先做 1.7B 机制探针（Colab L4 17 CU，约 10–11 CU），先跑 `S0 12 步 + TACA v3 12 步 + W=3.0 5 步 + no_rsc 2 步`；仅作机制验证，不进论文主表。
-3. 拿到 4×4090 / 4×32GB 授权实机后，按 runbook 先执行 `bootstrap_repro_env.py --ensure-verl-readonly` 与 2-step probe，核验 `manifest.json` 生效字段与 `git_dirty=false` 后再启动 80-step 主臂。
-4. 简历写作边界参见 `phase3_research/round5_resume_readiness.md`；项目总体审视参见 `phase3_research/round5_xhigh_project_review.md`。
+1. **优先阅读最新 4B 实测诊断报告**：[docs/modal_4b_diagnosis_20261224.md](docs/modal_4b_diagnosis_20261224.md)（含 Modal 4B 三臂完整训练/评测数据、跨臂配对 Bootstrap、`S*` 题目分群拆解、协议错误根因与 5 项算法/主表设计决策）。
+2. **先做低成本假设验证（Modal 1 号账号剩余 ~$10）**：验证开启 M5 正交零方差故障预算（`zv_fault_budget_ratio`）击穿 `too_many_tool_calls > 1` 协议错误墙 + 混合池（`pool_frontier_1200 + pool_mixed_292`）+ `lr`/`beta` 校准的效果。
+3. **最终简历主表（Modal 2 号账号未动用的 $30）**：在 `2×A100-40GB separate_async`（GPU 0 独立 vLLM Async Rollout + GPU 1 独立 FSDP2 Actor Learner）真实多卡高 staleness 异步场景下完成最终头对头对照，并补齐最优 checkpoint 的 `BFCL v4 Path B` 评测。
+4. **Drive 数据备份路径**：`/content/drive/MyDrive/AsyncMCP-RL/modal_runs_20261224/{runs,evals}/`；历史审计与简历边界参考 `phase3_research/round5_resume_readiness.md`、`phase3_research/round5_xhigh_project_review.md`。

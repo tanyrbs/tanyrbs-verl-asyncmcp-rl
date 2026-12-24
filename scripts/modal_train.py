@@ -374,39 +374,45 @@ def prepare_assets(
     else:
         val_info = {"path": str(val_jsonl), "count": sum(1 for _ in val_jsonl.open(encoding="utf-8"))}
 
-    # 5. Export Drive-synced pool_1p7b_mixed if present
-    drive_pool_src = Path(VOL_MOUNT) / "drive_assets" / "runs" / "pool_1p7b_mixed" / "pool_1p7b_mixed.jsonl"
-    drive_pool_out_dir = Path(VOL_MOUNT) / "drive_assets" / "verl_ready" / "pool_1p7b_mixed"
-    drive_pool_jsonl = drive_pool_out_dir / "gate5b_prompts.jsonl"
-    drive_pool_rows = 0
-    if drive_pool_src.is_file():
-        print(f"[prepare] Exporting Drive pool {drive_pool_src} -> {drive_pool_jsonl}", flush=True)
-        # Count rows and pass --limit N so boundary rows are interleaved first (PyArrow JSON schema safety)
-        n_src = sum(1 for line in drive_pool_src.open(encoding="utf-8") if line.strip())
-        # Note: export_pool_to_verl_jsonl only reorders boundary first when limit < len(rows) or we verify schema;
-        # we normalize and sort boundary rows before normal rows so PyArrow infers string/struct types in chunk 0.
-        subprocess.run(
-            [
-                VERL_PYTHON,
-                "-c",
-                (
-                    "import json; from pathlib import Path; "
-                    "from gate5b.runner_pool_export import export_pool_to_verl_jsonl; "
-                    f"res = export_pool_to_verl_jsonl({str(drive_pool_src)!r}, {str(drive_pool_out_dir)!r}); "
-                    f"p = Path({str(drive_pool_jsonl)!r}); "
-                    "rows = [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines() if l.strip()]; "
-                    "b_rows = [r for r in rows if (r.get('extra_info') or {}).get('boundary_mode', 'normal') != 'normal']; "
-                    "n_rows = [r for r in rows if (r.get('extra_info') or {}).get('boundary_mode', 'normal') == 'normal']; "
-                    "ordered = b_rows + n_rows; "
-                    "p.write_text('\\n'.join(json.dumps(r, ensure_ascii=False, sort_keys=True) for r in ordered) + '\\n', encoding='utf-8'); "
-                    "import datasets; d = datasets.load_dataset('json', data_files=str(p))['train']; "
-                    "print('DRIVE_POOL_OK', len(d), 'boundary=', len(b_rows), 'normal=', len(n_rows))"
-                ),
-            ],
-            cwd=REMOTE_REPO,
-            check=True,
-        )
-        drive_pool_rows = n_src
+    # 5. Export Drive-synced pools (1.7B + 4B frontier/mixed) if present
+    drive_pools_exported: dict[str, Any] = {}
+    for pool_name, rel_src in (
+        ("pool_1p7b_mixed", "runs/pool_1p7b_mixed/pool_1p7b_mixed.jsonl"),
+        ("pool_frontier_1200", "runs/pool_frontier_1200/pool_frontier_1200.jsonl"),
+        ("pool_mixed_292", "runs/pool_mixed_pure/pool_mixed_292.jsonl"),
+    ):
+        src_p = Path(VOL_MOUNT) / "drive_assets" / rel_src
+        out_d = Path(VOL_MOUNT) / "drive_assets" / "verl_ready" / pool_name
+        out_j = out_d / "gate5b_prompts.jsonl"
+        if not src_p.is_file():
+            continue
+        if force_rebuild_datasets or not out_j.is_file():
+            print(f"[prepare] Exporting Drive pool {src_p} -> {out_j}", flush=True)
+            subprocess.run(
+                [
+                    VERL_PYTHON,
+                    "-c",
+                    (
+                        "import json; from pathlib import Path; "
+                        "from gate5b.runner_pool_export import export_pool_to_verl_jsonl; "
+                        f"export_pool_to_verl_jsonl({str(src_p)!r}, {str(out_d)!r}); "
+                        f"p = Path({str(out_j)!r}); "
+                        "rows = [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines() if l.strip()]; "
+                        "b_rows = [r for r in rows if (r.get('extra_info') or {}).get('boundary_mode', 'normal') != 'normal']; "
+                        "n_rows = [r for r in rows if (r.get('extra_info') or {}).get('boundary_mode', 'normal') == 'normal']; "
+                        "ordered = b_rows + n_rows; "
+                        "p.write_text('\\n'.join(json.dumps(r, ensure_ascii=False, sort_keys=True) for r in ordered) + '\\n', encoding='utf-8'); "
+                        "import datasets; d = datasets.load_dataset('json', data_files=str(p))['train']; "
+                        f"print('DRIVE_POOL_OK', {pool_name!r}, len(d), 'boundary=', len(b_rows), 'normal=', len(n_rows))"
+                    ),
+                ],
+                cwd=REMOTE_REPO,
+                check=True,
+            )
+        drive_pools_exported[pool_name] = {
+            "path": str(out_j),
+            "rows": sum(1 for l in out_j.open(encoding="utf-8") if l.strip()),
+        }
 
     # 6. Verify verl + gate5b imports and HuggingFace datasets JSON loading
     verl_check = subprocess.run(
@@ -438,9 +444,9 @@ def prepare_assets(
         "train_rows": sum(1 for _ in train_jsonl.open(encoding="utf-8")),
         "train_le32_jsonl": str(train_le32_jsonl),
         "train_le32_rows": sum(1 for _ in train_le32_jsonl.open(encoding="utf-8")),
-        "drive_pool_1p7b_jsonl": str(drive_pool_jsonl) if drive_pool_jsonl.is_file() else None,
-        "drive_pool_1p7b_rows": drive_pool_rows,
+        "drive_pools": drive_pools_exported,
         "drive_awm_data_exists": (Path(VOL_MOUNT) / "drive_assets" / "awm_data").is_dir(),
+        "drive_s_star_exists": (Path(VOL_MOUNT) / "drive_assets" / "runs" / "arm0_sft_s2" / "model" / "merged" / "config.json").is_file(),
         "val_info": val_info,
     }
 
@@ -448,9 +454,9 @@ def prepare_assets(
 @app.function(
     image=image,
     gpu=["L4", "A10G"],
-    cpu=8,
-    memory=49152,
-    timeout=3600,
+    cpu=12,
+    memory=65536,
+    timeout=7200,
     secrets=[modal.Secret.from_name(WANDB_SECRET_NAME)],
     volumes={VOL_MOUNT: vol},
 )
@@ -467,12 +473,12 @@ def train_arm(
     seed: int = 2026,
     trainer_mode: str = "colocate_async",
     save_freq: int = 10,
-    enable_thinking: bool = False,
+    chat_template_mode: str = "default",
     wandb_project: str = "AsyncMCP-RL-v2",
     wandb_name: str | None = None,
     use_wandb: bool = True,
     extra_overrides: list[str] | None = None,
-    train_timeout_sec: float = 3000.0,
+    train_timeout_sec: float = 6600.0,
 ) -> dict[str, Any]:
     """Launch awm_env_server sidecar + train_verl.py + summarize_run.py on Modal GPU."""
     vol.reload()
@@ -539,8 +545,11 @@ def train_arm(
             f"trainer.default_local_dir={run_dir / 'checkpoints'}",
             f"trainer.save_freq={save_freq}",
             f"trainer.v1.trainer_mode={trainer_mode}",
-            f"data.apply_chat_template_kwargs.enable_thinking={'true' if enable_thinking else 'false'}",
         ]
+        if chat_template_mode == "no_thinking":
+            overrides.append("data.apply_chat_template_kwargs.enable_thinking=false")
+        elif chat_template_mode == "thinking":
+            overrides.append("data.apply_chat_template_kwargs.enable_thinking=true")
         if extra_overrides:
             overrides.extend(extra_overrides)
 
@@ -715,8 +724,8 @@ def _prepare_eval_model_dir(model_or_ckpt: str, base_model_dir: str, out_merged_
     return out_merged_dir
 
 
-def _compute_extended_eval_metrics(eval_dir: Path) -> dict[str, Any]:
-    """Compute tau2-Bench style pass^1 / pass^4 + error/loop diagnostics from eval outputs."""
+def _compute_extended_eval_metrics(eval_dir: Path, paired_baseline_dir: str | None = None) -> dict[str, Any]:
+    """Compute tau2-Bench style pass^1 / pass^4 + S*-Valid/Proto stratification from eval outputs."""
     per_seed_p = eval_dir / "per_seed.jsonl"
     traj_p = eval_dir / "trajectories.jsonl"
     if not per_seed_p.is_file():
@@ -740,32 +749,40 @@ def _compute_extended_eval_metrics(eval_dir: Path) -> dict[str, Any]:
         pass_hat_k_vals.append(1.0 if c == k else 0.0)
         pass_at_k_vals.append(1.0 if c >= 1 else 0.0)
 
-    # Trajectory-level tool error & loop rates
-    total_tool_calls = 0
-    hard_err_calls = 0
-    loop_turns = 0
-    total_traj = 0
-    if traj_p.is_file():
-        for line in traj_p.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            tr = json.loads(line)
-            total_traj += 1
-            seen_calls: set[tuple[str, str]] = set()
-            for step in tr.get("steps") or tr.get("turns") or []:
-                if not isinstance(step, dict):
+    # Pre-registered baseline stratification (S*-Valid / S*-Proto) without collider bias
+    baseline_strat: dict[str, Any] | None = None
+    if paired_baseline_dir:
+        base_ps = Path(paired_baseline_dir) / "per_seed.jsonl"
+        if base_ps.is_file():
+            base_rows = [json.loads(l) for l in base_ps.read_text(encoding="utf-8").splitlines() if l.strip()]
+            base_map: dict[tuple[str, int, int], dict[str, Any]] = {
+                (str(r["scenario"]), int(r["task_idx"]), int(r["seed"])): r for r in base_rows
+            }
+            valid_a, valid_b, proto_a, proto_b = [], [], [], []
+            for r in rows:
+                k3 = (str(r["scenario"]), int(r["task_idx"]), int(r["seed"]))
+                br = base_map.get(k3)
+                if br is None or bool(br.get("is_infra_error")):
                     continue
-                tcalls = step.get("tool_calls") or []
-                if isinstance(tcalls, list):
-                    for tc in tcalls:
-                        total_tool_calls += 1
-                        sig = (str(tc.get("name", "")), json.dumps(tc.get("arguments", ""), sort_keys=True))
-                        if sig in seen_calls:
-                            loop_turns += 1
-                        seen_calls.add(sig)
-                err = str(step.get("error") or step.get("tool_error") or "")
-                if err:
-                    hard_err_calls += 1
+                is_proto = bool(br.get("protocol_errors") or br.get("n_parse_errors"))
+                ra = float(r.get("r_task") or 0.0)
+                rb = float(br.get("r_task") or 0.0)
+                if is_proto:
+                    proto_a.append(ra)
+                    proto_b.append(rb)
+                else:
+                    valid_a.append(ra)
+                    valid_b.append(rb)
+            baseline_strat = {
+                "baseline_valid_n": len(valid_a),
+                "baseline_valid_arm_pass": round(sum(valid_a) / max(len(valid_a), 1), 6),
+                "baseline_valid_base_pass": round(sum(valid_b) / max(len(valid_b), 1), 6),
+                "baseline_valid_delta": round((sum(valid_a) - sum(valid_b)) / max(len(valid_a), 1), 6),
+                "baseline_proto_n": len(proto_a),
+                "baseline_proto_arm_pass": round(sum(proto_a) / max(len(proto_a), 1), 6),
+                "baseline_proto_base_pass": round(sum(proto_b) / max(len(proto_b), 1), 6),
+                "baseline_proto_delta": round((sum(proto_a) - sum(proto_b)) / max(len(proto_a), 1), 6),
+            }
 
     ext = {
         "n_tasks": n_tasks,
@@ -779,9 +796,7 @@ def _compute_extended_eval_metrics(eval_dir: Path) -> dict[str, Any]:
         ),
         "mean_turns": round(sum(float(r.get("num_turns") or 0) for r in rows) / max(len(rows), 1), 4),
         "mean_tool_calls": round(sum(float(r.get("tool_calls") or 0) for r in rows) / max(len(rows), 1), 4),
-        "total_tool_calls_in_traj": total_tool_calls,
-        "hard_err_rate_in_traj": round(hard_err_calls / max(total_tool_calls, 1), 6) if total_tool_calls else None,
-        "loop_turn_rate_in_traj": round(loop_turns / max(total_tool_calls, 1), 6) if total_tool_calls else None,
+        "baseline_stratification": baseline_strat,
     }
     (eval_dir / "extended_metrics.json").write_text(json.dumps(ext, indent=2), encoding="utf-8")
     return ext
@@ -790,8 +805,8 @@ def _compute_extended_eval_metrics(eval_dir: Path) -> dict[str, Any]:
 @app.function(
     image=image,
     gpu=["L4", "A10G"],
-    cpu=8,
-    memory=32768,
+    cpu=12,
+    memory=49152,
     timeout=3600,
     volumes={VOL_MOUNT: vol},
 )
@@ -801,10 +816,10 @@ def eval_awm_unseen(
     eval_name: str,
     base_model_dir: str = f"{VOL_MOUNT}/models/Qwen3-1.7B",
     awm_data_dir: str = "",
-    enable_thinking: bool = False,
+    chat_template_mode: str = "default",
     limit_tasks: int = 0,
     limit_seeds: int = 0,
-    concurrency: int = 16,
+    concurrency: int = 24,
     paired_baseline_dir: str | None = None,
 ) -> dict[str, Any]:
     """Run AWM-Unseen evaluation via standalone vLLM server + eval_base_awm_unseen.py."""
@@ -822,7 +837,12 @@ def eval_awm_unseen(
 
     base_eval_cfg = yaml.safe_load((Path(REMOTE_REPO) / "configs" / "eval" / "awm_unseen.yaml").read_text(encoding="utf-8"))
     base_eval_cfg["model"] = str(resolved_model)
-    base_eval_cfg["apply_chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
+    if chat_template_mode == "no_thinking":
+        base_eval_cfg["apply_chat_template_kwargs"] = {"enable_thinking": False}
+    elif chat_template_mode == "thinking":
+        base_eval_cfg["apply_chat_template_kwargs"] = {"enable_thinking": True}
+    else:
+        base_eval_cfg["apply_chat_template_kwargs"] = {}
     tmp_cfg = Path("/tmp") / f"eval_cfg_{eval_name}.yaml"
     tmp_cfg.write_text(yaml.safe_dump(base_eval_cfg, sort_keys=False), encoding="utf-8")
 
@@ -905,7 +925,7 @@ def eval_awm_unseen(
 
         summary_p = eval_out / "summary.json"
         summary = json.loads(summary_p.read_text(encoding="utf-8")) if summary_p.is_file() else None
-        ext = _compute_extended_eval_metrics(eval_out) if summary_p.is_file() else {}
+        ext = _compute_extended_eval_metrics(eval_out, paired_baseline_dir=paired_baseline_dir) if summary_p.is_file() else {}
         return {
             "eval_name": eval_name,
             "model_dir": str(resolved_model),
@@ -960,6 +980,7 @@ def main(
     seed: int = 2026,
     trainer_mode: str = "colocate_async",
     save_freq: int = 10,
+    chat_template_mode: str = "default",
     train_files: str = f"{VOL_MOUNT}/datasets/verl_train/gate5b_prompts.jsonl",
     awm_data_dir: str = "",
     extra_override: str = "",
@@ -969,7 +990,7 @@ def main(
     eval_name: str = "base_1p7b",
     limit_tasks: int = 0,
     limit_seeds: int = 0,
-    concurrency: int = 16,
+    concurrency: int = 24,
     paired_baseline_dir: str = "",
 ):
     if action == "prepare":
@@ -985,11 +1006,13 @@ def main(
             run_id=run_id,
             steps=int(steps),
             hardware=hardware,
+            model_dir=model_dir,
             awm_data_dir=awm_data_dir,
             train_files=train_files,
             seed=int(seed),
             trainer_mode=trainer_mode,
             save_freq=int(save_freq),
+            chat_template_mode=chat_template_mode,
             use_wandb=bool(use_wandb),
             extra_overrides=extras,
             train_timeout_sec=float(max(300, int(timeout_sec) - 300)),
@@ -1005,6 +1028,7 @@ def main(
             model_or_ckpt=model_dir,
             eval_name=eval_name,
             awm_data_dir=awm_data_dir,
+            chat_template_mode=chat_template_mode,
             limit_tasks=int(limit_tasks),
             limit_seeds=int(limit_seeds),
             concurrency=int(concurrency),
