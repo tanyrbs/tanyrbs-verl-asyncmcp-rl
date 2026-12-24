@@ -454,38 +454,47 @@ def prepare_assets(
         if force_rebuild_datasets or not comb_j.is_file() or prev_meta != cur_meta:
             comb_d.mkdir(parents=True, exist_ok=True)
             print(f"[prepare] Building deduplicated pool_combined -> {comb_j}", flush=True)
+            pool_combined_script = (
+                "import csv, json, random\n"
+                "from pathlib import Path\n"
+                "import datasets\n"
+                f"unseen = {{(r['scenario'], int(r['task_idx'])) for r in csv.DictReader(open({str(Path(REMOTE_REPO) / 'data' / 'frozen' / 'awm_unseen_250.csv')!r}, encoding='utf-8'))}}\n"
+                "seen = set()\n"
+                "seen_pids = {}\n"
+                "b_rows = []\n"
+                "n_rows = []\n"
+                f"for src in ({f_path!r}, {m_path!r}):\n"
+                "    for line in Path(src).read_text(encoding='utf-8').splitlines():\n"
+                "        if not line.strip():\n"
+                "            continue\n"
+                "        row = json.loads(line)\n"
+                "        ei = row.get('extra_info') or {}\n"
+                "        sc = str(ei.get('scenario') or '').strip()\n"
+                "        raw_ti = ei.get('task_idx')\n"
+                "        if not sc or raw_ti is None or isinstance(raw_ti, bool) or int(raw_ti) < 0:\n"
+                "            raise RuntimeError(f'pool_combined fail-closed: invalid scenario/task_idx in {src}: {ei!r}')\n"
+                "        ti = int(raw_ti)\n"
+                "        bm = str(ei.get('boundary_mode') or 'normal').strip()\n"
+                "        if (sc, ti) in unseen:\n"
+                "            raise RuntimeError(f'unseen overlap: {(sc, ti)}')\n"
+                "        key = (sc, ti, bm)\n"
+                "        if key in seen:\n"
+                "            continue\n"
+                "        pid = str(ei.get('prompt_id') or row.get('prompt_id') or f'{sc}::{ti}::{bm}')\n"
+                "        if pid in seen_pids and seen_pids[pid] != bm:\n"
+                "            raise RuntimeError(f'pool_combined fail-closed: prompt_id {pid!r} collides across boundary_mode {seen_pids[pid]!r} vs {bm!r}')\n"
+                "        seen.add(key)\n"
+                "        seen_pids[pid] = bm\n"
+                "        (b_rows if bm != 'normal' else n_rows).append(row)\n"
+                "ordered = b_rows + n_rows\n"
+                "random.Random(2026).shuffle(ordered)\n"
+                f"out_p = Path({str(comb_j)!r})\n"
+                "out_p.write_text('\\n'.join(json.dumps(r, ensure_ascii=False, sort_keys=True) for r in ordered) + '\\n', encoding='utf-8')\n"
+                "d = datasets.load_dataset('json', data_files=str(out_p))['train']\n"
+                "print('POOL_COMBINED_OK', len(d), 'boundary=', len(b_rows), 'normal=', len(n_rows))\n"
+            )
             subprocess.run(
-                [
-                    VERL_PYTHON,
-                    "-c",
-                    (
-                        "import csv, json; from pathlib import Path; import datasets; "
-                        f"unseen = {{(r['scenario'], int(r['task_idx'])) for r in csv.DictReader(open({str(Path(REMOTE_REPO) / 'data' / 'frozen' / 'awm_unseen_250.csv')!r}, encoding='utf-8'))}}; "
-                        "seen = set(); seen_pids = {}; b_rows = []; n_rows = []; "
-                        f"for src in ({f_path!r}, {m_path!r}):\n"
-                        "    for line in Path(src).read_text(encoding='utf-8').splitlines():\n"
-                        "        if not line.strip(): continue\n"
-                        "        row = json.loads(line); ei = row.get('extra_info') or {}\n"
-                        "        sc = str(ei.get('scenario') or '').strip(); raw_ti = ei.get('task_idx')\n"
-                        "        if not sc or raw_ti is None or isinstance(raw_ti, bool) or int(raw_ti) < 0:\n"
-                        "            raise RuntimeError(f'pool_combined fail-closed: invalid scenario/task_idx in {src}: {ei!r}')\n"
-                        "        ti = int(raw_ti); bm = str(ei.get('boundary_mode') or 'normal').strip()\n"
-                        "        if (sc, ti) in unseen: raise RuntimeError(f'unseen overlap: {(sc, ti)}')\n"
-                        "        key = (sc, ti, bm)\n"
-                        "        if key in seen: continue\n"
-                        "        pid = str(ei.get('prompt_id') or row.get('prompt_id') or f'{sc}::{ti}::{bm}')\n"
-                        "        if pid in seen_pids and seen_pids[pid] != bm:\n"
-                        "            raise RuntimeError(f'pool_combined fail-closed: prompt_id {pid!r} collides across boundary_mode {seen_pids[pid]!r} vs {bm!r}')\n"
-                        "        seen.add(key); seen_pids[pid] = bm\n"
-                        "        (b_rows if bm != 'normal' else n_rows).append(row)\n"
-                        "ordered = b_rows + n_rows\n"
-                        "import random as _random; _random.Random(2026).shuffle(ordered)\n"
-                        f"out_p = Path({str(comb_j)!r})\n"
-                        "out_p.write_text('\\n'.join(json.dumps(r, ensure_ascii=False, sort_keys=True) for r in ordered) + '\\n', encoding='utf-8')\n"
-                        "d = datasets.load_dataset('json', data_files=str(out_p))['train']\n"
-                        "print('POOL_COMBINED_OK', len(d), 'boundary=', len(b_rows), 'normal=', len(n_rows))\n"
-                    ),
-                ],
+                [VERL_PYTHON, "-c", pool_combined_script],
                 cwd=REMOTE_REPO,
                 check=True,
             )
