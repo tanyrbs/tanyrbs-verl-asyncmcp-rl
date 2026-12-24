@@ -1,0 +1,41 @@
+# Arm 2c (first-class registered flagship): Support-Aligned Turn-Level GSPO + TACA v3.
+# Registered via @register_policy_loss("async_rsc_gspo") in verl POLICY_LOSS_REGISTRY.
+# - Turn-level support-renormalized geometric-mean ratio using per-token turn_ids
+#   (isolates intra-trajectory async staleness across turns when version_span >= 1).
+# - Leave-one-out ratio (turn_ratio_mode=loo) + exact active-masked unit Score Centering
+#   c_t^(1) achieves zero expected TIM drift with zero extra logits forward and strictly
+#   zero gradient on clipped/clamped turns (prevents anti-clip positive-feedback divergence).
+# - Closed-form support reverse KL + leak barrier (beta=0.01, lambda_leak=0.5).
+# - Clean unconfounded TACA v3 (2.5 / 0.70, all legacy TACA-v1/v2 switches explicitly zeroed).
+gate5b:
+  init_model_path: runs/arm0_sft_s2/model/merged
+  loss_mode: rsc_gspo
+  beta: 0.01
+  lambda_leak: 0.5
+  turn_ratio_mode: loo
+  advantage_mode: gvpo_taca
+  c_hard: 0.0
+  b_exec_enabled: false
+  b_max: 0.0
+  match_protect_alpha: 0.0
+  match_protect_redistrib_cap: 0.0
+  boundary_adv_weight: 1.0
+  taca_v3_strength: 2.5
+  taca_v3_text_weight: 0.70
+  zv_fault_budget_ratio: 0.0
+
+actor_rollout_ref:
+  actor:
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    policy_loss:
+      loss_mode: async_rsc_gspo
+      rollout_correction:
+        bypass_mode: true
+        loss_type: ppo_clip
+        rollout_is: null
+        rollout_is_threshold: null
+        rollout_is_batch_normalize: false
+        rollout_rs: null
+        score_centering: true
+        turn_ratio_mode: loo

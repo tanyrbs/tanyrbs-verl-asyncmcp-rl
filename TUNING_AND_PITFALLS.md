@@ -1,10 +1,10 @@
 # 工程提速、调优经验与踩坑实录
 
-> 更新日期：2026-12-21（Phase 3 Round 6：补记 Round 6 D-01..D-12 修复与多卡/Hydra/观测踩坑；完整历史原文见 [docs/archive/TUNING_AND_PITFALLS_full_20261221.md](docs/archive/TUNING_AND_PITFALLS_full_20261221.md)）。
+> 更新日期：2026-12-23（Phase 3 Round 7：新增 Round 7 Turn-GSPO/CISPO 数学陷阱与正规 `verl` 注册实践；完整历史原文见 [docs/archive/TUNING_AND_PITFALLS_full_20261221.md](docs/archive/TUNING_AND_PITFALLS_full_20261221.md)）。
 
 ## 一、环境与运行时底线
 - **三隔离 venv 唯一来源**：新环境统一使用 `python scripts/bootstrap_repro_env.py --print-install-commands`，避免 `--no-deps` 遗漏 `torchdata`/`einops`/`pyzmq`/`openai`/`transformers`/`flash_attn` 等运行时依赖。
-- **内置 `verl/` 6 文件锁**：每次修改 `verl/` 必须同步 `environment.lock` 并跑 `bootstrap_repro_env.py --ensure-verl-readonly` 确认 6/6 匹配（`score_centering.py`、`agent_loop.py`、`rollout_correction.py`、`agent_loop_tq.py`、`trainer_base.py`、`streaming_dataloader.py`）。
+- **内置 `verl/` 9 文件锁**：每次修改 `verl/` 必须同步 `environment.lock` 并跑 `bootstrap_repro_env.py --ensure-verl-readonly` 确认 9/9 匹配（`score_centering.py`、`agent_loop.py`、`rollout_correction.py`、`agent_loop_tq.py`、`trainer_base.py`、`streaming_dataloader.py`、`losses.py`、`engine_workers.py`、`trainer/utils/config.py`）。
 - **GPU 架构兼容性**：**拒绝 V100-32GB（`sm_70`）**（无原生 `bf16` / `flash-attn 2`）；RTX 5090/5090D-32GB（`sm_120`）必须在实机先核验 `torch.cuda.is_bf16_supported()` 与 `torch 2.14.0+cu130 / vllm 0.35.0 / flash_attn 2.8.3` 2-step probe。
 
 ## 二、显存、吞吐与预算测算坑
@@ -43,5 +43,12 @@
 1. **胜轨错误轮不能只靠组内边缘统计识别**：TACA v3 胜轨若未检查 `cls in ("hard","exec")`，偶发并自愈的 `invalid_args`/`http_500_app`/`tool_not_found` 会因 `ke=ne` 被判 `pass_decisive_tool` 并放大至 `2.243×`（Wave 1B 共 110 轮）；已修为 `pass_recovered_err` + `hi_m=1.0`，归零 `0/0/0`。
 2. **多卡 `agg_loss` 含 `* dp_size` 缩放**：`verl` 在 `ReduceOp.AVG` 下抵消该因子，但 `actor_metrics.jsonl` 若不记 `dp_size` 而直接按 `global_step` 求和，4 卡会将 `kl_loss`/`d_kl_rev_in`/`leak_barrier` 精确虚报 4×；分桶池化累加原始和则绝不能除 `dp_size`。
 3. **Hydra `initialize_config_dir` 要求绝对路径**：相对 `--verl-dir ./verl` 必须先 `.resolve()`，否则启动立即报 `HydraException`。
-4. **`score_centering=false`（`arm_no_rsc`）绕过 `actor_metrics.jsonl`**：不扩锁改 `verl/losses.py` 时，须明确 `arm_no_rsc` 从 `verl_run.log` + `trajectories.jsonl` 读取稳定性与 `version_span`/`staleness`。
+4. **`score_centering=false`（`arm_no_rsc`）曾绕过 `actor_metrics.jsonl`**：Round 7 已通过在 `verl/workers/utils/losses.py` 接入统一 `emit_unified_actor_telemetry` 从架构层面根治（`arm_no_rsc`、`arm_gspo`、`arm2c_rsc_gspo`、`arm2d_rsc_cispo` 均统一输出 `dp_size`/`version_span`/`staleness` 分桶）。
 5. **缺失指标与提前类型转换会静默洗白故障**：分桶缺失 `d_kl`/`head_mass` 若填 `0.0` 会腰斩聚合均值（须输出 `None` 且仅缺 `*_sum` 键回退旧行）；`gate5b_adv_est` 提前 `float()` 会让 `bool` 绕过 fail-closed；`compose_verl_config` 须在 `--dry-run` 阶段即调用 `_assert_arm_matches_rollout_correction`。
+
+## 八、Round 7 正规注册与 Turn-GSPO/CISPO 数学踩坑（2026-12-23）
+1. **GSPO + Score Centering 遗漏活跃掩码会导致反裁剪正反馈发散**：在触发上界裁剪的正优势轮（$A>0, s>1+\epsilon_{\text{high}}$）上，`pg_losses` 梯度归零，但未掩码的 $+A\hat{s}c_t^{(1)}$ 会把 $D_{\text{KL}}(q \| p_\theta^S)$ 推向发散；必须对 `sc_correction` 乘以精确活跃掩码 $\mathbb{I}[\text{pg\_losses2} \le \text{pg\_losses1}] \wedge \mathbb{I}[\log s \le 10.0]$，使被裁剪轮总梯度严格为 `0.0`。
+2. **包含式轮级比率（`inclusive`）与 `loo` 留一比率的漂移差异**：`inclusive` 比率因含 $y_{i,t}$ 自身，单次前向乘单位 $c_t^{(1)}$ 会留下 $O(1/|T_{i,m}|)$ 自耦合协方差残差；改用 `turn_ratio_mode="loo"` 留一轮比率可无需第二次 logits forward 达成严格零期望漂移（`~1e-9`）。
+3. **Turn 模式 vs Token 模式 `weight_fn` 严禁混用**：Turn-GSPO / Turn-CISPO 必须在 `score_centering_logits_processor` 用单位权重 `weight_fn=1` 产 $c_t^{(1)}$，再于 `policy_loss_fn` 乘轮级权重；若误用 token-level 权重会造成双重加权失真。
+4. **D-13 冗余循环轮上界守卫**：TACA v3 胜轨 `pass_redundant_loop` 须与 `pass_recovered_err` 一并锁定 `hi_m=1.0`，否则高通过率组与低 $\phi$ 错误轮共存时水填充可把冗余循环误放大至 `>1.0`。
+5. **Carbon High 独立红队审计踩坑闭环**：① `verl/trainer/utils/config.py` 的 `_validate_score_centering_config` 原先硬编码只放行 `loss_mode == "bypass_mode"`，导致全部 5 个 `@register_policy_loss("async_*")` 在 `main_ppo` 启动即崩（已放行全部 6 模式并在 `runner_config.py` 镜像校验使 `--dry-run` 同构）；② `emit_unified_actor_telemetry` 的 `d_kl_rev_in`/`d_kl_ps_q`/`leak_barrier` 必须按全局有效 token 局部和 `(masked_sum / global_tokens) * dp_size` 写入，防止 `M` 个 micro-batch 在 `summarize_run` 求和后虚报 $M\times$；③ `score_centering=false` 臂（`arm_no_rsc`/`arm_gspo`）不得用假 `1.0` 填充 `sc_support_aligned`/`q_mass_mean`，必须输出 `None` 且 `sc_sampler_head_mass` 须经 `response_mask` 掩码防 jagged 污染；④ 2-policy `bypass_mode=true` 下的 `arm_gspo` 若用 3-policy 的 `[3e-4, 4e-4]` 会因 TIM 漂移严重过裁剪并与 `arm2c_rsc_gspo` 产生 700× clip 混杂，已默认对齐 `[0.2, 0.28]`（上游 3-policy `[3e-4, 4e-4]` 保留为显式 CLI 覆盖）。

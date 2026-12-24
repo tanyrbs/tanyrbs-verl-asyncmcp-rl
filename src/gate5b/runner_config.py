@@ -40,14 +40,20 @@ _RC_FIELD_TO_GATE5B: dict[str, str] = {
     "rsc_beta": "beta",
     "rsc_lambda_leak": "lambda_leak",
     "sfc_beta_0": "sfc_beta_0",
+    "turn_ratio_mode": "turn_ratio_mode",
+    "cispo_granularity": "cispo_granularity",
 }
 
 
 _RC_TYPED_FIELDS_BY_LOSS_MODE: dict[str, tuple[str, ...]] = {
     "rsc_tis": ("gate5b_loss_mode", "rsc_beta", "rsc_lambda_leak"),
+    "rsc_gspo": ("gate5b_loss_mode", "rsc_beta", "rsc_lambda_leak"),
+    "rsc_cispo": ("gate5b_loss_mode", "rsc_beta", "rsc_lambda_leak"),
     "sfc_kl": ("gate5b_loss_mode", "sfc_beta_0"),
     "ppo_clip": ("gate5b_loss_mode",),
     "no_rsc": ("gate5b_loss_mode",),
+    "gspo": ("gate5b_loss_mode",),
+    "cispo": ("gate5b_loss_mode",),
 }
 
 
@@ -65,7 +71,55 @@ _RC_COMMON_MANIFEST_FIELDS: tuple[str, ...] = (
     "rollout_is_batch_normalize",
     "loss_type",
     "score_centering",
+    "turn_ratio_mode",
+    "cispo_granularity",
 )
+
+
+def _validate_verl_score_centering_mirror(cfg: dict[str, Any]) -> None:
+    """Mirror verl/trainer/utils/config.py::_validate_score_centering_config at --dry-run time."""
+    arr = cfg.get("actor_rollout_ref") if isinstance(cfg.get("actor_rollout_ref"), dict) else {}
+    actor = arr.get("actor") if isinstance(arr.get("actor"), dict) else {}
+    rollout = arr.get("rollout") if isinstance(arr.get("rollout"), dict) else {}
+    pl = actor.get("policy_loss") if isinstance(actor.get("policy_loss"), dict) else {}
+    actor_rc = pl.get("rollout_correction") if isinstance(pl.get("rollout_correction"), dict) else {}
+    algo = cfg.get("algorithm") if isinstance(cfg.get("algorithm"), dict) else {}
+    algo_rc = algo.get("rollout_correction") if isinstance(algo.get("rollout_correction"), dict) else {}
+    if not (algo_rc.get("score_centering", False) or actor_rc.get("score_centering", False)):
+        return
+    if not (algo_rc.get("score_centering", False) and actor_rc.get("score_centering", False)):
+        raise RunnerError(
+            "score centering must be enabled on both algorithm.rollout_correction and "
+            "actor_rollout_ref.actor.policy_loss.rollout_correction."
+        )
+    allowed_sc_loss_modes = (
+        "bypass_mode",
+        "async_rsc_tis",
+        "async_rsc_gspo",
+        "async_rsc_cispo",
+        "async_sfc_kl",
+        "async_ppo_clip",
+    )
+    pl_mode = pl.get("loss_mode", "vanilla")
+    if pl_mode not in allowed_sc_loss_modes:
+        raise RunnerError(
+            "score centering requires actor_rollout_ref.actor.policy_loss.loss_mode in "
+            f"{allowed_sc_loss_modes}, got {pl_mode!r}."
+        )
+    for key in ("bypass_mode", "loss_type", "rollout_is", "rollout_is_threshold"):
+        if actor_rc.get(key) != algo_rc.get(key):
+            raise RunnerError(
+                f"score centering requires actor_rollout_ref.actor.policy_loss.rollout_correction.{key} "
+                f"to match algorithm.rollout_correction.{key}."
+            )
+    if actor.get("strategy") not in ("fsdp", "fsdp2", "veomni", "megatron"):
+        raise RunnerError("score centering requires actor_rollout_ref.actor.strategy=fsdp, fsdp2, veomni or megatron.")
+    if rollout.get("name") not in ("vllm", "sglang"):
+        raise RunnerError("score centering requires actor_rollout_ref.rollout.name to be vllm or sglang.")
+    if (rollout.get("topk_log_probs") or 0) <= 0:
+        raise RunnerError("score centering requires actor_rollout_ref.rollout.topk_log_probs > 0.")
+    if (rollout.get("temperature") if rollout.get("temperature") is not None else 1.0) <= 0:
+        raise RunnerError("score centering requires stochastic training rollouts with temperature > 0.")
 
 
 def _validate_advantage_config(cfg: dict[str, Any]) -> None:
@@ -521,6 +575,9 @@ def _mirror_rollout_correction(cfg: dict[str, Any]) -> None:
                 f"to rollout_correction.{rc_field}"
             )
         rc[rc_field] = mode if rc_field == "gate5b_loss_mode" else gate5b_cfg[gate5b_field]
+    for opt_rc_field in ("turn_ratio_mode", "cispo_granularity"):
+        if opt_rc_field in gate5b_cfg and gate5b_cfg.get(opt_rc_field) is not None:
+            rc[opt_rc_field] = gate5b_cfg[opt_rc_field]
     if "tis_cap" in gate5b_cfg and gate5b_cfg.get("tis_cap") is not None:
         threshold = rc.get("rollout_is_threshold")
         if threshold is None or isinstance(threshold, bool):
@@ -669,6 +726,7 @@ def compose_verl_config(
         rsc_tis._assert_arm_matches_rollout_correction(resolved, loss_mode)
     except (ValueError, RuntimeError) as exc:
         raise RunnerError(str(exc)) from exc
+    _validate_verl_score_centering_mirror(resolved)
     from .p0_contracts import Gate5bContractError, validate_gate5b_topology
 
     try:

@@ -686,6 +686,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             else:
                 assert self.config.rollout.log_prob_micro_batch_size_per_gpu is not None
                 assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
+            policy_loss_mode_name = str(actor_config.policy_loss.get("loss_mode", "") or "").strip().lower()
+            if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1" or policy_loss_mode_name.startswith("async_"):
+                from gate5b.register import register_plugin
+
+                register_plugin()
             if self.distillation_enabled:
                 self.loss_fn = partial(
                     distillation_ppo_loss, config=actor_config, distillation_config=distillation_config

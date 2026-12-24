@@ -38,7 +38,26 @@ DEFAULT_BETA = 0.01
 DEFAULT_LAMBDA_LEAK = 0.5
 DEFAULT_TIS_CAP = 2.0
 LOCKED_L_NORM: float = 512.0
-SUPPORTED_LOSS_MODES = ("rsc_tis", "sfc_kl", "ppo_clip", "no_rsc")
+SUPPORTED_LOSS_MODES = (
+    "rsc_tis",
+    "rsc_gspo",
+    "rsc_cispo",
+    "sfc_kl",
+    "ppo_clip",
+    "no_rsc",
+    "gspo",
+    "cispo",
+)
+_REGISTERED_POLICY_LOSS_BY_GATE5B_MODE = {
+    "rsc_tis": ("bypass_mode", "async_rsc_tis"),
+    "rsc_gspo": ("async_rsc_gspo",),
+    "rsc_cispo": ("async_rsc_cispo",),
+    "sfc_kl": ("bypass_mode", "async_sfc_kl"),
+    "ppo_clip": ("bypass_mode", "async_ppo_clip"),
+    "no_rsc": ("bypass_mode", "vanilla"),
+    "gspo": ("gspo", "async_rsc_gspo"),
+    "cispo": ("cispo", "async_rsc_cispo"),
+}
 TIS_LOG_RATIO_CLAMP = 20.0
 Q_MASS_TOL = 1e-3
 SUPPORT_ALIGN_TOL = 1e-6
@@ -588,24 +607,24 @@ def _assert_no_forced_reverse_kl(config: Any) -> None:
 
 
 def _assert_native_ppo_clip_config(config: Any) -> None:
-    """Arm 1 must use verl native bypass_mode + loss_type='ppo_clip' (no custom loss)."""
+    """Arm 1 must use verl native bypass_mode or first-class async_ppo_clip."""
     _, policy_loss_cfg = _actor_view(config)
     if policy_loss_cfg is None:
         raise RuntimeError("gate5b fail-closed: Arm 1 requires policy_loss config")
     rollout_corr = _cfg_get(policy_loss_cfg, "rollout_correction", None)
     if rollout_corr is None:
         raise RuntimeError("gate5b fail-closed: Arm 1 requires rollout_correction config")
+    loss_mode = str(_cfg_get(policy_loss_cfg, "loss_mode", "") or "").strip().lower()
+    if loss_mode not in ("bypass_mode", "async_ppo_clip"):
+        raise RuntimeError(
+            "gate5b fail-closed: Arm 1 requires policy_loss.loss_mode in ('bypass_mode', 'async_ppo_clip'), "
+            f"got {loss_mode!r}"
+        )
     loss_type = str(_cfg_get(rollout_corr, "loss_type", "") or "").strip().lower()
     if loss_type != "ppo_clip":
         raise RuntimeError(
-            "gate5b fail-closed: Arm 1 ppo_clip selector requires verl native "
-            f"bypass_mode rollout_correction.loss_type='ppo_clip', got {loss_type!r}"
-        )
-    loss_mode = str(_cfg_get(policy_loss_cfg, "loss_mode", "") or "").strip().lower()
-    if loss_mode != "bypass_mode":
-        raise RuntimeError(
-            "gate5b fail-closed: Arm 1 requires policy_loss.loss_mode='bypass_mode', "
-            f"got {loss_mode!r}"
+            "gate5b fail-closed: Arm 1 ppo_clip selector requires "
+            f"rollout_correction.loss_type='ppo_clip', got {loss_type!r}"
         )
 
 
@@ -615,26 +634,40 @@ def _assert_arm_matches_rollout_correction(config: Any, mode: str) -> None:
     if policy_loss_cfg is None:
         raise RuntimeError("gate5b fail-closed: policy_loss config missing")
     pl_loss_mode = str(_cfg_get(policy_loss_cfg, "loss_mode", "") or "").strip().lower()
-    if pl_loss_mode != "bypass_mode":
+    allowed_pl = _REGISTERED_POLICY_LOSS_BY_GATE5B_MODE.get(mode)
+    if allowed_pl is None:
+        raise ValueError(f"Unsupported gate5b loss_mode={mode!r}")
+    if pl_loss_mode not in allowed_pl:
         raise RuntimeError(
-            "gate5b fail-closed: all arms require verl native policy_loss.loss_mode='bypass_mode', "
-            f"got {pl_loss_mode!r}"
+            f"gate5b fail-closed: loss_mode={mode!r} requires actor.policy_loss.loss_mode in "
+            f"{allowed_pl}, got {pl_loss_mode!r}"
         )
     loss_type = str(_rc_get_required(config, "loss_type")).strip().lower()
     bypass_mode = _rc_get_present(config, "bypass_mode")
-    if not bool(bypass_mode):
-        raise RuntimeError(
-            "gate5b fail-closed: rollout_correction.bypass_mode must be True for Arm 1/2a/2b; "
-            f"got {bypass_mode!r}"
-        )
     rollout_is = _rc_get_present(config, "rollout_is")
     rollout_is_threshold = _rc_get_present(config, "rollout_is_threshold")
     batch_normalize = bool(_rc_get_present(config, "rollout_is_batch_normalize"))
     rollout_rs = _rc_get_present(config, "rollout_rs")
     score_centering = bool(_rc_get_present(config, "score_centering"))
+    if mode in ("gspo", "cispo"):
+        if score_centering:
+            raise RuntimeError(
+                f"gate5b fail-closed: {mode} baseline requires score_centering=false "
+                f"(use 'rsc_{mode}' for support-aligned Score-Centered {mode.upper()})"
+            )
+        if rollout_is is not None:
+            raise RuntimeError(f"gate5b fail-closed: {mode} requires rollout_is=None, got {rollout_is!r}")
+        if rollout_rs is not None:
+            raise RuntimeError(f"gate5b fail-closed: {mode} requires rollout_rs=None, got {rollout_rs!r}")
+        if batch_normalize:
+            raise RuntimeError(f"gate5b fail-closed: {mode} requires rollout_is_batch_normalize=False")
+        return
     if mode == "no_rsc":
-        # Explicit opt-in true No-RSC ablation: verl native ppo_loss path with
-        # score_centering=False. Other arms stay fail-closed on score_centering=True.
+        if not bool(bypass_mode):
+            raise RuntimeError(
+                "gate5b fail-closed: rollout_correction.bypass_mode must be True for no_rsc; "
+                f"got {bypass_mode!r}"
+            )
         if score_centering:
             raise RuntimeError(
                 "gate5b fail-closed: no_rsc requires score_centering=false "
@@ -660,10 +693,51 @@ def _assert_arm_matches_rollout_correction(config: Any, mode: str) -> None:
         if rollout_is == "token" and rollout_is_threshold is not None:
             _validate_positive("rollout_is_threshold", rollout_is_threshold)
         return
+    if mode in ("rsc_gspo", "rsc_cispo"):
+        if score_centering and not bool(bypass_mode):
+            raise RuntimeError(
+                f"gate5b fail-closed: {mode} with score_centering=true requires bypass_mode=True"
+            )
+        if rollout_is is not None:
+            raise RuntimeError(
+                f"gate5b fail-closed: {mode} requires rollout_is=None "
+                f"(turn/sequence ratios are handled natively), got {rollout_is!r}"
+            )
+        if rollout_rs is not None:
+            raise RuntimeError(f"gate5b fail-closed: {mode} requires rollout_rs=None, got {rollout_rs!r}")
+        if batch_normalize:
+            raise RuntimeError(f"gate5b fail-closed: {mode} requires rollout_is_batch_normalize=False")
+        rc_block = _require_rollout_correction_block(config)
+        tr_mode = str(_cfg_get(rc_block, "turn_ratio_mode", "inclusive") or "inclusive").strip().lower()
+        if tr_mode not in ("inclusive", "loo"):
+            raise RuntimeError(
+                f"gate5b fail-closed: {mode} requires turn_ratio_mode in ('inclusive', 'loo'), got {tr_mode!r}"
+            )
+        if mode == "rsc_cispo":
+            c_gran = str(_cfg_get(rc_block, "cispo_granularity", "auto") or "auto").strip().lower()
+            if c_gran not in ("auto", "turn", "token"):
+                raise RuntimeError(
+                    "gate5b fail-closed: rsc_cispo requires cispo_granularity in ('auto', 'turn', 'token'), "
+                    f"got {c_gran!r}"
+                )
+        beta_raw = _cfg_get(rc_block, "rsc_beta", 0.0)
+        beta_val = _validate_nonneg("rsc_beta", 0.0 if beta_raw is None else beta_raw)
+        if beta_val > 0.0 and not score_centering:
+            raise RuntimeError(
+                f"gate5b fail-closed: {mode} with rsc_beta={beta_val}>0 requires score_centering=true "
+                "(support KL tensors are produced by the score-centering logits processor)"
+            )
+        return
+    if not bool(bypass_mode):
+        raise RuntimeError(
+            "gate5b fail-closed: rollout_correction.bypass_mode must be True for Arm 1/2a/2b; "
+            f"got {bypass_mode!r}"
+        )
     if not score_centering:
         raise RuntimeError(
             "gate5b fail-closed: score_centering=true is required for Arm 1/2a/2b "
-            f"(mode={mode!r}); score_centering=false requires gate5b_loss_mode='no_rsc'"
+            f"(mode={mode!r}); score_centering=false requires gate5b_loss_mode in "
+            "('no_rsc', 'gspo', 'cispo', 'rsc_gspo', 'rsc_cispo')"
         )
     if rollout_rs is not None:
         raise RuntimeError(
@@ -703,8 +777,8 @@ def _assert_arm_matches_rollout_correction(config: Any, mode: str) -> None:
     elif mode == "ppo_clip":
         if loss_type != "ppo_clip":
             raise RuntimeError(
-                "gate5b fail-closed: Arm 1 ppo_clip selector requires verl native "
-                f"bypass_mode rollout_correction.loss_type='ppo_clip', got {loss_type!r}"
+                "gate5b fail-closed: Arm 1 ppo_clip selector requires "
+                f"rollout_correction.loss_type='ppo_clip', got {loss_type!r}"
             )
         if rollout_is not in (None, "token"):
             raise RuntimeError(
@@ -752,31 +826,38 @@ def _emit_actor_metrics(
     fallback: bool = False,
     extra: dict[str, Any] | None = None,
     masked_support_scalars: dict[str, float] | None = None,
+    sc_enabled: bool = True,
 ) -> None:
     try:
         from .evidence_collector import append_actor_metrics_evidence
 
-        sc_aligned = _tensor_scalar_mean(model_output.get("sc_support_aligned"), 1.0)
-        sc_unknown = _tensor_scalar_mean(model_output.get("sc_support_unknown"), 0.0)
-        q_mass = _tensor_scalar_mean(
-            model_output.get("sc_sampler_head_mass", model_output.get("sc_sampler_tail_mass")), 1.0
-        )
-        if model_output.get("sc_sampler_head_mass") is None and model_output.get("sc_sampler_tail_mass") is not None:
-            q_mass = 1.0 - _tensor_scalar_mean(model_output.get("sc_sampler_tail_mass"), 0.0)
-        sc_train_head_mass = _tensor_scalar_mean(model_output.get("sc_train_head_mass"), None)
-        if masked_support_scalars:
-            if masked_support_scalars.get("sc_support_aligned") is not None:
-                sc_aligned = float(masked_support_scalars["sc_support_aligned"])
-            if masked_support_scalars.get("sc_support_unknown") is not None:
-                sc_unknown = float(masked_support_scalars["sc_support_unknown"])
-            if masked_support_scalars.get("sc_sampler_head_mass") is not None:
-                q_mass = float(masked_support_scalars["sc_sampler_head_mass"])
-            if masked_support_scalars.get("sc_train_head_mass") is not None:
-                sc_train_head_mass = float(masked_support_scalars["sc_train_head_mass"])
+        if not sc_enabled:
+            sc_aligned: float | None = None
+            sc_unknown: float | None = None
+            q_mass: float | None = None
+            sc_train_head_mass: float | None = None
+        else:
+            sc_aligned = _tensor_scalar_mean(model_output.get("sc_support_aligned"), 1.0)
+            sc_unknown = _tensor_scalar_mean(model_output.get("sc_support_unknown"), 0.0)
+            q_mass = _tensor_scalar_mean(
+                model_output.get("sc_sampler_head_mass", model_output.get("sc_sampler_tail_mass")), 1.0
+            )
+            if model_output.get("sc_sampler_head_mass") is None and model_output.get("sc_sampler_tail_mass") is not None:
+                q_mass = 1.0 - _tensor_scalar_mean(model_output.get("sc_sampler_tail_mass"), 0.0)
+            sc_train_head_mass = _tensor_scalar_mean(model_output.get("sc_train_head_mass"), None)
+            if masked_support_scalars:
+                if masked_support_scalars.get("sc_support_aligned") is not None:
+                    sc_aligned = float(masked_support_scalars["sc_support_aligned"])
+                if masked_support_scalars.get("sc_support_unknown") is not None:
+                    sc_unknown = float(masked_support_scalars["sc_support_unknown"])
+                if masked_support_scalars.get("sc_sampler_head_mass") is not None:
+                    q_mass = float(masked_support_scalars["sc_sampler_head_mass"])
+                if masked_support_scalars.get("sc_train_head_mass") is not None:
+                    sc_train_head_mass = float(masked_support_scalars["sc_train_head_mass"])
         record: dict[str, Any] = {
-            "sc_support_aligned": float(sc_aligned),
-            "sc_support_unknown": float(sc_unknown),
-            "q_mass_mean": float(q_mass),
+            "sc_support_aligned": float(sc_aligned) if sc_aligned is not None else None,
+            "sc_support_unknown": float(sc_unknown) if sc_unknown is not None else None,
+            "q_mass_mean": float(q_mass) if q_mass is not None else None,
             "d_kl_ps_q": float(d_kl_ps_q),
             "loss_mode": str(mode),
             "actor/gate5b_loss_mode": str(mode),
@@ -1672,3 +1753,212 @@ def mount_support_guarded_kl(
         masked_support_scalars=masked_support_scalars,
     )
     return loss, metrics
+
+
+def emit_unified_actor_telemetry(
+    *,
+    config: Any,
+    loss_mode: str,
+    model_output: dict[str, Any],
+    data: Any,
+    response_mask: torch.Tensor,
+    log_prob: torch.Tensor,
+    old_log_prob: torch.Tensor,
+    pg_metrics: dict[str, Any],
+    sc_extras: dict[str, Any] | None = None,
+    step_wall_sec: float = 0.0,
+) -> None:
+    """Unified actor_metrics.jsonl telemetry for ALL policy losses (solves D-04).
+
+    Emits dp_size, global_step, resp_tokens, loss/KL scalars, and version_span /
+    traj_staleness buckets for first-class registered async_* losses as well as
+    off-SC baselines (no_rsc, gspo, cispo, vanilla).
+    """
+    try:
+        resp_mask_b = response_mask.to(torch.bool)
+        resp_tokens = int(resp_mask_b.sum().item())
+        actor_cfg, _ = _actor_view(config)
+        gbi = _cfg_get(actor_cfg, "global_batch_info", None) or _cfg_get(config, "global_batch_info", None)
+        dp_size_val = 1
+        raw_dp = gbi.get("dp_size", None) if isinstance(gbi, dict) else None
+        if raw_dp is None:
+            raw_dp = _cfg_get(data, "dp_size", None)
+        if isinstance(raw_dp, int) and not isinstance(raw_dp, bool) and raw_dp >= 1:
+            dp_size_val = int(raw_dp)
+
+        global_step_val: int | None = None
+        _ntb = getattr(data, "non_tensor_batch", None)
+        _gs_sources = [data]
+        if isinstance(_ntb, dict):
+            _gs_sources.append(_ntb)
+        _gs_sources.append(config)
+        for _source in _gs_sources:
+            for _key in ("global_step", "global_steps"):
+                try:
+                    _raw_gs = _cfg_get(_source, _key, _MISSING)
+                except Exception:  # noqa: BLE001
+                    _raw_gs = _MISSING
+                _parsed_gs = _unwrap_non_tensor_scalar(_raw_gs)
+                if _parsed_gs is not None:
+                    global_step_val = _parsed_gs
+                    break
+            if global_step_val is not None:
+                break
+
+        rc_block = _rollout_correction_block(config) or {}
+        g5_mode = str(_cfg_get(rc_block, "gate5b_loss_mode", loss_mode) or loss_mode).strip().lower()
+        sc_ex = sc_extras if isinstance(sc_extras, dict) else {}
+        log_support = sc_ex.get("sc_log_support_mass")
+        if log_support is None:
+            log_support = torch.zeros_like(log_prob, dtype=torch.float32)
+        train_head_mass = sc_ex.get("sc_train_head_mass")
+        tis_cap_val: float | None = None
+        bucket_mode = g5_mode
+        if g5_mode == "rsc_tis" or loss_mode == "async_rsc_tis":
+            bucket_mode = "rsc_tis"
+            raw_thresh = _cfg_get(rc_block, "rollout_is_threshold", None)
+            if raw_thresh is not None and not isinstance(raw_thresh, bool):
+                try:
+                    tis_cap_val = float(raw_thresh)
+                except (TypeError, ValueError):
+                    tis_cap_val = None
+        elif g5_mode == "sfc_kl" or loss_mode == "async_sfc_kl":
+            bucket_mode = "sfc_kl"
+
+        # Prepare bucket m_out: log_prob passed into ppo_loss is already shifted by
+        # -log_support when score_centering=True, so reconstruct raw log_probs for
+        # _version_span_bucket_metrics which applies (log_probs - log_support) - old_lp.
+        bucket_m_out: dict[str, Any] = dict(model_output or {})
+        bucket_m_out["log_probs"] = log_prob.detach() + log_support.detach()
+        for k in ("sc_d_kl_rev_in", "sc_d_kl_fwd_in"):
+            if k in sc_ex and sc_ex[k] is not None:
+                bucket_m_out[k] = sc_ex[k].detach()
+        bucket_data: dict[str, Any] = {"old_log_probs": old_log_prob.detach()}
+        for tag_key in ("version_span", "traj_staleness"):
+            raw_tag = _cfg_get(data, tag_key, _MISSING)
+            if raw_tag is not _MISSING:
+                bucket_data[tag_key] = raw_tag
+            elif isinstance(_ntb, dict) and tag_key in _ntb:
+                bucket_data[tag_key] = _ntb[tag_key]
+
+        bucket_extra: dict[str, Any] = {}
+        try:
+            bucket_extra = _version_span_bucket_metrics(
+                data=bucket_data,
+                response_mask=resp_mask_b,
+                m_out=bucket_m_out,
+                log_support=log_support.detach(),
+                train_head_mass=train_head_mass.detach() if isinstance(train_head_mass, torch.Tensor) else None,
+                mode=bucket_mode,
+                rollout_is_threshold=tis_cap_val if bucket_mode == "rsc_tis" else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "gate5b unified telemetry bucket metrics failed (loss_mode=%s, %s: %s)",
+                loss_mode,
+                type(exc).__name__,
+                exc,
+            )
+            bucket_extra = {"bucket_metrics_error": f"{type(exc).__name__}: {exc}"}
+
+        sc_enabled = bool(_cfg_get(rc_block, "score_centering", False))
+        masked_support_scalars: dict[str, float] | None = None
+        if sc_enabled:
+            if resp_tokens > 0:
+                masked_support_scalars = {}
+                for sk in (
+                    "sc_support_aligned",
+                    "sc_support_unknown",
+                    "sc_sampler_head_mass",
+                    "sc_train_head_mass",
+                ):
+                    t_val = sc_ex.get(sk)
+                    if isinstance(t_val, torch.Tensor) and t_val.shape == resp_mask_b.shape:
+                        masked_support_scalars[sk] = float(t_val.detach().float()[resp_mask_b].mean().item())
+            else:
+                masked_support_scalars = {
+                    "sc_support_aligned": 1.0,
+                    "sc_support_unknown": 0.0,
+                    "sc_sampler_head_mass": 1.0,
+                }
+
+        # P1-1 (D-02 contract alignment): summarize_run.py sums per-step actor_metrics rows
+        # and divides by dp_size, expecting global token partial sums scaled by dp_size
+        # (matching mount_support_guarded_kl agg_loss(..., "token-mean")).
+        raw_global_tokens = gbi.get("batch_num_tokens", None) if isinstance(gbi, dict) else None
+        if raw_global_tokens is None:
+            raw_global_tokens = _cfg_get(data, "batch_num_tokens", None)
+        global_tokens = _unwrap_non_tensor_scalar(raw_global_tokens)
+        kl_loss_val = float(pg_metrics.get("kl_loss", 0.0) or 0.0)
+        dkl_key = "sc_d_kl_fwd_in" if bucket_mode == "sfc_kl" else "sc_d_kl_rev_in"
+        dkl_tensor = sc_ex.get(dkl_key)
+        if (
+            sc_enabled
+            and isinstance(dkl_tensor, torch.Tensor)
+            and dkl_tensor.shape == resp_mask_b.shape
+            and global_tokens is not None
+            and global_tokens > 0
+        ):
+            d_kl_step_part = (
+                float(dkl_tensor.detach().float()[resp_mask_b].sum().item()) / float(global_tokens) * float(dp_size_val)
+                if resp_tokens > 0
+                else 0.0
+            )
+        else:
+            d_kl_step_part = float(pg_metrics.get("d_kl_rev_in", pg_metrics.get("d_kl_fwd_in", 0.0)) or 0.0)
+        ls_tensor = sc_ex.get("sc_log_support_mass")
+        if (
+            sc_enabled
+            and isinstance(ls_tensor, torch.Tensor)
+            and ls_tensor.shape == resp_mask_b.shape
+            and global_tokens is not None
+            and global_tokens > 0
+        ):
+            leak_step_part = (
+                float((-ls_tensor.detach().float())[resp_mask_b].sum().item()) / float(global_tokens) * float(dp_size_val)
+                if resp_tokens > 0
+                else 0.0
+            )
+        else:
+            leak_step_part = float(pg_metrics.get("leak_barrier", 0.0) or 0.0)
+
+        d_kl_ps_q = d_kl_step_part
+        l_norm_raw = gbi.get("loss_scale_factor", None) if isinstance(gbi, dict) else None
+        if l_norm_raw is None:
+            l_norm_raw = _cfg_get(actor_cfg, "loss_scale_factor", None)
+        extra_payload: dict[str, Any] = {
+            "policy_loss_mode": str(loss_mode),
+            "resp_tokens": resp_tokens,
+            "dp_size": dp_size_val,
+            "pg_loss": float(pg_metrics.get("pg_loss", 0.0) or 0.0),
+            "d_kl_rev_in": d_kl_step_part if bucket_mode != "sfc_kl" else 0.0,
+            "leak_barrier": leak_step_part,
+            "pg_clipfrac": float(pg_metrics.get("actor/pg_clipfrac", pg_metrics.get("pg_clipfrac", 0.0)) or 0.0),
+            "turn_ratio_mean": pg_metrics.get("turn_ratio_mean"),
+            "turn_ratio_max": pg_metrics.get("turn_ratio_max"),
+            "effective_sc_active_frac": pg_metrics.get("effective_sc_active_frac"),
+            **bucket_extra,
+        }
+        if l_norm_raw is not None and not isinstance(l_norm_raw, bool):
+            extra_payload["l_norm"] = float(l_norm_raw)
+        for rc_k in ("rsc_beta", "rsc_lambda_leak", "sfc_beta_0"):
+            rc_v = _cfg_get(rc_block, rc_k, _MISSING)
+            if rc_v is not _MISSING and rc_v is not None and not isinstance(rc_v, bool):
+                extra_payload[rc_k] = float(rc_v)
+        if tis_cap_val is not None:
+            extra_payload["tis_cap"] = float(tis_cap_val)
+        if global_step_val is not None:
+            extra_payload["global_step"] = int(global_step_val)
+        _emit_actor_metrics(
+            mode=g5_mode,
+            model_output=model_output or {},
+            d_kl_ps_q=d_kl_ps_q,
+            kl_loss_value=kl_loss_val,
+            step_wall_sec=float(step_wall_sec),
+            fallback=False,
+            extra=extra_payload,
+            masked_support_scalars=masked_support_scalars,
+            sc_enabled=sc_enabled,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("gate5b unified actor telemetry failed (%s: %s)", type(exc).__name__, exc)

@@ -6,8 +6,8 @@
 # CLI override loss_type=ppo_clip rollout_is=null rollout_is_threshold=null
 # yields true Vanilla DAPO; default loss_type=reinforce rollout_is=token tests
 # token TIS weighting without score_centering.
-# Note: score_centering=false bypasses mount_support_guarded_kl, so no
-# actor_metrics.jsonl is emitted; inspect verl_run.log + trajectories.jsonl.
+# Note: unified telemetry in verl/workers/utils/losses.py now emits actor_metrics.jsonl
+# (with dp_size, global_step, version_span, and traj_staleness buckets) for no_rsc as well.
 gate5b:
   init_model_path: runs/arm0_sft_s2/model/merged
   loss_mode: no_rsc

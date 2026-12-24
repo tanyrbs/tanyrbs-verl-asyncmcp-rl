@@ -520,8 +520,13 @@ def score_centering_logits_processor(
         raise NotImplementedError("score centering supports the thd (remove padding) format only.")
     receipt = data.get("rollout_support_complete", None)
     rollout_correction = config.policy_loss.rollout_correction
+    policy_loss_mode = str(config.policy_loss.get("loss_mode", "bypass_mode") or "bypass_mode").strip().lower()
+    needs_ppo_adv = (
+        policy_loss_mode == "async_ppo_clip"
+        or (policy_loss_mode == "bypass_mode" and rollout_correction.get("loss_type", "ppo_clip") == "ppo_clip")
+    )
     advantages = None
-    if rollout_correction.get("loss_type", "ppo_clip") == "ppo_clip":
+    if needs_ppo_adv:
         # the clip rule of a row follows the advantage sign of the token that row predicts
         advantages = _response_to_packed_rows(data.select("advantages").to_padded_tensor()["advantages"], data)
     process_group = None
@@ -580,7 +585,26 @@ def score_centering_logits_processor(
                 advantages = slice_input_tensor(advantages, dim=1, padding=False)
     if receipt is None:
         support_complete = torch.zeros(topk_ids.shape[:2], device=topk_ids.device, dtype=torch.bool)
-    if advantages is not None:
+    if policy_loss_mode in ("async_rsc_gspo", "async_sfc_kl"):
+        # Unit-weighted centering c_t^(1): Turn-GSPO multiplies by active turn weight in policy_loss_fn;
+        # SFC-KL uses unit PG weight.
+        weight_fn = score_centering_weight_fn(None, 2.0)
+    elif policy_loss_mode == "async_rsc_cispo":
+        gran = str(rollout_correction.get("cispo_granularity", "auto") or "auto").strip().lower()
+        use_turn_cispo = (gran == "turn") or (gran == "auto" and "turn_ids" in data)
+        if use_turn_cispo:
+            weight_fn = score_centering_weight_fn(None, 2.0)
+        else:
+            from gate5b.losses.support_kl import score_centering_cispo_weight_fn
+
+            clip_low, clip_high, _clip_c = ppo_clip_ratios(config)
+            weight_fn = score_centering_cispo_weight_fn(clip_low, clip_high)
+    elif policy_loss_mode == "async_rsc_tis":
+        weight_fn = score_centering_weight_fn("token", rollout_correction.get("rollout_is_threshold", 2.0))
+    elif policy_loss_mode == "async_ppo_clip":
+        weight_fn = score_centering_ppo_clip_weight_fn(*ppo_clip_ratios(config))
+        advantages = advantages.squeeze(0)
+    elif advantages is not None:
         weight_fn = score_centering_ppo_clip_weight_fn(*ppo_clip_ratios(config))
         advantages = advantages.squeeze(0)
     else:
@@ -604,9 +628,9 @@ def score_centering_logits_processor(
         train_head_log_probs, topk_log_probs.squeeze(0), weight_fn, complete, advantages
     )
     gate5b_kl_extra = {}
-    if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
-        # GATE5B: canonical exact in-support fp32 KL components (no clamp).
-        from gate5b.rsc_tis import support_kl_in
+    if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1" or policy_loss_mode.startswith("async_"):
+        # Canonical exact in-support fp32 KL components (no clamp).
+        from gate5b.losses.support_kl import support_kl_in
 
         gate5b_kl = support_kl_in(train_head_log_probs, topk_log_probs.squeeze(0))
         gate5b_kl_extra = {
@@ -678,19 +702,26 @@ def score_centering_ppo_loss(
             "score centering is enabled but the logits processor did not run: the trainer must set the "
             "score_centering micro-batch flag (supported by the v1 trainer only)."
         )
-    # GATE5B: preserve the full model_output (sc_d_kl_rev_in + sc_d_kl_fwd_in + sc_train_head_mass
-    # + sc_log_support_mass) before ppo_loss pops sc_log_support_mass from its shifted copy.
+    # Preserve the full model_output (sc_d_kl_rev_in + sc_d_kl_fwd_in + sc_train_head_mass
+    # + sc_log_support_mass) before shifting log_probs; pass sc_log_support_mass_raw into
+    # ppo_loss so first-class registered async_* policy losses receive exact sc_extras.
     gate5b_model_output = dict(model_output)
+    policy_loss_mode = str(config.policy_loss.get("loss_mode", "bypass_mode") or "bypass_mode").strip().lower()
+    if policy_loss_mode.startswith("async_"):
+        from gate5b.register import register_plugin
+
+        register_plugin()
     if "sc_log_support_mass" in model_output:
         # score the sampled token under the trainer renormalized over the sampler's support; the engines
         # nest each output on its own offsets, so the shift is applied to the flat values
         model_output = dict(model_output)
         log_probs, log_support_mass = model_output["log_probs"], model_output.pop("sc_log_support_mass")
+        model_output["sc_log_support_mass_raw"] = log_support_mass
         model_output["log_probs"] = torch.nested.nested_tensor_from_jagged(
             log_probs.values() - log_support_mass.values(), log_probs.offsets()
         )
     loss, metrics = ppo_loss(config, model_output, data, dp_group)
-    if os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
+    if policy_loss_mode == "bypass_mode" and os.environ.get("GATE5B_ENABLE_PLUGIN") == "1":
         from gate5b.rsc_tis import mount_support_guarded_kl
 
         loss, metrics = mount_support_guarded_kl(

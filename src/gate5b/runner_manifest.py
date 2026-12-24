@@ -154,6 +154,7 @@ def write_run_manifest(
             },
             "loss_scale_factor": actor.get("loss_scale_factor"),
             "loss_mode": gate5b_cfg.get("loss_mode"),
+            "policy_loss_mode": (actor.get("policy_loss") or {}).get("loss_mode"),
             "advantage_mode": gate5b_cfg.get("advantage_mode"),
             "gate5b": {
                 "init_model_path": gate5b_cfg.get("init_model_path"),

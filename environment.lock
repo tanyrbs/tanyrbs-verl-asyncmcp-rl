@@ -1,5 +1,5 @@
 # AsyncMCP-RL Frozen Baseline Lockfile
-# Updated: 2026-12-19 — in-repo verl/ pinned source (baseline verl@9cd40aa + 6-file asyncmcp-rl hooks)
+# Updated: 2026-12-23 — in-repo verl/ pinned source (baseline verl@9cd40aa + 9-file formal asyncmcp-rl plugin integration)
 
 [hardware_probe_colab]
 gpu = "NVIDIA L4"
@@ -18,17 +18,20 @@ verl_repo_url = "https://github.com/tanyrbs/tanyrbs-verl-asyncmcp-rl.git"
 verl_commit = "b253dad75584b59d22dac788a5a4295778d63259"
 verl_tag = "asyncmcp-rl-v1"
 verl_baseline_commit = "9cd40aac10c2412ddb31fcc1728a14d0501e83a4"
-verl_summary = "asyncmcp-rl verl snapshot: baseline 9cd40aa + 6-file plugin hooks (topk/support, RSC typed config, failure routing, advantage hook, deterministic dispatch/materialize, safe strict-zero actor skip)"
+verl_summary = "asyncmcp-rl verl snapshot: baseline 9cd40aa + 9-file formal plugin integration (first-class @register_policy_loss async_rsc_{tis,gspo,cispo}/async_sfc_kl/async_ppo_clip, SC startup config validation, turn_ids TQ plumbing, unified actor telemetry across all loss modes, topk/support, RSC typed config, failure routing, advantage hook, deterministic dispatch/materialize, safe strict-zero actor skip)"
 openenv_commit = "be4c71432b20570e2748c1c940ab942850a5ee60"
 openenv_summary = "be4c714 Record the sampler's top-k log-probabilities in the capture proxy (#1840)"
 
 [verl_file_hashes]
-"verl/trainer/ppo/score_centering.py" = { lines = 703, sha256 = "8aa9f2d2f405adb4de71513df76a7fe008d7d556a00c87cee88e3bc1322a65fc" }
+"verl/trainer/ppo/score_centering.py" = { lines = 734, sha256 = "78c17e315515139dd777b6560ef9390f5e6e19783d06c86f5dda9c54b4c3933d" }
 "verl/experimental/agent_loop/agent_loop.py" = { lines = 1411, sha256 = "6f46956cc9ed7752d98586539a6b70b33a454e97fa913b81ec759d30a201c1cf" }
-"verl/workers/config/rollout_correction.py" = { lines = 708, sha256 = "2e8e25b2d54174371149a959d408af612a38c2d5124f32ff8f8bb06178c4a670" }
-"verl/trainer/ppo/v1/trainer_base.py" = { lines = 2174, sha256 = "7e0dacdf0432fa6ee7c4143d5fd91909d811c3bd9045759d0c55de4772a33496" }
+"verl/workers/config/rollout_correction.py" = { lines = 773, sha256 = "2985ea1d1fae1c8cf7cd641b0527aab1d90c5223cc7dc1a72f2f8489a9ef6d57" }
+"verl/trainer/ppo/v1/trainer_base.py" = { lines = 2176, sha256 = "70e4c287c8c2ce26097f0f27c086587f8677cda28b7657f141aeac74d9575ece" }
 "verl/trainer/ppo/v1/agent_loop_tq.py" = { lines = 330, sha256 = "61df1754985c39b3c12995ace6ba473c650d382d1c70818e62d581b4477c6f16" }
 "verl/trainer/ppo/v1/streaming_dataloader.py" = { lines = 1461, sha256 = "d248f3d7c5ad70ad641d3e576f74b7b6808409b5fd7525c82e846e3628547d00" }
+"verl/workers/utils/losses.py" = { lines = 341, sha256 = "2c5fb4a0929f3c3374e10f320c01c65745d024526c25fe3270e245f25c1c86b8" }
+"verl/workers/engine_workers.py" = { lines = 998, sha256 = "d47fb33e830ba75206e7cd0af2b99e101ec6f06269d4acd20f618fd2ebe1c679" }
+"verl/trainer/utils/config.py" = { lines = 236, sha256 = "7075de7825d25a4e3b30bb6c404295ead31f836877af60c8946ff6cb9e608bef" }
 
 [packages_verl_venv]
 python = "3.12.3"

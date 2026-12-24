@@ -920,7 +920,11 @@ def _compute_taca_v3_group(
                             role = "pass_other_tool"
                 score_m = math.exp(strength * phi)
                 lo_m = w_min
-                hi_m = 1.0 if role == "pass_recovered_err" else w_high_traj
+                hi_m = (
+                    1.0
+                    if role in ("pass_recovered_err", "pass_redundant_loop")
+                    else w_high_traj
+                )
             else:
                 tag = "PROTO" if ft["has_proto"] else "STOP"
                 e = (u, tag)

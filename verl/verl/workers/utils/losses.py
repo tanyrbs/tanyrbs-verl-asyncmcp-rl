@@ -13,6 +13,9 @@
 # limitations under the License.
 
 
+import inspect
+import os
+import time
 import torch
 from tensordict import TensorDict
 
@@ -56,6 +59,9 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
 
 def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
     """Computes ppo loss from model output (log_prob, entropy, values, etc. ) and old_log_probs from data."""
+    t0 = time.perf_counter()
+    raw_data = data
+    raw_model_output = model_output
     log_prob = no_padding_2_padding(model_output["log_probs"], data)
     entropy = model_output.get("entropy", None)
     if entropy is not None:
@@ -72,6 +78,19 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         )
         if key in model_output
     }
+    sc_extras: dict[str, torch.Tensor] = {}
+    for src_key, dst_key in (
+        ("sc_d_kl_rev_in", "sc_d_kl_rev_in"),
+        ("sc_d_kl_fwd_in", "sc_d_kl_fwd_in"),
+        ("sc_log_support_mass_raw", "sc_log_support_mass"),
+        ("sc_log_support_mass", "sc_log_support_mass"),
+        ("sc_sampler_head_mass", "sc_sampler_head_mass"),
+        ("sc_train_head_mass", "sc_train_head_mass"),
+        ("sc_support_aligned", "sc_support_aligned"),
+        ("sc_support_unknown", "sc_support_unknown"),
+    ):
+        if src_key in model_output and dst_key not in sc_extras:
+            sc_extras[dst_key] = no_padding_2_padding(model_output[src_key], data)
 
     # global batch info for loss aggregation
     config.global_batch_info["dp_size"] = data["dp_size"]
@@ -100,6 +119,8 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         fields.append("rollout_is_weights")
     if "ref_log_prob" in data:
         fields.append("ref_log_prob")
+    if "turn_ids" in data:
+        fields.append("turn_ids")
     data = data.select(*fields).to_padded_tensor()
 
     response_mask = data["response_mask"].to(bool)
@@ -107,13 +128,39 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     old_log_prob = data["old_log_probs"]
     advantages = data["advantages"]
     rollout_is_weights = data.get("rollout_is_weights", None)
+    turn_ids = data.get("turn_ids", None)
+    if turn_ids is not None:
+        if turn_ids.shape != response_mask.shape:
+            raise ValueError(
+                f"ppo_loss fail-closed: turn_ids shape {tuple(turn_ids.shape)} != response_mask {tuple(response_mask.shape)}"
+            )
+        if turn_ids.dtype == torch.bool or turn_ids.is_floating_point() or turn_ids.is_complex():
+            raise ValueError(f"ppo_loss fail-closed: turn_ids must have integer dtype, got {turn_ids.dtype}")
+        turn_ids = torch.where(response_mask, turn_ids.to(torch.long), torch.full_like(turn_ids, -1, dtype=torch.long))
 
     loss_agg_mode = config.loss_agg_mode
 
     loss_mode = config.policy_loss.get("loss_mode", "vanilla")
+    if str(loss_mode).startswith("async_"):
+        from gate5b.register import register_plugin
+
+        register_plugin()
 
     policy_loss_fn = get_policy_loss_fn(loss_mode)
-    policy_loss_kwargs = {"sc_correction": sc_outputs["sc_correction"]} if sc_outputs else {}
+    fn_params = inspect.signature(policy_loss_fn).parameters
+    policy_loss_kwargs = {}
+    if sc_outputs and "sc_correction" in fn_params:
+        policy_loss_kwargs["sc_correction"] = sc_outputs["sc_correction"]
+    if "sc_extras" in fn_params:
+        if sc_extras:
+            rc_cfg = config.policy_loss.get("rollout_correction", None) or {}
+            if str(loss_mode) == "async_rsc_cispo":
+                gran = str(rc_cfg.get("cispo_granularity", "auto") or "auto").strip().lower()
+                sc_extras["sc_unit_weighted"] = (gran == "turn") or (gran == "auto" and turn_ids is not None)
+            policy_loss_kwargs["sc_extras"] = sc_extras
+    if turn_ids is not None and "turn_ids" in fn_params:
+        policy_loss_kwargs["turn_ids"] = turn_ids
+
     pg_loss, pg_metrics = policy_loss_fn(
         old_log_prob=old_log_prob,
         log_prob=log_prob,
@@ -125,12 +172,34 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         **policy_loss_kwargs,
     )
 
-    # AggregationType.MEAN for pg metrics: assumes policy_loss_fn normalizes by local_bsz/local_tokens
-    # Ex: in compute_policy_loss_vanilla, pg_metrics are pg_clipfrac, ppo_kl, pg_clipfrac_lower
-    pg_metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
-
-    metrics.update(pg_metrics)
+    raw_pg_metrics = dict(pg_metrics) if isinstance(pg_metrics, dict) else {}
+    # AggregationType.MEAN for token-mean pg metrics; partial-sum loss scalars
+    # (pg_loss / kl_loss) must use metric_aggregation to match dp_size scaling;
+    # *_max metrics use AggregationType.MAX. Skip unprefixed keys when an explicit
+    # actor/<key> is already present to avoid rename_dict("actor/") overwrite collisions.
+    sum_metric_keys = {"pg_loss", "kl_loss", "actor/gate5b_kl_loss", "actor/gate5b_pg_loss"}
+    for m_key, m_val in raw_pg_metrics.items():
+        if not m_key.startswith("actor/") and (f"actor/{m_key}" in raw_pg_metrics or m_key in ("pg_loss", "sc_train_head_mass")):
+            continue
+        if isinstance(m_val, Metric):
+            metrics[m_key] = m_val
+        elif isinstance(m_val, (int, float)) and not isinstance(m_val, bool):
+            if m_key in sum_metric_keys:
+                agg = metric_aggregation
+            elif m_key.endswith("_max"):
+                agg = AggregationType.MAX
+            else:
+                agg = AggregationType.MEAN
+            metrics[m_key] = Metric(value=m_val, aggregation=agg)
     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
+    if "pg_loss" in raw_pg_metrics and "actor/gate5b_pg_loss" not in metrics:
+        metrics["actor/gate5b_pg_loss"] = Metric(value=raw_pg_metrics["pg_loss"], aggregation=metric_aggregation)
+    if "kl_loss" in raw_pg_metrics and "actor/gate5b_kl_loss" not in metrics:
+        metrics["actor/gate5b_kl_loss"] = Metric(value=raw_pg_metrics["kl_loss"], aggregation=metric_aggregation)
+    if "d_kl_rev_in" in raw_pg_metrics and "actor/gate5b_d_kl_rev_in" not in metrics:
+        metrics["actor/gate5b_d_kl_rev_in"] = Metric(value=raw_pg_metrics["d_kl_rev_in"], aggregation=AggregationType.MEAN)
+    if "leak_barrier" in raw_pg_metrics and "actor/gate5b_leak_barrier" not in metrics:
+        metrics["actor/gate5b_leak_barrier"] = Metric(value=raw_pg_metrics["leak_barrier"], aggregation=AggregationType.MEAN)
     # Response tokens whose update-forward log-prob is not bitwise equal to old_log_probs. The count is
     # summed across microbatches; it is scaled by dp_size so the worker's DP mean yields the global count.
     old_logprobs_mismatch = ((log_prob.float() != old_log_prob.float()) & response_mask).sum()
@@ -186,6 +255,27 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         policy_loss += kl_loss * config.kl_loss_coef
         metrics["kl_loss"] = Metric(value=kl_loss, aggregation=metric_aggregation)
         metrics["kl_coef"] = config.kl_loss_coef
+
+    rc_cfg = config.policy_loss.get("rollout_correction", None) or {}
+    sc_enabled = bool(rc_cfg.get("score_centering", False))
+    legacy_bypass_sc = (str(loss_mode) == "bypass_mode" and sc_enabled)
+    if not legacy_bypass_sc and (
+        os.environ.get("GATE5B_ENABLE_PLUGIN") == "1" or str(loss_mode).startswith("async_")
+    ):
+        from gate5b.rsc_tis import emit_unified_actor_telemetry
+
+        emit_unified_actor_telemetry(
+            config=config,
+            loss_mode=str(loss_mode),
+            model_output=raw_model_output,
+            data=raw_data,
+            response_mask=response_mask,
+            log_prob=log_prob,
+            old_log_prob=old_log_prob,
+            pg_metrics=raw_pg_metrics,
+            sc_extras=sc_extras,
+            step_wall_sec=time.perf_counter() - t0,
+        )
 
     return policy_loss, metrics
 

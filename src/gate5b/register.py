@@ -1,9 +1,10 @@
 """Plugin registration for verl@9cd40aa v1 (driver + actor workers).
 
-Loaded by the 4-file patch under ``GATE5B_ENABLE_PLUGIN=1`` (NO sitecustomize):
+Loaded by the formal 9-file verl plugin integration under ``GATE5B_ENABLE_PLUGIN=1`` (NO sitecustomize):
 - ``verl/trainer/ppo/v1/trainer_base.py`` imports this module on driver/worker
   startup and calls ``v1_advantage_hook`` from ``_compute_advantage``;
-- ``verl/trainer/ppo/score_centering.py`` imports this module in actor workers.
+- ``verl/workers/engine_workers.py`` & ``verl/trainer/ppo/score_centering.py``
+  register ``gvpo_turn_drgrpo`` and the 5 first-class ``async_*`` policy losses.
 """
 
 from __future__ import annotations
@@ -225,7 +226,7 @@ def _parse_trajectory_key(key: Any) -> tuple[str, int, int] | None:
 
 
 def register_plugin(*, raise_on_error: bool = False) -> bool:
-    """Register ``gvpo_turn_drgrpo`` in verl's ADV_ESTIMATOR_REGISTRY."""
+    """Register ``gvpo_turn_drgrpo`` and AsyncMCP policy losses in verl registries."""
     global _REGISTERED, _LAST_ERROR
     try:
         from verl.trainer.ppo import core_algos
@@ -235,6 +236,9 @@ def register_plugin(*, raise_on_error: bool = False) -> bool:
             raise RuntimeError("verl core_algos.ADV_ESTIMATOR_REGISTRY missing")
         if GATE5B_ADV_NAME not in registry:
             core_algos.register_adv_est(GATE5B_ADV_NAME)(gate5b_adv_est)
+        from .losses.policy_losses import register_asyncmcp_policy_losses
+
+        register_asyncmcp_policy_losses(overwrite=False, registry=getattr(core_algos, "POLICY_LOSS_REGISTRY", None))
         _REGISTERED = True
         _LAST_ERROR = None
         return True
@@ -662,6 +666,29 @@ def v1_advantage_hook(
             )
         adv = adv * mask.float()
         advantages_abs_sum = float(adv.abs().sum().item())
+        # Populate per-token turn_ids for Turn-Level GSPO / Turn-Level CISPO policy losses.
+        # Assistant tokens receive turn_idx >= 0; observation/padding tokens receive -1.
+        if hasattr(data, "batch") and data.batch is not None:
+            try:
+                turn_ids = torch.full(mask.shape, -1, dtype=torch.int64, device=mask.device)
+                for info in row_infos:
+                    rec = info["rec"]
+                    row_idx = int(info["row"])
+                    seq_lim = int(mask.shape[-1])
+                    for sp in rec.turns:
+                        s = max(0, int(sp.start_tok))
+                        e = min(seq_lim, int(sp.end_tok))
+                        if e > s:
+                            turn_ids[row_idx, s:e] = int(sp.turn_idx)
+                    # Fallback for any valid assistant token outside declared TurnSpan bounds.
+                    row_valid = mask[row_idx]
+                    unassigned = row_valid & (turn_ids[row_idx] < 0)
+                    if bool(unassigned.any().item()):
+                        turn_ids[row_idx, unassigned] = 0
+                turn_ids = torch.where(mask, turn_ids, torch.full_like(turn_ids, -1))
+                data.batch["turn_ids"] = turn_ids
+            except Exception as exc:  # noqa: BLE001
+                _fail(f"turn_ids construction failed: {exc}")
         if tuple(adv.shape) != tuple(mask.shape) or adv.dtype != torch.float32:
             _fail(f"internal advantage shape/dtype mismatch: shape={tuple(adv.shape)} dtype={adv.dtype}")
         if adv.device != mask.device:

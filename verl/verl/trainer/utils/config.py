@@ -63,8 +63,19 @@ def _validate_score_centering_config(config: DictConfig) -> None:
     # both sides are plain mappings here, so run the dataclass checks on each
     RolloutCorrectionConfig(**algorithm_rc)
     RolloutCorrectionConfig(**actor_rc)
-    if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "bypass_mode":
-        raise ValueError("score centering requires actor_rollout_ref.actor.policy_loss.loss_mode=bypass_mode.")
+    allowed_sc_loss_modes = (
+        "bypass_mode",
+        "async_rsc_tis",
+        "async_rsc_gspo",
+        "async_rsc_cispo",
+        "async_sfc_kl",
+        "async_ppo_clip",
+    )
+    if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") not in allowed_sc_loss_modes:
+        raise ValueError(
+            "score centering requires actor_rollout_ref.actor.policy_loss.loss_mode in "
+            f"{allowed_sc_loss_modes}."
+        )
     for key in ("bypass_mode", "loss_type", "rollout_is", "rollout_is_threshold"):
         if actor_rc.get(key) != algorithm_rc.get(key):
             raise ValueError(

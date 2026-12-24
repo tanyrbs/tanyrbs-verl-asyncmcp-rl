@@ -1,9 +1,11 @@
 # Agent rules (AsyncMCP-RL-v2)
 
 - Read `HANDOFF.md`, `PROTOCOL.md`, `DECISIONS.md`, and `DESIGN_v2.md` first.
-- Keep only the core ideas and verl mainline + engineering implementation.
-  Do not add gates, Stage A/B, test archives, static YAML contracts, env-var
-  hyperparameter chains, parallel loss implementations, or synthetic data.
+- Keep only the core ideas and clean first-class `verl` plugin architecture
+  (`@register_policy_loss` + `@register_adv_est` + SHA256-locked `verl/` files
+  in `environment.lock`). Do not add static gates, Stage A/B frameworks,
+  permanent `tests/` archives, static YAML contracts, env-var hyperparameter
+  chains, ad-hoc unvalidated loss forks, or synthetic data.
 - Hyperparameters are config/CLI overrides recorded in
   `runs/<run_id>/manifest.json`.
 - Experiment routing (step budgets, arm ordering, hardware/memory settings, and

@@ -1,0 +1,41 @@
+# Arm 2d (first-class registered ablation): Support-Aligned Turn-Level CISPO + TACA v3.
+# Registered via @register_policy_loss("async_rsc_cispo") in verl POLICY_LOSS_REGISTRY.
+# - Detached clipped turn-level support-renormalized geometric-mean IS ratio
+#   (cispo_granularity=turn, turn_ratio_mode=loo) so every turn retains smooth log_prob
+#   gradients with exact zero-drift Score Centering c_t^(1).
+# - Closed-form support reverse KL + leak barrier (beta=0.01, lambda_leak=0.5).
+# - Clean unconfounded TACA v3 (2.5 / 0.70, all legacy TACA-v1/v2 switches explicitly zeroed).
+gate5b:
+  init_model_path: runs/arm0_sft_s2/model/merged
+  loss_mode: rsc_cispo
+  beta: 0.01
+  lambda_leak: 0.5
+  turn_ratio_mode: loo
+  cispo_granularity: turn
+  advantage_mode: gvpo_taca
+  c_hard: 0.0
+  b_exec_enabled: false
+  b_max: 0.0
+  match_protect_alpha: 0.0
+  match_protect_redistrib_cap: 0.0
+  boundary_adv_weight: 1.0
+  taca_v3_strength: 2.5
+  taca_v3_text_weight: 0.70
+  zv_fault_budget_ratio: 0.0
+
+actor_rollout_ref:
+  actor:
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    policy_loss:
+      loss_mode: async_rsc_cispo
+      rollout_correction:
+        bypass_mode: true
+        loss_type: reinforce
+        rollout_is: null
+        rollout_is_threshold: null
+        rollout_is_batch_normalize: false
+        rollout_rs: null
+        score_centering: true
+        turn_ratio_mode: loo
+        cispo_granularity: turn

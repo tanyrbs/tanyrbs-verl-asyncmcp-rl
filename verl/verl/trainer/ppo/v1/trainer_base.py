@@ -1931,6 +1931,8 @@ class PPOTrainer(ABC):
         ).contiguous()
         output["version_span"] = response_to_nested(version_span_padded, response_mask)
         output["traj_staleness"] = response_to_nested(traj_staleness_padded, response_mask)
+        if "turn_ids" in data.batch:
+            output["turn_ids"] = response_to_nested(data.batch["turn_ids"], response_mask)
         output = TensorDict(output, batch_size=len(batch))
 
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
