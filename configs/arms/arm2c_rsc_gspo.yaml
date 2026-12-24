@@ -5,12 +5,14 @@
 # - Leave-one-out ratio (turn_ratio_mode=loo) + exact active-masked unit Score Centering
 #   c_t^(1) achieves zero expected TIM drift with zero extra logits forward and strictly
 #   zero gradient on clipped/clamped turns (prevents anti-clip positive-feedback divergence).
-# - Closed-form support reverse KL + leak barrier (beta=0.01, lambda_leak=0.5).
-# - Clean unconfounded TACA v3 (2.5 / 0.70, all legacy TACA-v1/v2 switches explicitly zeroed).
+# - Closed-form support reverse KL + leak barrier (beta=0.003, lambda_leak=0.5,
+#   aligned with arm2c_opt_only for high-staleness separate_async).
+# - Clean unconfounded TACA v3 (2.5 / 0.70) + surgical M5 concurrent-suffix budget
+#   (zv_fault_budget_ratio=0.08, zv_fault_c_zv=0.20; all legacy v1/v2 switches zeroed).
 gate5b:
   init_model_path: runs/arm0_sft_s2/model/merged
   loss_mode: rsc_gspo
-  beta: 0.01
+  beta: 0.003
   lambda_leak: 0.5
   turn_ratio_mode: loo
   advantage_mode: gvpo_taca
@@ -22,7 +24,8 @@ gate5b:
   boundary_adv_weight: 1.0
   taca_v3_strength: 2.5
   taca_v3_text_weight: 0.70
-  zv_fault_budget_ratio: 0.0
+  zv_fault_budget_ratio: 0.08
+  zv_fault_c_zv: 0.20
 
 actor_rollout_ref:
   actor:

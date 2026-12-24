@@ -479,6 +479,7 @@ def prepare_assets(
                         "        seen.add(key); seen_pids[pid] = bm\n"
                         "        (b_rows if bm != 'normal' else n_rows).append(row)\n"
                         "ordered = b_rows + n_rows\n"
+                        "import random as _random; _random.Random(2026).shuffle(ordered)\n"
                         f"out_p = Path({str(comb_j)!r})\n"
                         "out_p.write_text('\\n'.join(json.dumps(r, ensure_ascii=False, sort_keys=True) for r in ordered) + '\\n', encoding='utf-8')\n"
                         "d = datasets.load_dataset('json', data_files=str(out_p))['train']\n"
@@ -536,7 +537,7 @@ def prepare_assets(
     gpu=["L4", "A10G"],
     cpu=12,
     memory=65536,
-    timeout=7200,
+    timeout=10800,
     secrets=[modal.Secret.from_name(WANDB_SECRET_NAME)],
     volumes={VOL_MOUNT: vol},
 )
@@ -1028,9 +1029,9 @@ def eval_awm_unseen(
 
 @app.function(
     image=bfcl_image,
-    gpu="A100-40GB",
+    gpu="A10G",
     cpu=12,
-    memory=65536,
+    memory=49152,
     timeout=5400,
     volumes={VOL_MOUNT: vol},
 )
@@ -1039,7 +1040,7 @@ def eval_bfcl_v4(
     model_or_ckpt: str,
     eval_name: str,
     base_model_dir: str = f"{VOL_MOUNT}/drive_assets/runs/arm0_sft_s2/model/merged",
-    num_threads: int = 16,
+    num_threads: int = 8,
     run_idx: int = 1,
     categories: str = "",
 ) -> dict[str, Any]:
@@ -1081,6 +1082,8 @@ def eval_bfcl_v4(
         "bfloat16",
         "--max-model-len",
         str(max_model_len),
+        "--max-num-seqs",
+        "32",
         "--gpu-memory-utilization",
         "0.88",
         "--trust-remote-code",
@@ -1209,13 +1212,13 @@ def main(
     memory_gb: int = 0,
     seed: int = 2026,
     trainer_mode: str = "",
-    save_freq: int = 10,
+    save_freq: int = 0,
     chat_template_mode: str = "default",
     train_files: str = f"{VOL_MOUNT}/datasets/verl_train/gate5b_prompts.jsonl",
     awm_data_dir: str = "",
     extra_override: str = "",
     use_wandb: bool = True,
-    timeout_sec: int = 3600,
+    timeout_sec: int = 0,
     model_dir: str = f"{VOL_MOUNT}/models/Qwen3-1.7B",
     base_model_dir: str = f"{VOL_MOUNT}/drive_assets/runs/arm0_sft_s2/model/merged",
     eval_name: str = "base_1p7b",
@@ -1239,10 +1242,12 @@ def main(
         is_multi_gpu = ":" in eff_gpu
         eff_cpu = int(cpu) if int(cpu) > 0 else (16 if is_multi_gpu else None)
         eff_mem_mb = int(memory_gb) * 1024 if int(memory_gb) > 0 else (98304 if is_multi_gpu else None)
+        eff_timeout = int(timeout_sec) if int(timeout_sec) > 0 else (9000 if is_multi_gpu else 7200)
+        eff_save_freq = int(save_freq) if int(save_freq) > 0 else max(1, (int(steps) + 2) // 2)
         fn = _apply_options(
             train_arm,
             gpu=eff_gpu,
-            timeout_sec=int(timeout_sec),
+            timeout_sec=eff_timeout,
             cpu=eff_cpu,
             memory_mb=eff_mem_mb,
         )
@@ -1256,11 +1261,11 @@ def main(
             train_files=train_files,
             seed=int(seed),
             trainer_mode=trainer_mode,
-            save_freq=int(save_freq),
+            save_freq=eff_save_freq,
             chat_template_mode=chat_template_mode,
             use_wandb=bool(use_wandb),
             extra_overrides=extras,
-            train_timeout_sec=float(max(300, int(timeout_sec) - 300)),
+            train_timeout_sec=float(max(300, eff_timeout - 300)),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if res.get("returncode", 1) != 0:
@@ -1268,7 +1273,8 @@ def main(
         return
 
     if action == "eval":
-        fn = _apply_options(eval_awm_unseen, gpu=gpu, timeout_sec=int(timeout_sec))
+        eff_timeout = int(timeout_sec) if int(timeout_sec) > 0 else 3600
+        fn = _apply_options(eval_awm_unseen, gpu=gpu, timeout_sec=eff_timeout)
         res = fn.remote(
             model_or_ckpt=model_dir,
             eval_name=eval_name,
@@ -1286,13 +1292,15 @@ def main(
         return
 
     if action == "eval_bfcl":
-        eff_gpu = gpu if (gpu and gpu.lower() != "auto") else "A100-40GB"
-        fn = _apply_options(eval_bfcl_v4, gpu=eff_gpu, timeout_sec=int(timeout_sec))
+        eff_gpu = gpu if (gpu and gpu.lower() != "auto") else "A10G"
+        eff_timeout = int(timeout_sec) if int(timeout_sec) > 0 else 5400
+        eff_threads = int(concurrency) if int(concurrency) != 24 else 8
+        fn = _apply_options(eval_bfcl_v4, gpu=eff_gpu, timeout_sec=eff_timeout)
         res = fn.remote(
             model_or_ckpt=model_dir,
             eval_name=eval_name,
             base_model_dir=base_model_dir,
-            num_threads=int(concurrency),
+            num_threads=eff_threads,
             run_idx=int(bfcl_run_idx),
             categories=bfcl_categories,
         )

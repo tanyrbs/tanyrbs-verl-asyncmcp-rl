@@ -738,12 +738,11 @@ def compose_verl_config(
                 raw_sync = sep_cfg.get("parameter_sync_step", 1)
                 if isinstance(raw_sync, int) and not isinstance(raw_sync, bool) and raw_sync > 0:
                     sync_mult = raw_sync
-            if "trainer.total_training_steps" in overrides_dict or sync_mult > 1:
-                arr_cfg = resolved.get("actor_rollout_ref")
-                if isinstance(arr_cfg, dict) and isinstance(arr_cfg.get("actor"), dict):
-                    optim_cfg = arr_cfg["actor"].get("optim")
-                    if isinstance(optim_cfg, dict):
-                        optim_cfg["total_training_steps"] = int(t_steps) * int(sync_mult)
+            arr_cfg = resolved.get("actor_rollout_ref")
+            if isinstance(arr_cfg, dict) and isinstance(arr_cfg.get("actor"), dict):
+                optim_cfg = arr_cfg["actor"].get("optim")
+                if isinstance(optim_cfg, dict):
+                    optim_cfg["total_training_steps"] = int(t_steps) * int(sync_mult)
     _validate_advantage_config(resolved)
     from . import rsc_tis
 

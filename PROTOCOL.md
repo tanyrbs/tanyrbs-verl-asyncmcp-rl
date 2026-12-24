@@ -15,7 +15,7 @@
 - **起点与 LoRA**：4B 统一起点 `S* = runs/arm0_sft_s2/model/merged`（All-Linear LoRA `r=32/alpha=32, merge=true`）；1.7B 从 `Qwen/Qwen3-1.7B` 起步。
 - **长程三分离预算（`DEC-018`）**：`max_turns=20`（上限）、单轮 `512`、`max_prompt_length=8192`、共享轨迹容器 `16384`（`assistant + tool obs`）、总窗口 `24576`、`max_tool_response_length=1200` 字符、`loss_scale_factor=512`；下游 `BFCL v4`（`>=32K`）与 $\tau^2$-bench 沿用官方预算。
 - **确定性双轨奖励**：Track A 官方 verifier `+1/-1`；Track B 合规拒答 `+0.5` 否则 `-1.0`；infra/verifier 错误路由 `failure_keys`，零正向过程奖励。
-- **5 臂主表口径**：`arm_grpo`（Vanilla GRPO：`vanilla` 对称 `[0.2, 0.2]`, `grpo_std`, `seq-mean-token-mean`, 无 KL）→ `arm_no_rsc`（Vanilla DAPO：`[0.2, 0.28]`, `group_centered`, `L_norm=512`）→ `arm_gspo`（Native Seq-GSPO：`[0.2, 0.28]`, `group_centered`）→ `arm2c_opt_only`（Turn-GSPO + LOO SC + `beta=0.003`, `group_centered`）→ `arm2c_rsc_gspo`（+ TACA v3 `2.5/0.70` + 手术刀 M5 `0.08/0.20`）。
+- **5 臂主表口径（均零 override 开箱即用）**：`arm_grpo`（Vanilla GRPO：`vanilla` 对称 `[0.2, 0.2]`, `grpo_std`, `seq-mean-token-mean`, 无 KL）→ `arm_dapo`（Vanilla DAPO：`[0.2, 0.28]`, `group_centered`, `L_norm=512`）→ `arm_gspo`（Native Seq-GSPO：`[0.2, 0.28]`, `group_centered`）→ `arm2c_opt_only`（Turn-GSPO + LOO SC + `beta=0.003`, `group_centered`）→ `arm2c_rsc_gspo`（+ TACA v3 `2.5/0.70` + 手术刀 M5 `0.08/0.20`, `beta=0.003`）。
 
 ## 评测口径
 - **AWM-Unseen-250**：task-weighted `Avg@4 = sum(r_task)/sum(rows)`（eval 二值 `0/1`），80-env paired cluster ratio bootstrap（`B=10,000`）；报告 `pass^4`、训练前锁定切片 `S*-Valid (n=832/828)` / `S*-Proto (n=166)`、`protocol_error_rate`、均轮/均输出 token 与 `S*` 分群转化。

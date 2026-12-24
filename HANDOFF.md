@@ -24,7 +24,11 @@
 
 ## 2. 下一入口（唯一 `$30` 零废片作战表 — `tanhaotao758`）
 
-1. **初始化（`~$0.5`）**：在 `tanhaotao758` 建 `wandb-secret`，从 Google Drive 同步 `S*` 权重、`S*` 已有 `AWM-Unseen-250` 配对基线（`19.90%`，不重跑省 `$2.8`）与源池，运行 `--action prepare` 构建带 SHA256 校验的 `pool_combined`。
-2. **Arm 1 探路兼主表（`~$5.2 + $0.8`）**：直接用 `2×A100-40GB separate_async` 启动 **`Ours-Full`（`arm2c_rsc_gspo`，25 步 = `50` 更新，`save_freq=12`，`lr=2e-5, beta=0.003, zv=0.08/0.20`）**——前 4 步实时盯日志完成多卡工程验收（`vllm_nccl`、零 OOM、`stale_mean ~ 2–4`、`local_trigger_step` 遥测），健康则不断电跑满 25 步，立刻花 `$0.8` 跑 `1×A10G` 完整 `AWM-Unseen-250`（达标 `>=24.5%` & 零长度膨胀再放行后续臂）。
-3. **必留对照 3 臂 + 评测 + BFCL v4（`~$20.0`）**：依次跑完 **`Native Seq-GSPO` (`arm_gspo`)**、**`Vanilla DAPO` (`arm_no_rsc`)**、**`Ours-Opt-Only` (`arm2c_opt_only`)** 各 25 步 + 3 次 `1×A10G` 完整评测 + 最优 ckpt `--action eval_bfcl`（`BFCL v4 Path B` 20 类，对照已有 Base `66.55%`），总计 `~$26.5`（留 `$3.5` 缓冲）。
-4. **视余额加跑**：若前 4 臂实付低于估算且余额 `>= $6.0`，补跑 **`Vanilla GRPO` (`arm_grpo`)** 25 步 + 评测凑齐 5 臂；否则延后至后续算力。
+1. **先同步资产再 `prepare`（`~$0.4`）**：在 `tanhaotao758` 建 `wandb-secret`，先从 Google Drive 同步 `runs/arm0_sft_s2/model/merged`、`pool_frontier_1200.jsonl`、`pool_mixed_292.jsonl` 与已有 `S*` 配对评测目录 `p3r2_wave1a_eval_sstar_clean_s2026`（`19.90%`，绝不重跑）至 `/vol/drive_assets/`，**再**跑 `modal run scripts/modal_train.py --action prepare` 固化 `base_image` 并构建确定性洗牌+SHA256 校验的 `pool_combined`。
+2. **4 臂开箱即跑（全部零 `--extra-override`、`--save-freq 13`、`--timeout-sec 9000` 自动默认）**：
+   - **Arm 1：`Ours-Full` (`arm2c_rsc_gspo`)**（默认 `beta=0.003, zv=0.08/0.20`）——前 3 步实时盯盘兼职多卡冒烟（确认 `vllm_nccl`、零 OOM、`stale_mean >= 1.5`、`infra_5xx == 0`），并执行 **Step-3 秒表熔断**：稳态 `step_sec <= 170s` 则直冲 **25 步**（50 更新），若 `> 185s` 当场止损改全表统一 **20 步**（40 更新，省 `$5.2` 保全表）。跑完立刻 `$0.8` 评 `AWM-Unseen-250`（放行门槛：`Avg@4 >= 22.8%`、`proto_err <= 12.0%`、`S* 4/4 >= 34/38`、`out_tok <= 460`）。
+   - **Arm 2：`Native Seq-GSPO` (`arm_gspo`)**
+   - **Arm 3：`Ours-Opt-Only` (`arm2c_opt_only`)**（提前至第 3 臂：前 3 臂完结即 100% 焊死“优化层 vs 信用层”因果归因链！）
+   - **Arm 4：`Vanilla DAPO` (`arm_dapo`)**（独立开箱即用配置，零 CLI override 混杂风险）
+3. **评测与防退化（`~$4.2`）**：4 臂 `1×A10G` 完整 `AWM-Unseen-250`（挂 `--paired-baseline-dir` 配对 Bootstrap）+ 最优 ckpt `--action eval_bfcl`（默认 **`A10G`** 跑 32K `BFCL v4 Path B` 20 类省 `~$0.7`，对照已有 Base `66.55%`）。
+4. **视余额补第 5 臂**：若前 4 臂+全评后余额 `>= $6.0`，顺手补跑 **`Vanilla GRPO` (`arm_grpo`)** 凑齐 5 臂。

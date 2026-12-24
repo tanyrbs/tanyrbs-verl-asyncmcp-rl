@@ -15,6 +15,7 @@ trainer:
   nnodes: 1
   n_gpus_per_node: 1
   total_training_steps: 25
+  save_freq: 13
   experiment_name: gate5b_modal_2xa100_sep
   default_local_dir: runs/gate5b_modal_2xa100_sep/checkpoints
   v1:

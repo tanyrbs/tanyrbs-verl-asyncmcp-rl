@@ -9,10 +9,10 @@
 | Arm | 配置文件 | `policy_loss` / `SC` | 优势模式（effective） | 核心机制 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Vanilla GRPO** | `configs/arms/arm_grpo.yaml` | `vanilla` / `false` | `grpo_std`（除组 std，零方差严格 `0.0`） | 对称 `clip [0.2, 0.2]`, `seq-mean-token-mean`, 无 KL |
-| **Vanilla DAPO** | `configs/arms/arm_no_rsc.yaml` | `bypass_mode` (`no_rsc`) / `false` | `group_centered`（全旧开关归零） | 非对称 `clip [0.2, 0.28]`, `loss_scale_factor=512`, `rollout_is=null` |
+| **Vanilla DAPO** | `configs/arms/arm_dapo.yaml`（及 `arm_no_rsc.yaml`） | `bypass_mode` (`no_rsc`) / `false` | `group_centered`（全旧开关归零） | 非对称 `clip [0.2, 0.28]`, `loss_scale_factor=512`, `rollout_is=null`（开箱即用零 override） |
 | **Native Seq-GSPO** | `configs/arms/arm_gspo.yaml` | `gspo` / `false` | `group_centered`（全旧开关归零） | 全序列几何平均比率 `clip [0.2, 0.28]`（2-policy 对齐） |
 | **Ours-Opt-Only** | `configs/arms/arm2c_opt_only.yaml` | `async_rsc_gspo` / `true` | `group_centered`（零 TACA v3 / M5） | Turn-GSPO + LOO 零漂移 SC + 支持集逆 KL (`beta=0.003`) |
-| **Ours-Full** | `configs/arms/arm2c_rsc_gspo.yaml` | `async_rsc_gspo` / `true` | `gvpo_taca` + TACA v3 (`2.5/0.70`) + 可选 M5 | 旗舰臂：优化层 + 因果写历史轮级信用分配 + 手术刀 M5 |
+| **Ours-Full** | `configs/arms/arm2c_rsc_gspo.yaml` | `async_rsc_gspo` / `true` | `gvpo_taca` + TACA v3 (`2.5/0.70`) + 手术刀 M5 (`0.08/0.20`) | 旗舰臂（`beta=0.003` 与 `arm2c_opt_only` 对齐，开箱即用零 override） |
 | **Ours-CISPO** | `configs/arms/arm2d_rsc_cispo.yaml` | `async_rsc_cispo` / `true` | `gvpo_taca` + TACA v3 (`2.5/0.70`) | 轮级 Detached 裁剪比率（无死区梯度保留消融） |
 | **Token RSC+TIS / SFC+KL / DAPO+SC** | `arm2b_rsc` / `arm2a_sfc` / `arm1_dapo` | `bypass_mode` / `true` | 按实验显式声明 | Token 级 TIS / 支持集前向 KL / Clip-Higher+SC 对照 |
 
@@ -50,4 +50,4 @@
 ## 4. 全臂统一遥测与 Modal 执行器
 
 - **统一遥测**：全臂均向 `actor_metrics.jsonl` 写入 `dp_size`、`global_step`、`local_trigger_step`、`resp_tokens`、损失/KL 标量与 `by_version_span` / `by_staleness` 分桶；`scripts/summarize_run.py` 按 `(global_step, local_trigger_step)` 分组求和除 `dp_size`（防多卡与 `parameter_sync_step>1` 虚报），分桶按原始和做 Kish ESS 池化。
-- **Modal 执行器（`scripts/modal_train.py`）**：`prepare` 自动构建去重零 unseen 重叠的 `pool_combined`；`train` 支持单卡与 `2×A100-40GB`（`trainer_mode` 默认尊重硬件 overlay，多卡自动扩容 CPU/RAM）；`eval` 跑 `AWM-Unseen-250`；`eval_bfcl` 基于叠加在缓存 `base_image` 之上的独立 `bfcl_image` 跑 32K `BFCL v4 Path B`。
+- **Modal 执行器（`scripts/modal_train.py`）**：`prepare` 自动构建去重、确定性洗牌且零 unseen 重叠的 `pool_combined`（绑源池 SHA256）；`train` 支持单卡与 `2×A100-40GB`（`sep` 硬件默认 `A100-40GB:2`、`timeout=9000s`、防呆 `save_freq=13` 保留半程与末步 ckpt、自动传 `--max-gpus`）；`eval` 跑 `AWM-Unseen-250`；`eval_bfcl` 基于叠加在缓存 `base_image` 之上的独立 `bfcl_image` 默认在 `A10G`（`--max-num-seqs 32`）跑 32K `BFCL v4 Path B`。

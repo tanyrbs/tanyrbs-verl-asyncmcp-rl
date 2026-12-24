@@ -108,10 +108,11 @@
    - **P0 排雷 ②**：`_update_actor` 透传 `local_trigger_step` 至 `actor_metrics.jsonl`，`summarize_run.py` 按 `(global_step, local_trigger_step)` 分组求和消除 `parameter_sync_step=2` 下的 `2×` 遥测虚报。
    - **P0/P1 红队二次闭环**：`eval_bfcl_v4` 修复 `--run-root` 参数与多别名 `--served-model-name`；`modal_train.py` 自动传 `--max-gpus` 与双卡默认 `A100-40GB:2`；`topology_contracts.py` 预检 `train_batch_size == parameter_sync_step * ppo_mini_batch_size`。
 4. **唯一 `$30` 预算切分与 4+1 臂主表（零废片串行探路 — `tanhaotao758`）**
-   - 取消单独单卡 V1（省 `$3.3`），直接复用 Drive 已有 `S*` (`19.90%`) 与 Base `BFCL v4` (`66.55%`) 基线（省 `$2.8`）；
-   - **必留 4 臂 × `25` global_steps（= `400` prompts、`50` 次更新，1:1 对标 Wave 1B 样本量）+ 4 次 `1×A10G` 评测 + 最优 ckpt `BFCL v4 Path B`（合计 `~$26.5`，留 `$3.5` 缓冲）**：
-     1. **`arm2c_rsc_gspo` (Ours-Full，第 1 臂先跑)**：前 4 步兼职多卡冒烟，跑满 25 步立刻评测验过关再放行后续臂；
+   - 取消单独单卡 V1（省 `$3.3`），直接复用 Drive 已有 `S*` (`19.90%`) 与 Base `BFCL v4` (`66.55%`) 基线（省 `$2.8`），`eval_bfcl` 默认 `A10G`（`--max-num-seqs 32`，再省 `~$0.7`）；
+   - **全部 5 臂配置已零 `--extra-override` 开箱即用**（`arm2c_rsc_gspo.yaml` 默认 `beta=0.003, zv=0.08/0.20`；新增独立 `arm_dapo.yaml`），`modal_train.py` 默认 `timeout=9000s` + `save_freq=13` 保留 `step 13` 与 `step 25`；
+   - **必留 4 臂顺序（前 3 臂即焊死两条主线因果归因链）× `25` global_steps（Step-3 秒表熔断：稳态 `step_sec > 185s` 则全表统锁 `20` 步保预算）+ 4 次 `1×A10G` 评测 + 最优 ckpt `BFCL v4 Path B`**：
+     1. **`arm2c_rsc_gspo` (Ours-Full，第 1 臂先跑)**：前 3 步兼职多卡冒烟与秒表定标，跑满立刻评测（放行门槛：`Avg@4 >= 22.8%`、`proto_err <= 12.0%`、`S* 4/4 >= 34/38`、`out_tok <= 460`）；
      2. **`arm_gspo` (Native Seq-GSPO)**：原生序列级 GSPO, `clip=[0.2, 0.28]`, `group_centered`, 无 SC/KL；
-     3. **`arm_no_rsc` (Vanilla DAPO)**：`clip=[0.2, 0.28]`, `group_centered`, `loss_scale_factor=512`, 无 SC/KL；
-     4. **`arm2c_opt_only` (Ours-Opt-Only)**：`async_rsc_gspo` (Turn-GSPO + LOO SC + `beta=0.003`), `group_centered`（零 TACA v3/M5，100% 解耦优化层 vs 信用层贡献）。
-   - **视余额补跑第 5 臂（`~$6.0`）**：若前 4 臂实付低于估算且余额 `>= $6.0`，补跑 **`arm_grpo` (Vanilla GRPO)**（`policy_loss=vanilla`, 对称 `clip=[0.2, 0.2]`, `grpo_std`, `seq-mean-token-mean`, 无 KL）。
+     3. **`arm2c_opt_only` (Ours-Opt-Only，提前至第 3 臂)**：`async_rsc_gspo` (Turn-GSPO + LOO SC + `beta=0.003`), `group_centered`（零 TACA v3/M5，与 Arm 2/1 完整解耦优化层 vs 信用层贡献）；
+     4. **`arm_dapo` (Vanilla DAPO)**：`clip=[0.2, 0.28]`, `group_centered`, `loss_scale_factor=512`, 无 SC/KL；
+   - **视余额补跑第 5 臂（`~$6.0`）**：若前 4 臂+全评后余额 `>= $6.0`，补跑 **`arm_grpo` (Vanilla GRPO)**（`policy_loss=vanilla`, 对称 `clip=[0.2, 0.2]`, `grpo_std`, `seq-mean-token-mean`, 无 KL）。
