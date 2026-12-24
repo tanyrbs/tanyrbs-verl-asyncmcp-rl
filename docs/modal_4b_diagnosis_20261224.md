@@ -81,8 +81,8 @@
 1. **【核心瓶颈 1】`16.4%` 协议错误墙纹丝不动——其中 >90% 是 `too_many_tool_calls > 1`！**
    - 拆解 `protocol_errors` 明细：`S*` 共 `166` 条协议错误轨迹，其中 **`150+` 条（>90%）都是单轮并发输出 2–5 个工具调用**（`too_many_tool_calls: tool_calls_seen=2..5 > max_parallel_calls=1`），3 个 RL 臂训完 40 步后这一数字依然是 `163 / 165 / 164`（几乎零修复！）。
    - **原因**：本轮为了完全去除旧 TACA-v1/v2 混杂，将 `c_hard=0.0` 且将 TACA v3 自带的正交零方差故障预算 **`zv_fault_budget_ratio` 也设为 `0.0`**。加上训练集 `pool_mixed_292` 本身全是 `S*` 已经能正常单调的 mixed 题，导致模型在训练期几乎收不到针对 `0/8` 协议违规组的任何负反馈。相比之下，Wave 1B 的 `protocol_error` 从 `16.6%` 降到 `5.2%–9.9%`，仅这一项就贡献了 `+3~4pp` 的 headline 差距。
-2. **【核心瓶颈 2】样本预算缩小 2.5× + `pool_mixed_292` 池子过窄导致 step 20 后过拟合饱和**
-   - 本轮为 `40 steps × batch=8 = 320` 次 prompt 抽取（`2,560` 轨迹）且仅用 `292` 题池（每题均值重抽 >1.1 次），而 Wave 1B 是 `50 steps × batch=16 = 800` 次（`6,400` 轨迹）在 `pool_frontier_1200` 上训练。
+2. **【核心瓶颈 2】`pool_mixed_292` 池子过窄（+ 样本预算略小 `1.25×`）导致 step 20 后过拟合饱和**
+   - 本轮为 `40 steps × batch=8 = 320` 次 prompt 抽取（`2,560` 轨迹）且仅用 `292` 题窄池（每题均值重抽 >1.1 次）；而经核查原始实盘账本（`docs/archive/HANDOFF_full_20261221.md`），Wave 1B 实际为 `50 steps × batch=8 = 400` 次抽取（`3,200` 轨迹）在 `pool_frontier_1200` 上训练——样本量仅差 `1.25×`，但无 `c_hard` 的纯 `group_centered` 基线 `Arm-S0` 仅靠 `pool_frontier_1200` 就把 `protocol_error` 压到了 `9.9%` 并拿到 `Avg@4=24.40%`、`S*-Valid +2.30pp (p=0.0066)`。
    - 证据：`arm2c` 在 step 20 已达 `21.20%`（`S* 4/4` 保持 `94.7%`），但 step 20→40 仅 `+0.20pp`，且 `S* 4/4` 保持率从 `94.7%` 轻微掉回 `92.1%`（`-2` 轨）——典型的窄池后期轻微过拟合。
 3. **【核心瓶颈 3】温和 off-policy 区间尚未拉开 Turn-GSPO 与 Seq-GSPO 的代差**
    - 在 `lr=1e-5` + `watermark=1.5` 下，三臂真实 `ppo_kl ≈ 0.0021`，`stale_mean ≈ 1.2`，原生 `arm_gspo` 甚至整场 **`pg_clipfrac = 0.0`**——序列级 GSPO 根本还没遇到高 staleness 下的长轨迹整序列方差/裁剪崩溃！
@@ -92,20 +92,26 @@
 
 ---
 
-## 5. 新窗口讨论议题与 2 号账号 `$30`（`2×A100-40GB separate_async`）主表方案草案
+## 5. 最终定稿：Round 8 改进与 `2×A100-40GB separate_async` 五臂主表方案（Carbon High 红队排雷后）
 
-在动用 **2 号 Modal 账号未使用的 `$30` 预算** 之前，建议在新窗口重点对齐以下 5 个高杠杆决策：
+经 Carbon High 独立红队审查与源码核验（全部排雷细节见 [TUNING_AND_PITFALLS.md](../TUNING_AND_PITFALLS.md) 第九节），已敲定并落盘如下最终方案：
 
-1. **解锁 M5 正交零方差故障预算 `zv_fault_budget_ratio`（代码已内置于 `taca_v3.py`！）**
-   - `taca_v3.py` 已实现受控上限 `[0.0, 0.05]` 的两阶段步级正交故障预算（仅惩罚 all-fail 零方差组中的 `protocol_error / tool_not_found / is_dup_noop`，且总 L1 质量 ≤ `ratio × step_normal_mixed_abs`，严格零长度膨胀风险）。
-   - **提议**：设 `zv_fault_budget_ratio=0.05`（或讨论是否把上限适度放宽至 `0.10–0.15` 并保留 `pool_frontier_1200` 中的协议错误题），专门击穿 `16.4%` 的 `too_many_tool_calls > 1` 墙（预期直接释放 `+3~4pp` 真实收益）。
-2. **训练池升级：从窄池 `pool_mixed_292` → 混合全量前沿池（`pool_frontier_1200` + `pool_mixed_292` 去重合并）**
-   - 既有充足 mixed 题供 TACA v3 发挥 `+10pp` 转化优势，又有足够多样性与 `0/8` 协议违规前沿题防止 step 20 后过拟合，支撑 60–80 步持续上升。
-3. **优化器与 KL 锚定校准：`lr` 与 `beta`**
-   - 讨论把 `lr` 从 `1e-5` 调至 `2e-5`（或 `1.5e-5`）、`beta` 从 `0.01` 降至 `0.002–0.005`（或在 `arm_gspo` / `arm2c` 间对齐 KL 口径以消除超参不对称），同时观察 `turn_ratio` 与 `ppo_kl` 是否真正进入 Turn-GSPO 显现机制代差的区间。
-4. **验证软信任域 / 算法增强是否值得引入（vs 保持简洁一等公民）**
-   - 评估是否在 `async_rsc_gspo` 中引入 `SAPO` 风格温度门控软衰减或 `arm2d_rsc_cispo`（已注册）在高 staleness 下与 Turn-GSPO 对比；**先用 1 号账号剩余 ~$10 跑 15–20 步快速验证组合（如 `zv_fault_budget_ratio` + `lr/beta` + 混合池），确认有效再把 2 号账号 `$30` 全部砸在主表！**
-5. **2 号账号 `$30` 的 `2×A100-40GB separate_async` 最终简历主表设计**
-   - 成本估算：`2×A100-40GB` ≈ `$4.20/hr`，`$30` 可跑 **~7.1 GPU-pair 小时**（或训练 ~5.8h + A10G 评测 ~1.3h）。
-   - 真正把 GPU 0 分配给 `vLLM Async Rollout`、GPU 1 分配给 `FSDP2 Actor Learner`（`separate_async` 物理隔离，彻底摆脱单卡模拟质疑），天然拉大真实跨步 staleness（`stale_mean ~ 2–4`），让 Turn-Level Support-Aligned GSPO + LOO SC vs Seq-GSPO vs Vanilla DAPO 在真实多卡异步场景下打出有统计显著性的决定性胜负！
-   - 额外补跑最优 checkpoint 的 **BFCL v4 Path B** 评测（确认不掉通用工具调用能力，直接对标简历硬指标）。
+1. **手术刀级 M5 零方差故障预算 + 合并前沿池（`pool_combined`）**
+   - 放宽配置上限：`zv_fault_budget_ratio ∈ [0.0, 0.20]`，暴露可配置 `zv_fault_c_zv ∈ [0.0, 0.50]`（默认 `0.15` 保持向后兼容）。
+   - **首个 `</tool_call>` 越界后缀精准掩码**：在 `awm_agent_loop.py` 触发 `too_many_tool_calls > max_parallel_calls` 时定位首个 `</tool_call>` 结束偏移 `proto_fault_start_tok`；M5 仅对 `[proto_fault_start_tok, end_tok)` 施加负优势，保留第 1 个合法工具调用为 `0.0`（其他 JSON/tag 解析错自动回退整轮 `start_tok`），兼顾击穿 `16.4%` 协议墙、保护 `S*-Valid` 与防 `BFCL v4` `parallel` 负迁移。
+   - V1 快验采用稳健组合 **`zv_fault_budget_ratio=0.08, zv_fault_c_zv=0.20`** + `pool_frontier_1200` 与 `pool_mixed_292` 去重合并池 `pool_combined`。
+2. **高 staleness 超参校准**
+   - `lr: 1e-5 → 2e-5`（V1 监控 `S* 4/4` 保持率底线 `≥ 35/38`，若掉点超 3 题则主表回微调至 `1.5e-5`）；`beta: 0.01 → 0.003`（`lambda_leak=0.5`，避免高 staleness 下锚定滞后 2–4 步行为策略 $q$ 的橡皮筋阻力）；暂不新写 SAPO，必要时复用已注册的 `arm2d_rsc_cispo`。
+3. **`separate_async` 多卡排雷闭环（`configs/hardware/modal_2x_a100_40g_sep.yaml`）**
+   - 物理隔离拓扑：`trainer.n_gpus_per_node=1`（GPU 1 Learner）+ `rollout.n_gpus_per_node=1`（GPU 0 Standalone Rollout），`hybrid_rollout.enable_switch=false`，`standalone_gpu_memory_utilization=0.82`，`watermark_batches=1.5`，`max_outstanding_batches=3`，`train_batch_size=16, ppo_mini_batch_size=8, parameter_sync_step=2`。
+   - **P0 排雷 ①**：改用 `checkpoint_engine.backend=vllm_nccl`（规避 `nccl` 缺 `cupy` 启动即崩）。
+   - **P0 排雷 ②**：`_update_actor` 透传 `local_trigger_step` 至 `actor_metrics.jsonl`，`summarize_run.py` 按 `(global_step, local_trigger_step)` 分组求和消除 `parameter_sync_step=2` 下的 `2×` 遥测虚报。
+   - **P1 镜像缓存保护**：`modal_train.py` 新增独立 `bfcl_image`（不碰现有 Layer 1/2 缓存）支持最优 ckpt 的 `BFCL v4 Path B`（20 类）评测。
+4. **双账号预算切分与 5 臂递进主表（严格归因解耦）**
+   - **1 号账号（`haotaotan5`，余 `~$10`）**：V1 单卡 `arm2c` 25 步 + `1×A10G` 评测（`~$3.3`）→ V2 `2×A100-40GB separate_async` 4 步工程冒烟定标步时与 `stale_mean`（`~$0.8`）→ 余款 `~$5.5` 承担全量 5 臂 `1×A10G` `AWM-Unseen-250` 评测。
+   - **2 号账号（`tanhaotao758`，全新 `$30`）**：全额投入 `2×A100-40GB separate_async` 完整 **5 臂 × `26–28` global_steps**（= `416–448` prompts、`52–56` 次 `mini_batch=8` 更新，超 Wave 1B 50 步样本量）+ 最优 ckpt `BFCL v4 Path B`：
+     1. **`arm_grpo` (Vanilla GRPO)**：`policy_loss.loss_mode=vanilla`, 对称 `clip=[0.2, 0.2]`, `advantage_mode=grpo_std`, `loss_agg_mode=seq-mean-token-mean`, 无 KL；
+     2. **`arm_no_rsc` (Vanilla DAPO)**：`clip=[0.2, 0.28]`, `group_centered`, `loss_scale_factor=512`, 无 SC/KL；
+     3. **`arm_gspo` (Native Seq-GSPO)**：原生序列级 GSPO, `clip=[0.2, 0.28]`, `group_centered`, 无 SC/KL；
+     4. **`arm2c_opt_only` (Ours-Opt-Only)**：`async_rsc_gspo` (Turn-GSPO + LOO SC + `beta=0.003`), `group_centered`（零 TACA v3/M5，纯粹衡量优化层增量）；
+     5. **`arm2c_rsc_gspo` (Ours-Full)**：`async_rsc_gspo` + `TACA v3 (2.5/0.70)` + 手术刀 M5（`ratio=0.08, c_zv=0.20`，纯粹衡量信用分配增量）。

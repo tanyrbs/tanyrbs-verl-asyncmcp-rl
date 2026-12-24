@@ -132,10 +132,10 @@ def _validate_advantage_config(cfg: dict[str, Any]) -> None:
         )
     mode_raw = gate5b_cfg.get("advantage_mode", "gvpo_taca")
     mode = str(mode_raw).strip().lower() if mode_raw is not None else ""
-    if mode not in {"gvpo_taca", "group_centered"}:
+    if mode not in {"gvpo_taca", "group_centered", "grpo_std"}:
         raise RunnerError(
             f"gate5b fail-closed: unsupported gate5b.advantage_mode={mode_raw!r}; "
-            "expected 'gvpo_taca' or 'group_centered'"
+            "expected 'gvpo_taca', 'group_centered', or 'grpo_std'"
         )
     numeric_defaults = {"b_exec": 0.20, "c_hard": 0.25, "b_max": 0.0}
     for key, default in numeric_defaults.items():
@@ -261,7 +261,8 @@ def _validate_advantage_config(cfg: dict[str, Any]) -> None:
 
     taca_v3_strength_val = _taca_v3_bounded_float("taca_v3_strength", 0.0, 0.0, 3.0)
     taca_v3_text_weight_val = _taca_v3_bounded_float("taca_v3_text_weight", 1.0, 0.1, 1.0)
-    zv_fault_budget_ratio_val = _taca_v3_bounded_float("zv_fault_budget_ratio", 0.0, 0.0, 0.05)
+    zv_fault_budget_ratio_val = _taca_v3_bounded_float("zv_fault_budget_ratio", 0.0, 0.0, 0.20)
+    _taca_v3_bounded_float("zv_fault_c_zv", 0.15, 0.0, 0.50)
     c_hard_val = float(gate5b_cfg.get("c_hard", 0.25))
     b_max_val = float(gate5b_cfg.get("b_max", 0.0))
     if taca_v3_strength_val > 0.0 or zv_fault_budget_ratio_val > 0.0:

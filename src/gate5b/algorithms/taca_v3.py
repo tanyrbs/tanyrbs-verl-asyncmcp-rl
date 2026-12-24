@@ -122,6 +122,7 @@ class TacaV3Config:
     strength: float = 2.5
     text_weight: float = 0.70
     zv_fault_budget_ratio: float = 0.0
+    zv_fault_c_zv: float = TACA_V3_ZV_C_ZV
     a_clip: float = 2.5
     boundary_adv_weight: float = 1.0
     include_first_404: bool = False
@@ -135,7 +136,12 @@ class TacaV3Config:
         object.__setattr__(
             self,
             "zv_fault_budget_ratio",
-            _strict_bounded_float("zv_fault_budget_ratio", self.zv_fault_budget_ratio, 0.0, 0.05),
+            _strict_bounded_float("zv_fault_budget_ratio", self.zv_fault_budget_ratio, 0.0, 0.20),
+        )
+        object.__setattr__(
+            self,
+            "zv_fault_c_zv",
+            _strict_bounded_float("zv_fault_c_zv", self.zv_fault_c_zv, 0.0, 0.50),
         )
         object.__setattr__(self, "a_clip", _strict_positive_float("a_clip", self.a_clip))
         object.__setattr__(
@@ -176,6 +182,7 @@ class TurnSpan:
     max_global_steps: int | None = None
     state_anchor: str | None = None
     turn_signals: dict[str, float] = field(default_factory=dict)
+    proto_fault_start_tok: int | None = None
 
 
 @dataclass
@@ -238,6 +245,7 @@ def trajectory_to_dict(traj: Any) -> dict[str, Any]:
                 "max_global_steps": sp.max_global_steps,
                 "state_anchor": sp.state_anchor,
                 "turn_signals": dict(sp.turn_signals or {}),
+                "proto_fault_start_tok": getattr(sp, "proto_fault_start_tok", None),
                 "tool_records": [
                     {
                         "turn_idx": r.turn_idx,
@@ -282,6 +290,7 @@ def trajectory_from_dict(raw: dict[str, Any]) -> TrajectoryRecord:
                 max_global_steps=_opt_int(sp.get("max_global_steps")),
                 state_anchor=str(sp["state_anchor"]) if sp.get("state_anchor") is not None else None,
                 turn_signals={str(k): float(v) for k, v in raw_turn_signals.items()},
+                proto_fault_start_tok=_opt_int(sp.get("proto_fault_start_tok")),
             )
         )
     return TrajectoryRecord(
@@ -1019,19 +1028,31 @@ def compute_taca_v3_group(
 
 
 def zv_fault_token_mask(tr: Any) -> torch.Tensor:
-    """Response tokens on turns with protocol_error / tool_not_found / is_dup_noop (M5)."""
+    """Response tokens on turns with protocol_error / tool_not_found / is_dup_noop (M5).
+
+    For ``too_many_tool_calls`` protocol errors that carry ``proto_fault_start_tok``
+    (strictly inside ``[start_tok, end_tok)``), only the excess suffix tokens
+    ``[proto_fault_start_tok, end_tok)`` after the first valid ``</tool_call>``
+    are masked so the first legal tool call is protected.
+    """
     torch = _require_torch()
     mask = torch.zeros(tr.response_len, dtype=torch.bool)
     for sp in tr.turns:
-        hit = bool(sp.protocol_error)
-        if not hit:
-            for rec in sp.tool_records:
-                if str(rec.reward_type or "").strip().lower() == "tool_not_found" or bool(rec.is_dup_noop):
-                    hit = True
-                    break
-        if hit:
+        is_proto = bool(sp.protocol_error)
+        has_tool_fault = False
+        for rec in sp.tool_records:
+            if str(rec.reward_type or "").strip().lower() == "tool_not_found" or bool(rec.is_dup_noop):
+                has_tool_fault = True
+                break
+        if is_proto or has_tool_fault:
             s = max(0, int(sp.start_tok))
             e = min(tr.response_len, int(sp.end_tok))
+            if is_proto and not has_tool_fault:
+                p_start = getattr(sp, "proto_fault_start_tok", None)
+                if p_start is not None and not isinstance(p_start, bool):
+                    cand = int(p_start)
+                    if s < cand < e:
+                        s = cand
             if e > s:
                 mask[s:e] = True
     resp_m = torch.tensor(tr.response_mask, dtype=torch.bool)
@@ -1044,6 +1065,7 @@ def compute_taca_v3_advantages(
     strength: float = 2.5,
     text_weight: float = 0.70,
     zv_fault_budget_ratio: float = 0.0,
+    zv_fault_c_zv: float = TACA_V3_ZV_C_ZV,
     a_clip: float = 2.5,
     boundary_adv_weight: float = 1.0,
     include_first_404: bool = False,
@@ -1068,6 +1090,7 @@ def compute_taca_v3_advantages(
         strength=strength,
         text_weight=text_weight,
         zv_fault_budget_ratio=zv_fault_budget_ratio,
+        zv_fault_c_zv=zv_fault_c_zv,
         a_clip=a_clip,
         boundary_adv_weight=boundary_adv_weight,
         include_first_404=include_first_404,
@@ -1164,10 +1187,10 @@ def compute_taca_v3_advantages(
         zv_budget_mass = cfg.zv_fault_budget_ratio * step_normal_mixed_abs
     else:
         zv_budget_mass = 0.0
-    zv_raw_mass = TACA_V3_ZV_C_ZV * float(zv_raw_toks) if cfg.zv_fault_budget_ratio > 0.0 else 0.0
+    zv_raw_mass = cfg.zv_fault_c_zv * float(zv_raw_toks) if cfg.zv_fault_budget_ratio > 0.0 else 0.0
     if zv_budget_mass > 0.0 and zv_raw_mass > 0.0:
         zv_scale = min(1.0, zv_budget_mass / zv_raw_mass)
-        zv_penalty_val = TACA_V3_ZV_C_ZV * zv_scale
+        zv_penalty_val = cfg.zv_fault_c_zv * zv_scale
     else:
         zv_scale = 0.0
         zv_penalty_val = 0.0
@@ -1450,7 +1473,7 @@ def compute_taca_v3_advantages(
         "taca_v3_text_weight": float(cfg.text_weight),
         "zv_fault_budget_ratio": float(cfg.zv_fault_budget_ratio),
         "step_normal_mixed_abs": float(step_abs_metric),
-        "zv_fault_c_zv": float(TACA_V3_ZV_C_ZV),
+        "zv_fault_c_zv": float(cfg.zv_fault_c_zv),
         "zv_fault_step_normal_mixed_abs": float(step_normal_mixed_abs),
         "zv_fault_budget_mass": float(zv_budget_mass),
         "zv_fault_raw_toks": float(zv_raw_toks),

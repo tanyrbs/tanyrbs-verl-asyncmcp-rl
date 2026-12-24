@@ -1991,6 +1991,7 @@ class PPOTrainer(ABC):
             "distillation_only": distillation_only,
             "score_centering": score_centering,
             "global_step": int(self.global_steps),
+            "local_trigger_step": int(getattr(self, "local_trigger_step", 0)),
             "global_batch_size": ppo_mini_batch_size,
             "mini_batch_size": ppo_mini_batch_size,
             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,

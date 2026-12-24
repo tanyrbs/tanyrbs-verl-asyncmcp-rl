@@ -1561,6 +1561,7 @@ def mount_support_guarded_kl(
         }
 
     global_step_val: int | None = None
+    local_trigger_step_val: int | None = None
     _ntb = getattr(data, "non_tensor_batch", None)
     _gs_sources = [data]
     if isinstance(_ntb, dict):
@@ -1578,6 +1579,15 @@ def mount_support_guarded_kl(
                 break
         if global_step_val is not None:
             break
+    for _source in _gs_sources:
+        try:
+            _raw_lts = _cfg_get(_source, "local_trigger_step", _MISSING)
+        except Exception:  # noqa: BLE001
+            _raw_lts = _MISSING
+        _parsed_lts = _unwrap_non_tensor_scalar(_raw_lts)
+        if _parsed_lts is not None:
+            local_trigger_step_val = _parsed_lts
+            break
 
     _validate_runtime_topk_rows(data, response_mask, no_padding_2_padding)
 
@@ -1592,6 +1602,8 @@ def mount_support_guarded_kl(
         out_extra["dp_size"] = dp_size_val
         if global_step_val is not None:
             out_extra["global_step"] = int(global_step_val)
+        if local_trigger_step_val is not None:
+            out_extra["local_trigger_step"] = int(local_trigger_step_val)
         return out_extra
     loss_agg_mode = str(_cfg_get(actor_cfg, "loss_agg_mode", "") or "").strip()
     if loss_agg_mode != "seq-mean-token-sum-norm":
@@ -1787,6 +1799,7 @@ def emit_unified_actor_telemetry(
             dp_size_val = int(raw_dp)
 
         global_step_val: int | None = None
+        local_trigger_step_val: int | None = None
         _ntb = getattr(data, "non_tensor_batch", None)
         _gs_sources = [data]
         if isinstance(_ntb, dict):
@@ -1803,6 +1816,15 @@ def emit_unified_actor_telemetry(
                     global_step_val = _parsed_gs
                     break
             if global_step_val is not None:
+                break
+        for _source in _gs_sources:
+            try:
+                _raw_lts = _cfg_get(_source, "local_trigger_step", _MISSING)
+            except Exception:  # noqa: BLE001
+                _raw_lts = _MISSING
+            _parsed_lts = _unwrap_non_tensor_scalar(_raw_lts)
+            if _parsed_lts is not None:
+                local_trigger_step_val = _parsed_lts
                 break
 
         rc_block = _rollout_correction_block(config) or {}
@@ -1949,6 +1971,8 @@ def emit_unified_actor_telemetry(
             extra_payload["tis_cap"] = float(tis_cap_val)
         if global_step_val is not None:
             extra_payload["global_step"] = int(global_step_val)
+        if local_trigger_step_val is not None:
+            extra_payload["local_trigger_step"] = int(local_trigger_step_val)
         _emit_actor_metrics(
             mode=g5_mode,
             model_output=model_output or {},

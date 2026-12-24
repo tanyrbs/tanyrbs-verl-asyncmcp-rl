@@ -38,6 +38,8 @@ WANDB_SECRET_NAME = "wandb-secret"
 
 VERL_PYTHON = "/opt/venvs/verl/bin/python"
 OPENENV_PYTHON = "/opt/venvs/openenv/bin/python"
+BFCL_PYTHON = "/opt/venvs/bfcl/bin/python"
+BFCL_BIN = "/opt/venvs/bfcl/bin/bfcl"
 OPENENV_DIR = "/opt/OpenEnv"
 OPENENV_COMMIT = "be4c71432b20570e2748c1c940ab942850a5ee60"
 FLASH_ATTN_WHEEL = (
@@ -68,7 +70,7 @@ LOCAL_IGNORE = [
 app = modal.App("asyncmcp-rl-v2")
 vol = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
 
-image = (
+base_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install(
         "git",
@@ -128,7 +130,21 @@ image = (
             'flash_attn.__version__, transformers.__version__)"'
         ),
     )
-    # Layer 3: mount local repository (copy=False -> instant rebuild on code/config edits)
+)
+
+# Layer 3: mount local repository (copy=False -> instant rebuild on code/config edits)
+image = base_image.add_local_dir(REPO_ROOT, remote_path=REMOTE_REPO, copy=False, ignore=LOCAL_IGNORE)
+
+# Isolated BFCL v4 image layered cleanly on top of cached base_image (zero Layer 1/2 rebuild)
+bfcl_image = (
+    base_image.run_commands(
+        "uv venv /opt/venvs/bfcl --python 3.12",
+        (
+            f"uv pip install --python {BFCL_PYTHON} "
+            "bfcl-eval==2026.3.23 transformers==5.27.1 pyyaml requests"
+        ),
+        f'{BFCL_PYTHON} -c "import bfcl_eval, transformers; print(\'BFCL_VENV_OK:\', transformers.__version__)"',
+    )
     .add_local_dir(REPO_ROOT, remote_path=REMOTE_REPO, copy=False, ignore=LOCAL_IGNORE)
 )
 
@@ -414,6 +430,49 @@ def prepare_assets(
             "rows": sum(1 for l in out_j.open(encoding="utf-8") if l.strip()),
         }
 
+    # 5b. Build deduplicated pool_combined = pool_frontier_1200 + pool_mixed_292 (zero unseen overlap)
+    if "pool_frontier_1200" in drive_pools_exported and "pool_mixed_292" in drive_pools_exported:
+        comb_d = Path(VOL_MOUNT) / "drive_assets" / "verl_ready" / "pool_combined"
+        comb_j = comb_d / "gate5b_prompts.jsonl"
+        if force_rebuild_datasets or not comb_j.is_file():
+            comb_d.mkdir(parents=True, exist_ok=True)
+            f_path = drive_pools_exported["pool_frontier_1200"]["path"]
+            m_path = drive_pools_exported["pool_mixed_292"]["path"]
+            print(f"[prepare] Building deduplicated pool_combined -> {comb_j}", flush=True)
+            subprocess.run(
+                [
+                    VERL_PYTHON,
+                    "-c",
+                    (
+                        "import csv, json; from pathlib import Path; import datasets; "
+                        f"unseen = {{(r['scenario'], int(r['task_idx'])) for r in csv.DictReader(open({str(Path(REMOTE_REPO) / 'data' / 'frozen' / 'awm_unseen_250.csv')!r}, encoding='utf-8'))}}; "
+                        "seen = set(); b_rows = []; n_rows = []; "
+                        f"for src in ({f_path!r}, {m_path!r}):\n"
+                        "    for line in Path(src).read_text(encoding='utf-8').splitlines():\n"
+                        "        if not line.strip(): continue\n"
+                        "        row = json.loads(line); ei = row.get('extra_info') or {}\n"
+                        "        sc = str(ei.get('scenario', '')); ti = int(ei.get('task_idx', -1))\n"
+                        "        bm = str(ei.get('boundary_mode', 'normal'))\n"
+                        "        if (sc, ti) in unseen: raise RuntimeError(f'unseen overlap: {(sc, ti)}')\n"
+                        "        key = (sc, ti, bm)\n"
+                        "        if key in seen: continue\n"
+                        "        seen.add(key)\n"
+                        "        (b_rows if bm != 'normal' else n_rows).append(row)\n"
+                        "ordered = b_rows + n_rows\n"
+                        f"out_p = Path({str(comb_j)!r})\n"
+                        "out_p.write_text('\\n'.join(json.dumps(r, ensure_ascii=False, sort_keys=True) for r in ordered) + '\\n', encoding='utf-8')\n"
+                        "d = datasets.load_dataset('json', data_files=str(out_p))['train']\n"
+                        "print('POOL_COMBINED_OK', len(d), 'boundary=', len(b_rows), 'normal=', len(n_rows))\n"
+                    ),
+                ],
+                cwd=REMOTE_REPO,
+                check=True,
+            )
+        drive_pools_exported["pool_combined"] = {
+            "path": str(comb_j),
+            "rows": sum(1 for l in comb_j.open(encoding="utf-8") if l.strip()),
+        }
+
     # 6. Verify verl + gate5b imports and HuggingFace datasets JSON loading
     verl_check = subprocess.run(
         [
@@ -471,7 +530,7 @@ def train_arm(
     train_files: str = f"{VOL_MOUNT}/datasets/verl_train/gate5b_prompts.jsonl",
     val_files: str = f"{VOL_MOUNT}/datasets/verl_val/awm_unseen_250.jsonl",
     seed: int = 2026,
-    trainer_mode: str = "colocate_async",
+    trainer_mode: str = "",
     save_freq: int = 10,
     chat_template_mode: str = "default",
     wandb_project: str = "AsyncMCP-RL-v2",
@@ -544,8 +603,9 @@ def train_arm(
             f"trainer.experiment_name={exp_name}",
             f"trainer.default_local_dir={run_dir / 'checkpoints'}",
             f"trainer.save_freq={save_freq}",
-            f"trainer.v1.trainer_mode={trainer_mode}",
         ]
+        if trainer_mode and trainer_mode.strip():
+            overrides.append(f"trainer.v1.trainer_mode={trainer_mode.strip()}")
         if chat_template_mode == "no_thinking":
             overrides.append("data.apply_chat_template_kwargs.enable_thinking=false")
         elif chat_template_mode == "thinking":
@@ -941,6 +1001,129 @@ def eval_awm_unseen(
         vol.commit()
 
 
+@app.function(
+    image=bfcl_image,
+    gpu="A100-40GB",
+    cpu=12,
+    memory=65536,
+    timeout=5400,
+    volumes={VOL_MOUNT: vol},
+)
+def eval_bfcl_v4(
+    *,
+    model_or_ckpt: str,
+    eval_name: str,
+    base_model_dir: str = f"{VOL_MOUNT}/drive_assets/runs/arm0_sft_s2/model/merged",
+    num_threads: int = 16,
+    run_idx: int = 1,
+    categories: str = "",
+) -> dict[str, Any]:
+    """Run BFCL v4 Path B (20 offline categories) via standalone vLLM (32K) + eval_base_bfcl.py."""
+    vol.reload()
+    hw_info = _gpu_info()
+    print(f"[eval_bfcl] GPU info: {hw_info}", flush=True)
+
+    eval_out = Path(VOL_MOUNT) / "evals" / eval_name
+    eval_out.mkdir(parents=True, exist_ok=True)
+    merged_dir = Path(VOL_MOUNT) / "evals" / f"_merged_{eval_name}"
+    resolved_model = _prepare_eval_model_dir(model_or_ckpt, base_model_dir, merged_dir)
+
+    bfcl_cfg_path = Path(REMOTE_REPO) / "configs" / "eval" / "bfcl_v4.yaml"
+    import yaml
+
+    bfcl_cfg = yaml.safe_load(bfcl_cfg_path.read_text(encoding="utf-8"))
+    served_model_name = str(bfcl_cfg.get("model") or "Qwen/Qwen3-4B-Instruct-2507-FC")
+    max_model_len = int(bfcl_cfg.get("max_model_len") or 32768)
+
+    vllm_log = eval_out / "vllm_bfcl_server.log"
+    vllm_cmd = [
+        VERL_PYTHON,
+        "-m",
+        "vllm.entrypoints.openai.api_server",
+        "--model",
+        str(resolved_model),
+        "--served-model-name",
+        served_model_name,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        str(max_model_len),
+        "--gpu-memory-utilization",
+        "0.88",
+        "--trust-remote-code",
+    ]
+    print(f"[eval_bfcl] Starting vLLM server for {resolved_model} as {served_model_name} (max_len={max_model_len})", flush=True)
+    vllm_f = vllm_log.open("wb")
+    vllm_proc = subprocess.Popen(
+        vllm_cmd,
+        cwd=REMOTE_REPO,
+        stdout=vllm_f,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        _wait_http_health("http://127.0.0.1:8000/health", timeout_sec=180.0, proc=vllm_proc)
+        print("[eval_bfcl] vLLM server healthy; running eval_base_bfcl.py...", flush=True)
+
+        log_dir = eval_out / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        bfcl_cmd = [
+            BFCL_PYTHON,
+            f"{REMOTE_REPO}/scripts/eval_base_bfcl.py",
+            "--config",
+            str(bfcl_cfg_path),
+            "--model",
+            served_model_name,
+            "--local-model-path",
+            str(resolved_model),
+            "--server-host",
+            "127.0.0.1",
+            "--server-port",
+            "8000",
+            "--out-dir",
+            str(eval_out),
+            "--log-dir",
+            str(log_dir),
+            "--run-idx",
+            str(run_idx),
+            "--num-threads",
+            str(num_threads),
+            "--bfcl-bin",
+            BFCL_BIN,
+        ]
+        if categories.strip():
+            bfcl_cmd.extend(["--categories", categories.strip()])
+
+        t0 = time.time()
+        proc = subprocess.run(bfcl_cmd, cwd=REMOTE_REPO, capture_output=True, text=True)
+        wall = time.time() - t0
+        print(f"[eval_bfcl] eval_base_bfcl.py finished rc={proc.returncode} in {wall:.1f}s", flush=True)
+        if proc.stdout:
+            print(proc.stdout[-2000:], flush=True)
+        if proc.stderr:
+            print(proc.stderr[-2000:], flush=True)
+
+        summary_p = eval_out / f"run{run_idx}" / "summary_scores.json"
+        summary = json.loads(summary_p.read_text(encoding="utf-8")) if summary_p.is_file() else None
+        return {
+            "eval_name": eval_name,
+            "model_dir": str(resolved_model),
+            "served_model_name": served_model_name,
+            "gpu_info": hw_info,
+            "returncode": proc.returncode,
+            "wall_seconds": round(wall, 2),
+            "summary_scores": summary,
+        }
+    finally:
+        _stop_proc(vllm_proc)
+        vllm_f.close()
+        vol.commit()
+
+
 @app.function(image=image, cpu=2, memory=4096, timeout=120, volumes={VOL_MOUNT: vol})
 def inspect_run(run_id: str) -> dict[str, Any]:
     vol.reload()
@@ -960,11 +1143,22 @@ def inspect_run(run_id: str) -> dict[str, Any]:
     return out
 
 
-def _apply_options(fn, *, gpu: str, timeout_sec: int):
+def _apply_options(
+    fn,
+    *,
+    gpu: str,
+    timeout_sec: int,
+    cpu: int | None = None,
+    memory_mb: int | None = None,
+):
     opts: dict[str, Any] = {"timeout": int(timeout_sec)}
     g = (gpu or "").strip()
     if g and g.lower() != "auto" and "," not in g:
         opts["gpu"] = g
+    if cpu is not None and int(cpu) > 0:
+        opts["cpu"] = int(cpu)
+    if memory_mb is not None and int(memory_mb) > 0:
+        opts["memory"] = int(memory_mb)
     return fn.with_options(**opts)
 
 
@@ -977,8 +1171,10 @@ def main(
     steps: int = 2,
     hardware: str = "colab_1x_l4",
     gpu: str = "auto",
+    cpu: int = 0,
+    memory_gb: int = 0,
     seed: int = 2026,
-    trainer_mode: str = "colocate_async",
+    trainer_mode: str = "",
     save_freq: int = 10,
     chat_template_mode: str = "default",
     train_files: str = f"{VOL_MOUNT}/datasets/verl_train/gate5b_prompts.jsonl",
@@ -987,11 +1183,14 @@ def main(
     use_wandb: bool = True,
     timeout_sec: int = 3600,
     model_dir: str = f"{VOL_MOUNT}/models/Qwen3-1.7B",
+    base_model_dir: str = f"{VOL_MOUNT}/drive_assets/runs/arm0_sft_s2/model/merged",
     eval_name: str = "base_1p7b",
     limit_tasks: int = 0,
     limit_seeds: int = 0,
     concurrency: int = 24,
     paired_baseline_dir: str = "",
+    bfcl_categories: str = "",
+    bfcl_run_idx: int = 1,
 ):
     if action == "prepare":
         res = prepare_assets.remote(force_rebuild_datasets=bool(force_rebuild_datasets))
@@ -1000,7 +1199,16 @@ def main(
 
     if action == "train":
         extras = [x.strip() for x in extra_override.split(";;") if x.strip()] if extra_override else []
-        fn = _apply_options(train_arm, gpu=gpu, timeout_sec=int(timeout_sec))
+        is_multi_gpu = ":" in (gpu or "")
+        eff_cpu = int(cpu) if int(cpu) > 0 else (16 if is_multi_gpu else None)
+        eff_mem_mb = int(memory_gb) * 1024 if int(memory_gb) > 0 else (98304 if is_multi_gpu else None)
+        fn = _apply_options(
+            train_arm,
+            gpu=gpu,
+            timeout_sec=int(timeout_sec),
+            cpu=eff_cpu,
+            memory_mb=eff_mem_mb,
+        )
         res = fn.remote(
             arm=arm,
             run_id=run_id,
@@ -1027,6 +1235,7 @@ def main(
         res = fn.remote(
             model_or_ckpt=model_dir,
             eval_name=eval_name,
+            base_model_dir=base_model_dir,
             awm_data_dir=awm_data_dir,
             chat_template_mode=chat_template_mode,
             limit_tasks=int(limit_tasks),
@@ -1039,9 +1248,25 @@ def main(
             raise SystemExit(int(res["returncode"]))
         return
 
+    if action == "eval_bfcl":
+        eff_gpu = gpu if (gpu and gpu.lower() != "auto") else "A100-40GB"
+        fn = _apply_options(eval_bfcl_v4, gpu=eff_gpu, timeout_sec=int(timeout_sec))
+        res = fn.remote(
+            model_or_ckpt=model_dir,
+            eval_name=eval_name,
+            base_model_dir=base_model_dir,
+            num_threads=int(concurrency),
+            run_idx=int(bfcl_run_idx),
+            categories=bfcl_categories,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if res.get("returncode", 1) != 0:
+            raise SystemExit(int(res["returncode"]))
+        return
+
     if action == "inspect":
         res = inspect_run.remote(run_id)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return
 
-    raise SystemExit(f"Unknown --action {action!r}; choose prepare|train|eval|inspect")
+    raise SystemExit(f"Unknown --action {action!r}; choose prepare|train|eval|eval_bfcl|inspect")

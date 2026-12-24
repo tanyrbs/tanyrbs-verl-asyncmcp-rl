@@ -1,0 +1,59 @@
+# Modal 2xA100-40GB physically separated async overlay (separate_async).
+# Topology (2 GPUs total):
+#   - GPU 0 (standalone rollout pool): actor_rollout_ref.rollout.n_gpus_per_node=1,
+#     standalone_gpu_memory_utilization=0.82 (dedicated vLLM KV cache, zero actor co-residency).
+#   - GPU 1 (actor learner pool): trainer.n_gpus_per_node=1, fsdp2 bf16, offload_policy=false.
+#   - hybrid_rollout.enable_switch=false disables sleeping vLLM replicas on GPU 1.
+#   - checkpoint_engine.backend=vllm_nccl uses vLLM built-in PyTorch+pynccl transfer
+#     (avoids cupy dependency crash in verl's nccl backend; supports lora.merge=true).
+#   - train_batch_size=16, ppo_mini_batch_size=8, parameter_sync_step=2 performs
+#     2 mini-batch optimizer updates per global_step (128 trajs/step) before NCCL sync,
+#     producing genuine multi-GPU high async staleness (target stale_mean ~ 2-4).
+#   - watermark_batches=1.5 / max_outstanding_batches=3 caps concurrent AWM sessions
+#     at <=192 to keep single-process awm_env_server latency flat.
+trainer:
+  nnodes: 1
+  n_gpus_per_node: 1
+  total_training_steps: 28
+  experiment_name: gate5b_modal_2xa100_sep
+  default_local_dir: runs/gate5b_modal_2xa100_sep/checkpoints
+  v1:
+    trainer_mode: separate_async
+    separate_async:
+      parameter_sync_step: 2
+      watermark_batches: 1.5
+      max_outstanding_batches: 3
+      parallel_rollout_init: true
+      hybrid_rollout:
+        enable_switch: false
+    sampler:
+      max_off_policy_threshold: 14
+      max_off_policy_strategy: drop
+      sync_refill_failed_groups: true
+      poll_interval: 2.0
+
+actor_rollout_ref:
+  hybrid_engine: false
+  actor:
+    strategy: fsdp2
+    ppo_mini_batch_size: 8
+    optim:
+      lr: 2.0e-5
+      total_training_steps: 28
+    fsdp_config:
+      strategy: fsdp2
+      fsdp_size: 1
+      model_dtype: bf16
+      offload_policy: false
+      param_offload: false
+      optimizer_offload: false
+  rollout:
+    nnodes: 1
+    n_gpus_per_node: 1
+    gpu_memory_utilization: 0.82
+    standalone_gpu_memory_utilization: 0.82
+    checkpoint_engine:
+      backend: vllm_nccl
+
+data:
+  train_batch_size: 16

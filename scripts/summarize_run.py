@@ -82,6 +82,7 @@ STEP_KEYS = [
     "adv/taca_v3_strength",
     "adv/taca_v3_text_weight",
     "adv/zv_fault_budget_ratio",
+    "adv/zv_fault_c_zv",
     "adv/taca_v3_nm_groups",
     "adv/taca_v3_nm_applied_groups",
     "adv/taca_v3_nm_moved_ratio",
@@ -381,6 +382,7 @@ def _summarize_adv_hook(rows: list[dict[str, Any]] | None) -> dict[str, Any] | N
         ("taca_v3_strength", "mean"),
         ("taca_v3_text_weight", "mean"),
         ("zv_fault_budget_ratio", "mean"),
+        ("zv_fault_c_zv", "mean"),
         ("taca_v3_nm_groups", "sum"),
         ("taca_v3_nm_applied_groups", "sum"),
         ("taca_v3_nm_moved_ratio", "mean"),
@@ -698,16 +700,24 @@ def _summarize_actor(
             return int(val)
         return None
 
+    def _unit_key(r: dict[str, Any]) -> tuple[Any, int] | None:
+        gs = r.get("global_step")
+        if gs is None:
+            return None
+        lts = r.get("local_trigger_step")
+        lts_int = int(lts) if isinstance(lts, int) and not isinstance(lts, bool) else 0
+        return (gs, lts_int)
+
     all_dp_sizes = sorted(
         {d for d in (_valid_dp_size(r.get("dp_size")) for r in rows) if d is not None}
     )
     out["dp_size_values"] = all_dp_sizes
-    dp_by_step: dict[Any, list[int]] = {}
+    dp_by_unit: dict[tuple[Any, int], list[int]] = {}
     for r in rows:
-        gs = r.get("global_step")
+        uk = _unit_key(r)
         ds_val = _valid_dp_size(r.get("dp_size"))
-        if gs is not None and ds_val is not None:
-            dp_by_step.setdefault(gs, []).append(ds_val)
+        if uk is not None and ds_val is not None:
+            dp_by_unit.setdefault(uk, []).append(ds_val)
     legacy_dp = max(all_dp_sizes) if all_dp_sizes else 1
 
     has_global_step = bool(rows) and all(r.get("global_step") is not None for r in rows)
@@ -721,9 +731,12 @@ def _summarize_actor(
     out["actor_agg_mode"] = agg_mode
 
     # Note: verl agg_loss multiplies per-rank partial sums by dp_size (cancelled
-    # by ReduceOp.AVG in verl logs).  Divide per-step / legacy sums by dp_size
-    # (default 1 for legacy single-GPU rows without dp_size).  Bucket pooling
-    # below accumulates raw token sums directly and must NOT divide by dp_size.
+    # by ReduceOp.AVG in verl logs).  Group by (global_step, local_trigger_step)
+    # so separate_async with parameter_sync_step > 1 (multiple _update_actor
+    # calls per global_step) does not double-count partial sums.  Divide each
+    # update-unit sum by dp_size (default 1 for legacy single-GPU rows).
+    # Bucket pooling below accumulates raw token sums directly and must NOT
+    # divide by dp_size.
     for col in ("d_kl_rev_in", "d_kl_ps_q", "kl_loss", "leak_barrier"):
         raw_vals = [
             float(v)
@@ -734,20 +747,20 @@ def _summarize_actor(
         out[f"{col}_microbatch_raw_mean"] = raw_mean
         agg_value: float | None
         if has_global_step:
-            by_step: dict[Any, list[float]] = {}
+            by_unit: dict[tuple[Any, int], list[float]] = {}
             for r in rows:
-                gs = r.get("global_step")
-                if gs is None:
+                uk = _unit_key(r)
+                if uk is None:
                     continue
                 v = r.get(col)
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-                    by_step.setdefault(gs, []).append(float(v))
-            step_sums = [
-                sum(vals) / float(max(dp_by_step[gs]) if dp_by_step.get(gs) else 1)
-                for gs, vals in by_step.items()
+                    by_unit.setdefault(uk, []).append(float(v))
+            unit_sums = [
+                sum(vals) / float(max(dp_by_unit[uk]) if dp_by_unit.get(uk) else 1)
+                for uk, vals in by_unit.items()
                 if vals
             ]
-            agg_value = statistics.fmean(step_sums) if step_sums else None
+            agg_value = statistics.fmean(unit_sums) if unit_sums else None
         elif valid_num_steps is not None:
             agg_value = (
                 sum(raw_vals) / (float(max(valid_num_steps, 1)) * float(legacy_dp))
@@ -970,6 +983,7 @@ def _config_summary(config_path: Path) -> dict[str, Any] | None:
         "taca_v3_strength": gate5b.get("taca_v3_strength"),
         "taca_v3_text_weight": gate5b.get("taca_v3_text_weight"),
         "zv_fault_budget_ratio": gate5b.get("zv_fault_budget_ratio"),
+        "zv_fault_c_zv": gate5b.get("zv_fault_c_zv"),
         "loss_mode": gate5b.get("loss_mode"),
         "policy_loss_mode": (actor.get("policy_loss") or {}).get("loss_mode"),
         "turn_ratio_mode": ((actor.get("policy_loss") or {}).get("rollout_correction") or {}).get("turn_ratio_mode"),

@@ -1,0 +1,39 @@
+# Arm 2c-Opt-Only: pure optimizer ablation isolating Support-Aligned Turn-Level GSPO
+# + exact zero-drift LOO Score Centering + support reverse KL (beta=0.003, lambda_leak=0.5),
+# with plain outcome-only group_centered advantages (zero TACA v3, zero M5, zero legacy).
+# Comparing arm2c_opt_only vs {arm_grpo, arm_no_rsc, arm_gspo} isolates the pure optimizer
+# gain under high async staleness; comparing arm2c_rsc_gspo vs arm2c_opt_only isolates
+# the pure credit-assignment (TACA v3 + surgical M5) gain.
+gate5b:
+  init_model_path: runs/arm0_sft_s2/model/merged
+  loss_mode: rsc_gspo
+  beta: 0.003
+  lambda_leak: 0.5
+  turn_ratio_mode: loo
+  advantage_mode: group_centered
+  c_hard: 0.0
+  b_exec_enabled: false
+  b_max: 0.0
+  match_protect_alpha: 0.0
+  match_protect_redistrib_cap: 0.0
+  boundary_adv_weight: 1.0
+  taca_v3_strength: 0.0
+  taca_v3_text_weight: 1.0
+  zv_fault_budget_ratio: 0.0
+  zv_fault_c_zv: 0.15
+
+actor_rollout_ref:
+  actor:
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    policy_loss:
+      loss_mode: async_rsc_gspo
+      rollout_correction:
+        bypass_mode: true
+        loss_type: ppo_clip
+        rollout_is: null
+        rollout_is_threshold: null
+        rollout_is_batch_normalize: false
+        rollout_rs: null
+        score_centering: true
+        turn_ratio_mode: loo

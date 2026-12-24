@@ -1,54 +1,24 @@
-# 工程提速、调优经验与踩坑实录
+# 工程提速、调优经验与排雷实录
 
-> 更新日期：2026-12-23（Phase 3 Round 7：新增 Round 7 Turn-GSPO/CISPO 数学陷阱与正规 `verl` 注册实践；完整历史原文见 [docs/archive/TUNING_AND_PITFALLS_full_20261221.md](docs/archive/TUNING_AND_PITFALLS_full_20261221.md)）。
+> 更新日期：2026-12-24（按主题只保留当前仍需遵守的硬约束与已验证排雷；历史归档见 [docs/archive/TUNING_AND_PITFALLS_full_20261221.md](docs/archive/TUNING_AND_PITFALLS_full_20261221.md)）。
 
-## 一、环境与运行时底线
-- **三隔离 venv 唯一来源**：新环境统一使用 `python scripts/bootstrap_repro_env.py --print-install-commands`，避免 `--no-deps` 遗漏 `torchdata`/`einops`/`pyzmq`/`openai`/`transformers`/`flash_attn` 等运行时依赖。
-- **内置 `verl/` 集成记录**：`verl/` 改动按实验与算法演进自由扩展，不设固定文件数限制；`environment.lock` 仅记录当前基线参考哈希，按需同步。
-- **GPU 架构兼容性**：**拒绝 V100-32GB（`sm_70`）**（无原生 `bf16` / `flash-attn 2`）；RTX 5090/5090D-32GB（`sm_120`）必须在实机先核验 `torch.cuda.is_bf16_supported()` 与 `torch 2.14.0+cu130 / vllm 0.35.0 / flash_attn 2.8.3` 2-step probe。
+## 一、环境、镜像与显存硬边界
+1. **三隔离 venv 唯一来源**：新环境统一用 `python scripts/bootstrap_repro_env.py --print-install-commands`，避免 `--no-deps` 漏装运行时依赖；相对 `--verl-dir ./verl` 须 `.resolve()` 防 Hydra 报错。
+2. **Modal 镜像缓存保护**：`scripts/modal_train.py` 的 `BFCL v4` 评测通过 `bfcl_image` 叠在缓存 `base_image` 之上，严禁改动 Layer 1/2 触发 `torch + vllm + flash_attn` 全量重编；本机调用 `modal` CLI 前须清空 `HTTP_PROXY`/`HTTPS_PROXY`/`http_proxy`/`https_proxy`。
+3. **GPU 与内存底线**：拒绝 V100（`sm_70` 无原生 bf16/FA2）；长跑总时长禁止用 2-step probe 线性外推（实测长尾系数 `1.3–1.6×`）；单进程 `awm_env_server.py` 并发会话按 `~810 MiB + 93 MiB × active_sessions` 控内存并带 `--session-ttl-sec 600`。
 
-## 二、显存、吞吐与预算测算坑
-- **长程容器锁定（`DEC-018`）**：`max_turns=20`（上限）+ 单轮 `512` + 共享容器 `16384`（含 `assistant + obs`）+ 总窗口 `24576`、`max_tool_response_length=1200` 字符、`loss_scale_factor=512`。eval 计数较训练 `ContinuousTokenBuilder` 偏严 `+1 tok/turn`。
-- **禁止用 2-step probe 线性外推 80 步总时长**：4B A100-40GB 2-step probe 稳态 `103.6s/step`，但 80 步真实长跑均值 `169.7s/step`（+56%~64%）。4×4090 / 4×32GB 预算必须在实机 probe 基础上乘 `1.3–1.5×` 长尾系数。
-- **4×4090 24GB 显存墙**：FSDP2 虽分片 actor，但 vLLM rollout（`TP=1`）每卡仍加载完整 4B bf16 权重（~7.6 GiB）+ KV cache；必须实机 2-step probe 锁 `offload_policy=false/true` 与 `util=0.50–0.60`，并持续监控 `vllm:num_preemptions`。
-- **AWM Server 内存与 `/dev/shm`**：`batch=16 × n=8 = 128` 条/步（叠加异步预取可达 160–200 会话），按 `~810 MiB + 93 MiB × active_sessions` 估算需主机 RAM ≥128 GiB、`/dev/shm` ≥32 GiB；常驻服务务必带 `--session-ttl-sec 600` 并配合 `watch_run.py` 清理。
+## 二、`separate_async` 多卡与异步运行时排雷
+1. **【P0 启动必崩】禁配 `checkpoint_engine.backend=nccl`**：`verl` 的 `nccl` backend 在未装 `cupy` 时于 `prepare()` 报 `AttributeError: 'NoneType' object has no attribute 'zeros'`。Modal 镜像无 `cupy`，须使用 **`checkpoint_engine.backend=vllm_nccl`**（纯 PyTorch + `pynccl`，原生支持 `lora.merge=true`）。
+2. **【P0 算力账本】`separate_async` (`enable_switch=false`) 下 Rollout 仅占 GPU 0 单卡**：`train_batch_size=16, ppo_mini_batch_size=8, parameter_sync_step=2` 每 `global_step` 含 `128` 轨 + `2` 次更新；对标 Wave 1B（实为 `50 × batch=8 = 400` prompts）应跑 **`26–28 global_steps`**（`416–448` prompts / `52–56` 次更新），而非 40 步。独占 Rollout 卡配 `standalone_gpu_memory_utilization=0.82`，并锁 `watermark_batches=1.5, max_outstanding_batches=3` 将并发会话控制在 `<=192`。
+3. **【P0 静默拦截】`v1_advantage_hook` 拦截 `adv_estimator=grpo`**：`GATE5B_ENABLE_PLUGIN=1` 时所有优势统一走 `v1_advantage_hook` 读 `gate5b.advantage_mode`；且 `verl` 原生 GRPO 在 `r=+0.5` 全过组会因 fp32 舍入残差除以 `1e-6` 产生伪梯度。标准 Vanilla GRPO 须用 `gate5b.advantage_mode=grpo_std`（零方差严格 `0.0`）+ `policy_loss=vanilla` + 对称 `clip=[0.2, 0.2]` + `loss_agg_mode=seq-mean-token-mean`。
+4. **异步确定性与防死锁**：`streaming_dataloader.py` 维护单调 `dispatch_seq`；OpenEnv `_PORT_LOCK` 仅锁端口集合不包 `Popen`；严格零优势步（P0-6）只跳 `_update_actor`，绝不跳过 `on_step_end()`。
 
-## 三、异步训练、评测与端口坑（Round 2 P0-1..P0-6）
-- **P0-1 异步确定性**：`streaming_dataloader.py` 需持久化并从 TQ 恢复单调 `dispatch_seq`，`_materialize_batch` 须按 `selected_prompt_uids` 主序 + 组内序展开，不能依赖 dict 插入序。
-- **P0-2/P0-3 指标低报与支持集伪均值**：加性 partial-sum 指标（`d_kl_rev_in`/`kl_loss`/`leak_barrier`）须按 `global_step` 步内求和再跨步平均（旧 4B 行均值低报 `16.84×/16.89×`）；`sc_train_head_mass` 须 response-mask 后求均值（旧伪均值 `0.14` 实为 `0.9999`）。
-- **P0-5 OpenEnv 端口 TOCTOU**：`_PORT_LOCK` 只保护内存集合登记/释放，绝不能包 `Popen/start/_wait_for_ready`；`reset + ListToolsAction` 后须校验 `num_tools`/`obs.task`/工具名集合，失配重试最多 2 次后 fail-closed。
-- **P0-6 严格零优势步跳过**：`adv.abs().sum()==0` 时仅跳过 `_update_actor`（补 `timing_raw.setdefault("update_actor", 0.0)`），**绝不能跳过 `on_step_end()`**（否则 vLLM 副本永久休眠死锁）。
+## 三、全臂遥测与多卡汇总排雷
+1. **【P0 `parameter_sync_step>1` 2× 虚报】必须按 `(global_step, local_trigger_step)` 分组求和**：同一 `global_step` 内多次 `_update_actor` 各自归一为 `1.0×` 均值，若仅按 `global_step` 求和会精确虚报 `K×`；`trainer_base.py` 已透传 `local_trigger_step` 至 `actor_metrics.jsonl`，`summarize_run.py` 按 `(global_step, local_trigger_step)` 求和后再除 `dp_size`。
+2. **多 micro-batch 与分桶池化口径**：`d_kl_rev_in`/`d_kl_ps_q`/`leak_barrier` 按全局有效 token 局部和 `(masked_sum / global_tokens) * dp_size` 写入；分桶 ESS 必须用原始 `weight_sum`/`weight_sq_sum` 做 Kish ESS 池化（不可平均标量，不可除 `dp_size`）；`score_centering=false` 臂缺失支持集指标必须写 `None` 不可填 `0.0`/`1.0`；`NonTensorData` 标量先解包 `.data`；`sc_sampler_head_mass` 须经 `response_mask` 掩码。
+3. **YAML 继承与 Manifest 核验**：所有基线臂必须显式声明 `advantage_mode` 并归零旧开关；`runner_manifest.py` 按 `trainer_mode` 读取对应 `watermark_batches`、`parameter_sync_step` 与 `checkpoint_backend`，启动前先过 `--dry-run`。
 
-## 四、轮级信用塑形踩坑（Round 3）
-- **Pre-clip 守恒是假守恒**：Track A `r_task ∈ {-1, +1}` 下失败轨 `A_term` 可达 `-1.75`，`1.5×(-1.75)=-2.625` 会被 `a_clip=2.5` 截断；重分配必须基于 `headroom=clamp(raw_adv+a_clip, min=0)` 反向定标并只按实际转移计账。
-- **事后共同子集是 Collider**：`n=827/891/944` 随协议率变化，不可作主判分母；主判必须用训练前由 `S*` 唯一划定的 **`S*-Valid (n=828)` / `S*-Proto (n=166)`** 并同时报全量 Headline。
-- **效应量先量后判**：`Arm-P1-Fixed` 离线仅搬动 mixed 组 `2.6%–2.8%` 梯度质量，1.7B 十几步只能验机制不能测精度；`n=828`（`S0` `S*-Valid` 精确 `n=827`）单 seed `SE≈0.74pp`。
-
-## 五、TACA v3 与 D-Minimal 落地踩坑（Round 4，CPU 离线验证）
-- **M6 写成功锁**：`H(m)` 只接收 `valid_mutated`（`tool_call_ok` + HTTP 2xx + 有效 DB hash 变化），拒绝 `http_500_app` 等脏写；不使用墙钟 `db_hash_before` 作状态键。
-- **M1/M2 因果约束**：`k(u)==0` 死胡同错写后的末文保留 `fail_postfault_prose`；胜轨写后非改库读剥离 $\Delta_{glob}$ 只留 $\Delta_{loc}$。
-- **M3 箱式水填充与残差兜底**：禁用 `use_global_box` 越界回退；切片赋值 `adv[s:e]`；残差 `>5e-5` 时仅在同轮/解锁轮前 $r$ 个有效 token 做 `±1 ULP` 微调至 `<=1e-6`。
-- **`s=0` 等价前提**：`base.yaml` 默认带 `c_hard=0.25, b_exec_enabled=true`，必须显式关闭全部旧开关才与 `S0` 逐 bit 等价。
-
-## 六、Round 5 缺陷修复踩坑（2026-12-21）
-1. **ESS 标量不可跨 microbatch 简单平均**：`actor_metrics.jsonl` 分桶必须输出原始充分统计量 `weight_sum`/`weight_sq_sum`/`resp_tokens`，`summarize_run.py` 跨 microbatch（及按 `global_step` 段去重后）用 Kish ESS $(\sum w)^2 / (n \sum w^2)$ 池化；旧行缺原始和时报 `ess=None` 而不是强行平均。
-2. **TransferQueue 的 `NonTensorData` 容器会吞 `global_step`**：`assign_non_tensor_data` 包装标量后直接 `int(_raw_gs)` 抛 `TypeError`；必须先解包 `.data`（及 0-D Tensor/numpy 标量，拒 `bool`）并检查 `non_tensor_batch`。
-3. **诊断代码禁止宽泛静默 `except: {}`**：`mount_support_guarded_kl` 捕获 `_version_span_bucket_metrics` 异常后至少 `logger.warning` 并写 `bucket_metrics_error` 供 `summarize_run.py` 聚合可见。
-4. **非 TIS 模式不得假装 `cap=2.0`**：`sfc_kl` / `ppo_clip` 不走 token TIS，分桶 `ess`/`is_clip_frac`/`weight_sum`/`weight_sq_sum` 必须为 `None` 并标记 `tis_active=False`；`rsc_tis` 缺合法 threshold 直接 fail-closed。
-5. **Fail-closed 校验必须覆盖全部入口**：只在 `runner_config` 拦截 legacy 冲突不够；`register.py` 与直接调用的 `compute_gvpo_taca_advantages` 必须同步拦截，防止单元测试或脚本绕过 compose 叠加惩罚。
-6. **过滤一致性与指标分母**：`is_readonly_grp` 不可绕过 M6 读原始 `tr.ever_mutated_db`，须读 `grp_feats[*]["mutated"]`；TACA v3 的 `bar_A_good_tool` 不可混入全部 `tool_m`，须严格用 `good_tool_m`。
-7. **YAML 隐藏继承是对比实验头号混杂源**：`arm1_dapo.yaml`（Round 5 修复）与 `arm_no_rsc.yaml`（Round 6 修复）均曾静默继承 `base.yaml` 的 `gvpo_taca + c_hard=0.25 + b_exec_enabled=true`；任何基线臂必须显式声明 `advantage_mode` 并归零旧惩罚，并在启动前检查 `manifest.json` 实际生效字段。
-
-## 七、Round 6 缺陷修复踩坑（2026-12-21）
-1. **胜轨错误轮不能只靠组内边缘统计识别**：TACA v3 胜轨若未检查 `cls in ("hard","exec")`，偶发并自愈的 `invalid_args`/`http_500_app`/`tool_not_found` 会因 `ke=ne` 被判 `pass_decisive_tool` 并放大至 `2.243×`（Wave 1B 共 110 轮）；已修为 `pass_recovered_err` + `hi_m=1.0`，归零 `0/0/0`。
-2. **多卡 `agg_loss` 含 `* dp_size` 缩放**：`verl` 在 `ReduceOp.AVG` 下抵消该因子，但 `actor_metrics.jsonl` 若不记 `dp_size` 而直接按 `global_step` 求和，4 卡会将 `kl_loss`/`d_kl_rev_in`/`leak_barrier` 精确虚报 4×；分桶池化累加原始和则绝不能除 `dp_size`。
-3. **Hydra `initialize_config_dir` 要求绝对路径**：相对 `--verl-dir ./verl` 必须先 `.resolve()`，否则启动立即报 `HydraException`。
-4. **`score_centering=false`（`arm_no_rsc`）曾绕过 `actor_metrics.jsonl`**：Round 7 已通过在 `verl/workers/utils/losses.py` 接入统一 `emit_unified_actor_telemetry` 从架构层面根治（`arm_no_rsc`、`arm_gspo`、`arm2c_rsc_gspo`、`arm2d_rsc_cispo` 均统一输出 `dp_size`/`version_span`/`staleness` 分桶）。
-5. **缺失指标与提前类型转换会静默洗白故障**：分桶缺失 `d_kl`/`head_mass` 若填 `0.0` 会腰斩聚合均值（须输出 `None` 且仅缺 `*_sum` 键回退旧行）；`gate5b_adv_est` 提前 `float()` 会让 `bool` 绕过 fail-closed；`compose_verl_config` 须在 `--dry-run` 阶段即调用 `_assert_arm_matches_rollout_correction`。
-
-## 八、Round 7 正规注册与 Turn-GSPO/CISPO 数学踩坑（2026-12-23）
-1. **GSPO + Score Centering 遗漏活跃掩码会导致反裁剪正反馈发散**：在触发上界裁剪的正优势轮（$A>0, s>1+\epsilon_{\text{high}}$）上，`pg_losses` 梯度归零，但未掩码的 $+A\hat{s}c_t^{(1)}$ 会把 $D_{\text{KL}}(q \| p_\theta^S)$ 推向发散；必须对 `sc_correction` 乘以精确活跃掩码 $\mathbb{I}[\text{pg\_losses2} \le \text{pg\_losses1}] \wedge \mathbb{I}[\log s \le 10.0]$，使被裁剪轮总梯度严格为 `0.0`。
-2. **包含式轮级比率（`inclusive`）与 `loo` 留一比率的漂移差异**：`inclusive` 比率因含 $y_{i,t}$ 自身，单次前向乘单位 $c_t^{(1)}$ 会留下 $O(1/|T_{i,m}|)$ 自耦合协方差残差；改用 `turn_ratio_mode="loo"` 留一轮比率可无需第二次 logits forward 达成严格零期望漂移（`~1e-9`）。
-3. **Turn 模式 vs Token 模式 `weight_fn` 严禁混用**：Turn-GSPO / Turn-CISPO 必须在 `score_centering_logits_processor` 用单位权重 `weight_fn=1` 产 $c_t^{(1)}$，再于 `policy_loss_fn` 乘轮级权重；若误用 token-level 权重会造成双重加权失真。
-4. **D-13 冗余循环轮上界守卫**：TACA v3 胜轨 `pass_redundant_loop` 须与 `pass_recovered_err` 一并锁定 `hi_m=1.0`，否则高通过率组与低 $\phi$ 错误轮共存时水填充可把冗余循环误放大至 `>1.0`。
-5. **Carbon High 独立红队审计踩坑闭环**：① `verl/trainer/utils/config.py` 的 `_validate_score_centering_config` 原先硬编码只放行 `loss_mode == "bypass_mode"`，导致全部 5 个 `@register_policy_loss("async_*")` 在 `main_ppo` 启动即崩（已放行全部 6 模式并在 `runner_config.py` 镜像校验使 `--dry-run` 同构）；② `emit_unified_actor_telemetry` 的 `d_kl_rev_in`/`d_kl_ps_q`/`leak_barrier` 必须按全局有效 token 局部和 `(masked_sum / global_tokens) * dp_size` 写入，防止 `M` 个 micro-batch 在 `summarize_run` 求和后虚报 $M\times$；③ `score_centering=false` 臂（`arm_no_rsc`/`arm_gspo`）不得用假 `1.0` 填充 `sc_support_aligned`/`q_mass_mean`，必须输出 `None` 且 `sc_sampler_head_mass` 须经 `response_mask` 掩码防 jagged 污染；④ 2-policy `bypass_mode=true` 下的 `arm_gspo` 若用 3-policy 的 `[3e-4, 4e-4]` 会因 TIM 漂移严重过裁剪并与 `arm2c_rsc_gspo` 产生 700× clip 混杂，已默认对齐 `[0.2, 0.28]`（上游 3-policy `[3e-4, 4e-4]` 保留为显式 CLI 覆盖）。
+## 四、策略优化与信用分配调参排雷
+1. **GSPO + SC 必须带活跃裁剪掩码与 LOO 比率**：未掩码的 $+A\hat{s}c_t^{(1)}$ 会在上界裁剪轮引发反裁剪正反馈发散，须乘精确活跃掩码使被裁剪轮梯度严格为 `0.0`；`turn_ratio_mode=loo` 配合单位权重 $c_t^{(1)}$ 可单次前向达成 `~1e-9` 零期望漂移；Turn 模式严禁混用 token-level `weight_fn`。
+2. **高 staleness 下 `Seq-GSPO` 输点与 `beta` 校准**：均长 `405` tokens 下整序列比率极难触及 `[0.80, 1.28]` 裁剪线，`Seq-GSPO` 输在旧版本异常轮被稀释漏裁（梯度尖峰）+ 无 LOO SC 漂移；`async_rsc_gspo` 的支持集逆 KL 锚定滞后行为策略 $q$，高 staleness 下 `beta` 须由 `0.01` 降至 `0.003` 防止橡皮筋回拽压制 `S* 0/4` 破零。2-policy `arm_gspo` 须对齐 `[0.2, 0.28]`（防 `3e-4` 产生 700× clip 混杂）。
+3. **TACA v3 守恒与手术刀级 M5**：`H(m)` 仅收 M6 有效 2xx 写；胜轨错误轮（D-01）与冗余循环（D-13）锁定 `hi_m=1.0`；重分配须基于 post-clip headroom 做 fp64 水填充 + `±1 ULP` 涂色。对 `too_many_tool_calls > 1`，**严禁大力度整轮涂黑**（伤 `S*-Valid` 与 `BFCL parallel`），使用 `proto_fault_start_tok` 仅罚首个 `</tool_call>` 之后越界后缀，在线参数建议 `zv_fault_budget_ratio=0.08, zv_fault_c_zv=0.20`。评测主判坚持训练前锁定的 `S*-Valid` / `S*-Proto`（避免事后共同子集 Collider）。

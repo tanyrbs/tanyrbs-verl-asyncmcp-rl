@@ -111,6 +111,7 @@ class TurnSpan:
     # include turn_idx in the anchor.
     state_anchor: str | None = None
     turn_signals: dict[str, float] = field(default_factory=dict)
+    proto_fault_start_tok: int | None = None
 
 
 @dataclass
@@ -170,6 +171,7 @@ def trajectory_to_dict(traj: TrajectoryRecord) -> dict[str, Any]:
                 "max_global_steps": sp.max_global_steps,
                 "state_anchor": sp.state_anchor,
                 "turn_signals": dict(sp.turn_signals or {}),
+                "proto_fault_start_tok": getattr(sp, "proto_fault_start_tok", None),
                 "tool_records": [
                     {
                         "turn_idx": r.turn_idx,
@@ -214,6 +216,7 @@ def trajectory_from_dict(raw: dict[str, Any]) -> TrajectoryRecord:
                 max_global_steps=_opt_int(sp.get("max_global_steps")),
                 state_anchor=str(sp["state_anchor"]) if sp.get("state_anchor") is not None else None,
                 turn_signals={str(k): float(v) for k, v in raw_turn_signals.items()},
+                proto_fault_start_tok=_opt_int(sp.get("proto_fault_start_tok")),
             )
         )
     return TrajectoryRecord(
@@ -1018,19 +1021,30 @@ def _compute_taca_v3_group(
 
 
 def _zv_fault_token_mask(tr: TrajectoryRecord) -> torch.Tensor:
-    """Response tokens on turns with protocol_error / tool_not_found / is_dup_noop."""
+    """Response tokens on turns with protocol_error / tool_not_found / is_dup_noop.
+
+    For ``too_many_tool_calls`` protocol errors that carry ``proto_fault_start_tok``
+    strictly inside ``[start_tok, end_tok)``, mask only the excess suffix
+    ``[proto_fault_start_tok, end_tok)`` so the first valid tool call is protected.
+    """
     torch = _require_torch()
     mask = torch.zeros(tr.response_len, dtype=torch.bool)
     for sp in tr.turns:
-        hit = bool(sp.protocol_error)
-        if not hit:
-            for rec in sp.tool_records:
-                if str(rec.reward_type or "").strip().lower() == "tool_not_found" or bool(rec.is_dup_noop):
-                    hit = True
-                    break
-        if hit:
+        is_proto = bool(sp.protocol_error)
+        has_tool_fault = False
+        for rec in sp.tool_records:
+            if str(rec.reward_type or "").strip().lower() == "tool_not_found" or bool(rec.is_dup_noop):
+                has_tool_fault = True
+                break
+        if is_proto or has_tool_fault:
             s = max(0, int(sp.start_tok))
             e = min(tr.response_len, int(sp.end_tok))
+            if is_proto and not has_tool_fault:
+                p_start = getattr(sp, "proto_fault_start_tok", None)
+                if p_start is not None and not isinstance(p_start, bool):
+                    cand = int(p_start)
+                    if s < cand < e:
+                        s = cand
             if e > s:
                 mask[s:e] = True
     resp_m = torch.tensor(tr.response_mask, dtype=torch.bool)
@@ -1042,6 +1056,7 @@ def compute_group_centered_advantages(
     *,
     dedup_by_uid_traj: bool = True,
     boundary_adv_weight: float = 1.0,
+    normalize_by_std: bool = False,
 ) -> tuple[list[TrajectoryRecord], list[torch.Tensor], dict[str, float]]:
     """Simple, explainable Dr.GRPO/DAPO-style terminal group-centered advantage.
 
@@ -1166,10 +1181,11 @@ def compute_group_centered_advantages(
             kept_groups_boundary += 1
             if group_mode in kept_subclass:
                 kept_subclass[group_mode] += 1
+        std_r = math.sqrt(var) if normalize_by_std else 1.0
         for tr in grp:
             mask = torch.tensor(tr.response_mask, dtype=torch.bool)
             adv = torch.zeros(tr.response_len, dtype=torch.float32)
-            a_term = float(tr.r_task - mean_r)
+            a_term = float((tr.r_task - mean_r) / std_r)
             if group_mode != "normal":
                 a_term = a_term * float(boundary_adv_weight)
             adv[mask] = a_term
@@ -1201,7 +1217,7 @@ def compute_group_centered_advantages(
         adv_final_sq_mean / adv_terminal_sq_mean if adv_terminal_sq_mean > 1e-12 else 0.0
     )
     metrics = {
-        "advantage_mode": "group_centered",
+        "advantage_mode": "grpo_std" if normalize_by_std else "group_centered",
         "gvpo_taca_invoked": 0.0,
         "total_groups": float(total_groups),
         "kept_groups": float(kept_groups),
@@ -1260,6 +1276,7 @@ def compute_gvpo_taca_advantages(
     taca_v3_strength: float = 0.0,
     taca_v3_text_weight: float = 1.0,
     zv_fault_budget_ratio: float = 0.0,
+    zv_fault_c_zv: float = _TACA_V3_ZV_C_ZV,
     diag_out: dict[Any, Any] | None = None,
 ) -> tuple[list[TrajectoryRecord], list[torch.Tensor], dict[str, float]]:
     """Compute token-level advantages per the locked GVPO-TACA contract.
@@ -1353,7 +1370,10 @@ def compute_gvpo_taca_advantages(
         "taca_v3_text_weight", taca_v3_text_weight, 0.1, 1.0
     )
     zv_fault_budget_ratio = _strict_taca_v3_number(
-        "zv_fault_budget_ratio", zv_fault_budget_ratio, 0.0, 0.05
+        "zv_fault_budget_ratio", zv_fault_budget_ratio, 0.0, 0.20
+    )
+    zv_fault_c_zv = _strict_taca_v3_number(
+        "zv_fault_c_zv", zv_fault_c_zv, 0.0, 0.50
     )
     if (
         taca_v3_strength > 0.0 or zv_fault_budget_ratio > 0.0
@@ -1481,10 +1501,10 @@ def compute_gvpo_taca_advantages(
         zv_budget_mass = float(zv_fault_budget_ratio) * step_normal_mixed_abs
     else:
         zv_budget_mass = 0.0
-    zv_raw_mass = _TACA_V3_ZV_C_ZV * float(zv_raw_toks) if zv_fault_budget_ratio > 0.0 else 0.0
+    zv_raw_mass = float(zv_fault_c_zv) * float(zv_raw_toks) if zv_fault_budget_ratio > 0.0 else 0.0
     if zv_budget_mass > 0.0 and zv_raw_mass > 0.0:
         zv_scale = min(1.0, zv_budget_mass / zv_raw_mass)
-        zv_penalty_val = _TACA_V3_ZV_C_ZV * zv_scale
+        zv_penalty_val = float(zv_fault_c_zv) * zv_scale
     else:
         zv_scale = 0.0
         zv_penalty_val = 0.0
@@ -1946,7 +1966,7 @@ def compute_gvpo_taca_advantages(
         "taca_v3_text_weight": float(taca_v3_text_weight),
         "zv_fault_budget_ratio": float(zv_fault_budget_ratio),
         "step_normal_mixed_abs": float(step_abs_metric),
-        "zv_fault_c_zv": float(_TACA_V3_ZV_C_ZV),
+        "zv_fault_c_zv": float(zv_fault_c_zv),
         "zv_fault_step_normal_mixed_abs": float(step_normal_mixed_abs),
         "zv_fault_budget_mass": float(zv_budget_mass),
         "zv_fault_raw_toks": float(zv_raw_toks),
@@ -2035,14 +2055,15 @@ def gate5b_adv_est(
                 taca_v3_strength=_cfg("taca_v3_strength", 0.0),
                 taca_v3_text_weight=_cfg("taca_v3_text_weight", 1.0),
                 zv_fault_budget_ratio=_cfg("zv_fault_budget_ratio", 0.0),
+                zv_fault_c_zv=_cfg("zv_fault_c_zv", _TACA_V3_ZV_C_ZV),
             )
-        elif advantage_mode == "group_centered":
+        elif advantage_mode in ("group_centered", "grpo_std"):
             raw_v3_strength = _cfg("taca_v3_strength", 0.0)
             raw_zv_ratio = _cfg("zv_fault_budget_ratio", 0.0)
             if isinstance(raw_v3_strength, bool) or isinstance(raw_zv_ratio, bool):
                 raise ValueError(
                     "gate5b fail-closed: taca_v3_strength/zv_fault_budget_ratio must not be bool "
-                    f"for advantage_mode=group_centered (got {raw_v3_strength!r}, {raw_zv_ratio!r})"
+                    f"for advantage_mode={advantage_mode} (got {raw_v3_strength!r}, {raw_zv_ratio!r})"
                 )
             try:
                 v3_active = (
@@ -2052,21 +2073,22 @@ def gate5b_adv_est(
             except (TypeError, ValueError) as exc:
                 raise ValueError(
                     "gate5b fail-closed: invalid taca_v3_strength/zv_fault_budget_ratio "
-                    "for advantage_mode=group_centered"
+                    f"for advantage_mode={advantage_mode}"
                 ) from exc
             if v3_active:
                 raise ValueError(
                     "gate5b fail-closed: taca_v3_strength/zv_fault_budget_ratio require "
-                    "advantage_mode='gvpo_taca' (group_centered would silently ignore them)"
+                    f"advantage_mode='gvpo_taca' ({advantage_mode} would silently ignore them)"
                 )
             kept, adv_list, _ = compute_group_centered_advantages(
                 records,
                 boundary_adv_weight=float(_cfg("boundary_adv_weight", 1.0)),
+                normalize_by_std=(advantage_mode == "grpo_std"),
             )
         else:
             raise ValueError(
                 f"gate5b fail-closed: unknown advantage_mode={advantage_mode!r}; "
-                "expected 'group_centered' or 'gvpo_taca'"
+                "expected 'group_centered', 'grpo_std', or 'gvpo_taca'"
             )
         # Rebuild tensor aligned to the kept trajectories in input order (records not in kept -> 0).
         kept_map = {(t.prompt_id, t.traj_id): a for t, a in zip(kept, adv_list, strict=True)}

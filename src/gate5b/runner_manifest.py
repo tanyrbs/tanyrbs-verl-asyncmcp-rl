@@ -127,16 +127,28 @@ def write_run_manifest(
         init_model_resolution = gate5b_cfg.get("init_model_resolution")
         zero_var_groups_filtered_by_r_task = _zero_var_groups_filtered_by_r_task(resolved_cfg)
         _warn_if_zero_var_groups_filtered_by_r_task(zero_var_groups_filtered_by_r_task)
+        v1_cfg = trainer_cfg.get("v1") or {}
+        t_mode = str(v1_cfg.get("trainer_mode") or "").strip().lower()
+        mode_block = (
+            (v1_cfg.get("separate_async") or {})
+            if t_mode == "separate_async"
+            else (v1_cfg.get("colocate_async") or {})
+        )
         key_params = {
             "hardware": {
                 "nnodes": trainer_cfg.get("nnodes"),
                 "n_gpus_per_node": trainer_cfg.get("n_gpus_per_node"),
-                "trainer_mode": (trainer_cfg.get("v1") or {}).get("trainer_mode"),
+                "rollout_nnodes": rollout.get("nnodes"),
+                "rollout_n_gpus_per_node": rollout.get("n_gpus_per_node"),
+                "trainer_mode": v1_cfg.get("trainer_mode"),
                 "total_training_steps": trainer_cfg.get("total_training_steps"),
-                "watermark_batches": ((trainer_cfg.get("v1") or {}).get("colocate_async") or {}).get(
-                    "watermark_batches"
-                ),
+                "watermark_batches": mode_block.get("watermark_batches"),
+                "parameter_sync_step": (v1_cfg.get("separate_async") or {}).get("parameter_sync_step")
+                if t_mode == "separate_async"
+                else None,
+                "checkpoint_backend": (rollout.get("checkpoint_engine") or {}).get("backend"),
                 "gpu_memory_utilization": rollout.get("gpu_memory_utilization"),
+                "standalone_gpu_memory_utilization": rollout.get("standalone_gpu_memory_utilization"),
                 "offload_policy": (actor.get("fsdp_config") or {}).get("offload_policy"),
                 "fsdp_size": (actor.get("fsdp_config") or {}).get("fsdp_size"),
             },
@@ -170,6 +182,7 @@ def write_run_manifest(
                 "taca_v3_strength": gate5b_cfg.get("taca_v3_strength"),
                 "taca_v3_text_weight": gate5b_cfg.get("taca_v3_text_weight"),
                 "zv_fault_budget_ratio": gate5b_cfg.get("zv_fault_budget_ratio"),
+                "zv_fault_c_zv": gate5b_cfg.get("zv_fault_c_zv"),
             },
             "algorithm": {
                 "filter_groups": {
@@ -193,6 +206,7 @@ def write_run_manifest(
                 "taca_v3_strength": gate5b_cfg.get("taca_v3_strength"),
                 "taca_v3_text_weight": gate5b_cfg.get("taca_v3_text_weight"),
                 "zv_fault_budget_ratio": gate5b_cfg.get("zv_fault_budget_ratio"),
+                "zv_fault_c_zv": gate5b_cfg.get("zv_fault_c_zv"),
                 "gamma": algorithm_cfg.get("gamma"),
                 "lam": algorithm_cfg.get("lam"),
                 "norm_adv_by_std_in_grpo": algorithm_cfg.get("norm_adv_by_std_in_grpo"),

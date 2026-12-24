@@ -534,7 +534,8 @@ def v1_advantage_hook(
 
         taca_v3_strength = _cfg_taca_v3("taca_v3_strength", 0.0, 0.0, 3.0)
         taca_v3_text_weight = _cfg_taca_v3("taca_v3_text_weight", 1.0, 0.1, 1.0)
-        zv_fault_budget_ratio = _cfg_taca_v3("zv_fault_budget_ratio", 0.0, 0.0, 0.05)
+        zv_fault_budget_ratio = _cfg_taca_v3("zv_fault_budget_ratio", 0.0, 0.0, 0.20)
+        zv_fault_c_zv = _cfg_taca_v3("zv_fault_c_zv", 0.15, 0.0, 0.50)
 
         filter_groups_enable = _lookup_config_path(
             config, "algorithm.filter_groups.enable", None
@@ -623,16 +624,19 @@ def v1_advantage_hook(
                     taca_v3_strength=float(taca_v3_strength),
                     taca_v3_text_weight=float(taca_v3_text_weight),
                     zv_fault_budget_ratio=float(zv_fault_budget_ratio),
+                    zv_fault_c_zv=float(zv_fault_c_zv),
                     diag_out=taca_v3_diag,
                 )
             except Exception as exc:  # noqa: BLE001
                 _ADV_HOOK_STATS["failure_count"] += 1
                 _ADV_HOOK_STATS["last_error"] = f"advantage computation failed: {exc}"
                 raise
-        elif advantage_mode == "group_centered":
+        elif advantage_mode in ("group_centered", "grpo_std"):
             try:
                 kept, adv_list, metrics = compute_group_centered_advantages(
-                    trajs, boundary_adv_weight=boundary_adv_weight
+                    trajs,
+                    boundary_adv_weight=boundary_adv_weight,
+                    normalize_by_std=(advantage_mode == "grpo_std"),
                 )
             except Exception as exc:  # noqa: BLE001
                 _ADV_HOOK_STATS["failure_count"] += 1
@@ -725,8 +729,9 @@ def v1_advantage_hook(
                         out_metrics[key] = fval
             out_metrics["num_padding_rows"] = float(num_padding_rows)
             out_metrics["partial_groups"] = float(partial_groups)
-            out_metrics["advantage_mode_gvpo_taca"] = 1.0 if taca_invoked else 0.0
-            out_metrics["advantage_mode_group_centered"] = 0.0 if taca_invoked else 1.0
+            out_metrics["advantage_mode_gvpo_taca"] = 1.0 if advantage_mode == "gvpo_taca" else 0.0
+            out_metrics["advantage_mode_group_centered"] = 1.0 if advantage_mode == "group_centered" else 0.0
+            out_metrics["advantage_mode_grpo_std"] = 1.0 if advantage_mode == "grpo_std" else 0.0
             # P0-6 common exit across gvpo_taca and group_centered: a strict-zero
             # advantage batch is signalled by adv.abs().sum() == 0 so the trainer
             # can skip only _update_actor while keeping on_step_end intact.
@@ -757,6 +762,7 @@ def v1_advantage_hook(
                 "taca_v3_strength": float(taca_v3_strength),
                 "taca_v3_text_weight": float(taca_v3_text_weight),
                 "zv_fault_budget_ratio": float(zv_fault_budget_ratio),
+                "zv_fault_c_zv": float(zv_fault_c_zv),
                 "gamma": _lookup_config_path(config, "algorithm.gamma", None),
                 "lam": _lookup_config_path(config, "algorithm.lam", None),
                 "norm_adv_by_std_in_grpo": _lookup_config_path(

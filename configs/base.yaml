@@ -212,6 +212,8 @@ gate5b:
   # (<= ratio * step_normal_mixed_abs; 0.0 = OFF; requires c_hard=0.0,
   # b_exec_enabled=false and no filter_groups.enable&metric=r_task conflict).
   zv_fault_budget_ratio: 0.0
+  # Per-token fault penalty ceiling for M5 ZV budget (default 0.15; [0.0, 0.50]).
+  zv_fault_c_zv: 0.15
   # P0-6: skip only _update_actor on strict-zero advantage batches.
   skip_strict_zero_actor_update: true
   max_tokens_per_turn: 512
