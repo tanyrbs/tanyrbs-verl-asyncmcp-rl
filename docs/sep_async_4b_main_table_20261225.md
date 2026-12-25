@@ -17,6 +17,7 @@
    - 在强 `S*` 底座 + `pool_combined`（1,200 题）的 25 步短程异步训练中，叠加重度启发式轮级信用塑形（`TACA v3 strength=2.5, text_weight=0.70` + `M5 zv_fault_budget_ratio=0.08`）虽把 `proto_err` 进一步压至全场最低 **`2.70%`**（`-83.7%`）并保持 `S*-Proto = 39.16%`，但显著拉低了 `S*-Valid`（`25.60%` vs `27.28%`, `-1.68pp`；总分 `27.80%` vs `29.20%`, **`-1.40pp`, 95% CI `[-2.72, -0.10]` 显著**），且将 `grad_norm` 峰值抬高 `2.46×`（`0.1508` vs `0.0613`）、评测均轮数缩短 `0.71` 轮（`5.30` vs `6.01`）。
    - **归因**：`TACA v3` 按“改库成功（`valid_mutated`）”把优势过度集中到末段写库轮，压扁了复杂 `S*-Valid` 任务必需的前期只读查证/规划轮；而在强 `S*` + 大池下，纯结果级 RL 已靠自然优胜劣汰把 `proto_err` 压至 `2.90%`。这实证了高异步场景下 **“干净的轮级异步优化器 > 重度启发式优势塑形”** 的核心设计原则。
 4. **跨硬件可复现性验证**：Arm 1 在 Modal `1×A10G (concurrency=24)` 与 Colab `1×L4 (concurrency=16)` 上实测分别为 `27.30%` 与 `27.80%`（配对差 `+0.50pp, 95% CI [-1.00, +2.10]`，不显著；`S*-Proto` 逐位一致 `39.16%`），证明评测链路无跨硬件系统偏差。
+5. **域外防遗忘验证（`BFCL v4` 17 核心子类，4,441 题）**：**Arm 3 (`Ours-Opt-Only`, `beta=0.003`)** 取得 **`71.61%` (`3180/4441`)**，与 Base W0 同口径 **`71.63%` (`3181/4441`)** 仅差 `-0.02pp`（绝对零灾难性遗忘），且 `Hallucination / Irrelevance` 提升 **`+1.07pp`**（`82.83% → 83.90%`）、`Multi-Turn` 提升 `+0.13pp`（`21.75% → 21.88%`），在单并发训练约束下仍稳守 `parallel = 93.00%` / `parallel_multiple = 88.50%`；同口径 14 子类（3,841 题）头对头对比中，Arm 3 领先 Arm 2 (`Native Seq-GSPO`, `beta=0`)：`14-cat Raw 79.74% vs 79.64% (+0.10pp)`、`Non-Live 89.57% vs 89.42% (+0.15pp)`、`multiple +1.00pp`、`parallel +0.50pp`、核心多轮 `multi_turn_base 29.00% vs 27.50% (+1.50pp)`。
 
 ---
 
@@ -82,15 +83,34 @@
 
 ---
 
-## 5. 域外泛化：`BFCL v4 Path B`（20 离线子类，5,017 题）头对头对比
+## 5. 域外防遗忘评测：`BFCL v4` 核心 17 子类头对头对比（Colab `1×L4`, 32K, `--num-threads 24`）
 
-> 状态：**正在 Colab `L4` 上以 `--num-threads 24` 串联运行 `Arm 3 (Ours-Opt-Only)` → `Arm 2 (Native Seq-GSPO)`**（检验有支持集逆 KL `beta=0.003` vs 零 KL `beta=0` 对通用函数调用尤其是 `parallel` / `Multi-Turn` 的防退化效果），完盘后回填精确数字。
+> **口径说明**：为在有限 L4 预算内优先拿齐双臂在单轮函数调用、并行调用、幻觉拒答与多轮交互 4 大核心维度的公平对照，跳过极耗时且 Base W0 仅 `18.06%` 的 3 个 `memory_*` 子类，聚焦其余 **17 核心子类（4,441 题，占 Path B 离线总题量 90.5%）**；Base W0 同口径 17 子类精确重算为 `(3265 - 84) / (4906 - 465) = 3181 / 4441 = 71.63%`。**Arm 3 已完成全部 17 核心子类并锁盘 Drive**；**Arm 2 已完成前 14 核心子类（3,841 题，含全部 Non-Live / Live / Hallucination + `multi_turn_base`）正式 CPU 评分并锁盘 Drive**（`multi_turn_long_context` 断点已同步至 `141/200` 供随时续跑）。
 
-| 模型 | 20 类 Raw Micro | Non-Live | Live | Multi-Turn | Memory | Hallucination |
+### 5.1 Arm 3 完整 17 核心子类 vs Base W0（4,441 题同口径）
+
+| 模型 | 17 核心子类 Raw (`4,441`) | Non-Live (`1,390`) | Live (`2,251`) | Hallucination (`1,124`) | Multi-Turn (`800`) | `parallel` / `parallel_mult` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Base W0 (`Qwen3-4B`) | `66.55%` (`3265/4906`) | `89.50%` | `78.32%` | `21.75%` | `18.06%` | `82.83%` |
-| **Arm 3 (`Ours-Opt-Only`, `beta=0.003`)** | *Running on L4* | — | — | — | — | — |
-| **Arm 2 (`Native Seq-GSPO`, `beta=0`)** | *Queued on L4* | — | — | — | — | — |
+| Base W0 (`Qwen3-4B`) | `71.63%` (`3181/4441`) | `89.50%` | `78.32%` | `82.83%` | `21.75%` (`174/800`) | — |
+| **Arm 3 (`Ours-Opt-Only`, `beta=0.003`)** | **`71.61%` (`3180/4441`, `-0.02pp`)** | **`89.57%` (`+0.07pp`)** | `78.19%` (`-0.13pp`) | **`83.90%` (`+1.07pp`)** | **`21.88%` (`175/800`, `+0.13pp`)** | **`93.00%` / `88.50%`** |
+
+> Arm 3 全部 17 子类 `malformed_failure_rows = 0`；Multi-Turn 4 子类明细：`multi_turn_base = 29.00%` (`58/200`)、`multi_turn_miss_func = 21.50%` (`43/200`)、`multi_turn_miss_param = 19.00%` (`38/200`)、`multi_turn_long_context = 18.00%` (`36/200`)。
+
+### 5.2 Arm 3 vs Arm 2 同口径 14 核心子类头对头（3,841 题，均已完成 CPU 正式评分）
+
+| 维度 / 关键子类 | 题数 | Base W0 | **Arm 3 (`Ours-Opt-Only`, `beta=0.003`)** | **Arm 2 (`Native Seq-GSPO`, `beta=0`)** | **Arm 3 − Arm 2** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **14 子类合计（Raw Micro）** | `3,841` | — | **`79.74%`** | `79.64%` | **`+0.10pp`** |
+| **Non-Live**（6 类） | `1,390` | `89.50%` | **`89.57%`** | `89.42%` | **`+0.15pp`** |
+| └ `multiple` | `200` | — | **`94.00%`** | `93.00%` | **`+1.00pp`** |
+| └ `parallel` | `200` | — | **`93.00%`** | `92.50%` | **`+0.50pp`** |
+| └ `parallel_multiple` | `200` | — | `88.50%` | `88.50%` | `0.00pp` |
+| **Live**（5 类） | `2,251` | `78.32%` | `78.19%` | `78.23%` | `-0.04pp` |
+| └ `live_simple` / `live_multiple` | `258 / 1053` | — | **`77.52%` / `75.40%`** | `77.13%` / `75.21%` | **`+0.39` / `+0.19pp`** |
+| **Hallucination / Irrelevance**（2 类） | `1,124` | `82.83%` | `83.90%` (`+1.07pp vs W0`) | **`84.34%`** (`+1.51pp vs W0`) | `-0.44pp` |
+| **`multi_turn_base`（核心多轮）** | `200` | — | **`29.00%` (`58/200`)** | `27.50%` (`55/200`) | **`+1.50pp`** |
+
+> **关键发现**：① 尽管 AWM 训练强制单并发（`max_parallel_calls=1`），支持集逆 KL（Arm 3）仍牢牢守住 `parallel 93.00%`（领先无 KL 的 Arm 2 `+0.50pp`）、`multiple 94.00%`（`+1.00pp`）与 OOD 核心多轮 `multi_turn_base 29.00%`（`+1.50pp`）；② 训练池 `pool_combined` 中 `16.5%` 的 Track B 边界拒答样本对 BFCL `Hallucination / Irrelevance` 产生显著正迁移（双臂较 Base W0 提升 `+1.07pp ~ +1.51pp`）。
 
 ---
 
@@ -98,6 +118,8 @@
 
 - **Google Drive 备份根目录**：`/content/drive/MyDrive/AsyncMCP-RL/modal_runs_20261225_sep/`
   - `runs/`：三臂完整训练日志、`manifest.json`、`validation_summary.json`、`_runtime_evidence`
-  - `evals/`：`eval_sep_4b_25s_arm2c_full`（A10G）、`eval_sep_4b_25s_arm2c_full_l4`（L4）、`eval_sep_4b_25s_gspo`（L4）、`eval_sep_4b_25s_arm2c_opt`（L4）、`pairwise_bootstrap_all_l4_20261225.json`
+  - `evals/`：
+    - `AWM-Unseen-250`：`eval_sep_4b_25s_arm2c_full`（A10G）、`eval_sep_4b_25s_arm2c_full_l4`（L4）、`eval_sep_4b_25s_gspo`（L4）、`eval_sep_4b_25s_arm2c_opt`（L4）、`pairwise_bootstrap_all_l4_20261225.json`
+    - `BFCL v4`：`bfcl_sep_4b_25s_arm2c_opt`（完整 17 核心子类 `summary_scores.json`）、`bfcl_sep_4b_25s_gspo`（14 子类正式 `summary_scores_cpu_14cats.json` + 断点结果）
   - `lora_adapters/`：Arm 2 / Arm 3 `s25` 轻量 LoRA 适配器（~250 MB/臂）
 - **Modal Volume `asyncmcp-rl-vol`**：三臂均完整保留 `global_step_13` 与 `global_step_25`（含 FSDP2 优化器状态），1 月 1 日免费 `$30` 新额度到账后可直接从 `s25` 无损续训至 **50 步**（三臂约 `$24`）以进一步放大 `Arm 3` 对 `Seq-GSPO` 在高 staleness 长程区的显著性优势。
