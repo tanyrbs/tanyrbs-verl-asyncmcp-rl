@@ -141,7 +141,7 @@ bfcl_image = (
         "uv venv /opt/venvs/bfcl --python 3.12",
         (
             f"uv pip install --python {BFCL_PYTHON} "
-            "bfcl-eval==2026.3.23 transformers==5.27.1 pyyaml requests"
+            "bfcl-eval==2026.3.23 transformers==5.27.1 soundfile pyyaml requests"
         ),
         f'{BFCL_PYTHON} -c "import bfcl_eval, transformers; print(\'BFCL_VENV_OK:\', transformers.__version__)"',
     )

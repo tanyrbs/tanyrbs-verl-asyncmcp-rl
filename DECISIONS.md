@@ -1,6 +1,6 @@
 # Decisions（活跃决策总表）
 
-> 更新日期：2026-12-24（完整历史归档见 [docs/archive/DECISIONS_full_20261221.md](docs/archive/DECISIONS_full_20261221.md)；所有生效超参以 `runs/<run_id>/manifest.json` 为准）。
+> 更新日期：2026-12-25（完整历史归档见 [docs/archive/DECISIONS_full_20261221.md](docs/archive/DECISIONS_full_20261221.md)；所有生效超参以 `runs/<run_id>/manifest.json` 为准）。
 
 | id | topic | status | summary |
 | :--- | :--- | :--- | :--- |
@@ -17,4 +17,5 @@
 | `DEC-038` | TACA v3 核心契约 | active | M1–M6 写成功锁 `H(m)` + 层次贝叶斯 + fp64 水填充 + fp32 `±1 ULP` 守恒涂色 + M5 正交 ZV 预算。 |
 | `DEC-039/040` | 遥测与边界修复 | verified | Kish ESS 原始和池化、`NonTensorData` 解包、多卡 `dp_size` 归一、D-01 胜轨错误轮 `hi_m=1.0`、三层 fail-closed、相对 `--verl-dir` 解析。 |
 | `DEC-041` | Round 7 正规注册 | verified (1.7B/4B 1-GPU) | `@register_policy_loss` 注册 5 个 `async_*`（Turn-GSPO/CISPO + LOO 零漂移 SC + 活跃裁剪守卫）、独立 `taca_v3.py`（D-13 修复）、全臂统一 `actor_metrics.jsonl` 遥测；Modal 4B 实测 `arm2c` 胜 DAPO `+1.20pp (p=0.0496)`、`pass^4 16.00%`、`S*-mixed +10.4pp`。 |
-| `DEC-042` | Round 8 手术刀 M5 & 多卡排雷 | CPU-verified; GPU pending | 手术刀 M5 并发后缀掩码 `proto_fault_start_tok`（兼容 512-token 截断并发轮）+ `zv_fault_budget_ratio<=0.20` / `zv_fault_c_zv<=0.50`（`ratio>0=>c_zv>0` fail-closed）；新增 `grpo_std` 与 `arm_grpo` / `arm2c_opt_only`；`modal_2x_a100_40g_sep.yaml` 用 `vllm_nccl` + `runner_config` 自动按 `steps×parameter_sync_step` 同步 `optim.total_training_steps`（25 步→50 更新, warmup=10）+ `topology_contracts` 预检 batch 与 `--max-gpus`；透传 `local_trigger_step` 防 2× 虚报；`modal_train.py` 支持带源池 SHA256 的 `pool_combined` 与修复 `--run-root`/多别名的独立 `bfcl_image`；唯一 `$30` 预算定为 4 臂必留 + 视余额补 GRPO。 |
+| `DEC-042` | Round 8 手术刀 M5 & 多卡排雷 | verified (3-arm trained) | 手术刀 M5 并发后缀掩码 `proto_fault_start_tok`（兼容 512-token 截断并发轮）+ `zv_fault_budget_ratio<=0.20` / `zv_fault_c_zv<=0.50`（`ratio>0=>c_zv>0` fail-closed）；新增 `grpo_std` 与 `arm_grpo` / `arm_dapo` / `arm2c_opt_only`；`modal_2x_a100_40g_sep.yaml` 用 `vllm_nccl` + 全局 `NCCL_CUMEM_ENABLE=0` + `runner_config` 自动按 `steps×parameter_sync_step` 同步 `optim.total_training_steps`（25 步→50 更新, warmup=10）+ `topology_contracts` 预检 batch 与 `--max-gpus`；透传 `local_trigger_step` 防 2× 虚报；`modal_train.py` 合并池 `pool_combined`（1,200 题）与独立 `bfcl_image`（含 `soundfile`）。 |
+| `DEC-043` | 真双卡 `separate_async` 实机验证与评测真合并 | verified (Arm 1 eval done; Arm 2/3 eval pending on Colab) | Modal `tanhaotao758` (`$30`) 完成 `2×A100-40GB separate_async`（`staleness=3.0`, Rollout 隐藏 99.86%, `vllm_nccl` 同步 `3.5s`）完整 3 臂因果链 25 步训练（`Ours-Full` / `Native Seq-GSPO` / `Ours-Opt-Only`，均留 `s13/s25` 供 1 月 1 日无损续训冲 40 步）；根治 `verl.model_merger` 剥离 LoRA 评测陷阱（`_merge_peft_and_verify` 强断言 `max_abs_diff > 1e-6`）；Arm 1 实测 **`Avg@4=27.30% (+7.40pp vs S*, CI [+4.00, +10.90])`**, `pass^4=20.40%`, `proto_err=3.00%` (-82%), `S*-Valid +1.08pp`。Arm 2/3 评测与 BFCL v4 最后 23% 移交 Colab `L4` 完成。 |
