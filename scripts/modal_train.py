@@ -1353,8 +1353,8 @@ def main(
         if eff_gpu.lower() == "auto" and hardware == "modal_2x_a100_40g_sep":
             eff_gpu = "A100-40GB:2"
         is_multi_gpu = ":" in eff_gpu
-        eff_cpu = int(cpu) if int(cpu) > 0 else (16 if is_multi_gpu else None)
-        eff_mem_mb = int(memory_gb) * 1024 if int(memory_gb) > 0 else (98304 if is_multi_gpu else None)
+        eff_cpu = int(cpu) if int(cpu) > 0 else (10 if is_multi_gpu else None)
+        eff_mem_mb = int(memory_gb) * 1024 if int(memory_gb) > 0 else (57344 if is_multi_gpu else None)
         eff_timeout = int(timeout_sec) if int(timeout_sec) > 0 else (9000 if is_multi_gpu else 7200)
         eff_save_freq = int(save_freq) if int(save_freq) > 0 else max(1, (int(steps) + 2) // 2)
         fn = _apply_options(
@@ -1387,7 +1387,9 @@ def main(
 
     if action == "eval":
         eff_timeout = int(timeout_sec) if int(timeout_sec) > 0 else 3600
-        fn = _apply_options(eval_awm_unseen, gpu=gpu, timeout_sec=eff_timeout)
+        eff_cpu = int(cpu) if int(cpu) > 0 else 8
+        eff_mem_mb = int(memory_gb) * 1024 if int(memory_gb) > 0 else 32768
+        fn = _apply_options(eval_awm_unseen, gpu=gpu, timeout_sec=eff_timeout, cpu=eff_cpu, memory_mb=eff_mem_mb)
         res = fn.remote(
             model_or_ckpt=model_dir,
             eval_name=eval_name,
@@ -1408,7 +1410,9 @@ def main(
         eff_gpu = gpu if (gpu and gpu.lower() != "auto") else "A10G"
         eff_timeout = int(timeout_sec) if int(timeout_sec) > 0 else 5400
         eff_threads = int(concurrency) if int(concurrency) != 24 else 8
-        fn = _apply_options(eval_bfcl_v4, gpu=eff_gpu, timeout_sec=eff_timeout)
+        eff_cpu = int(cpu) if int(cpu) > 0 else 8
+        eff_mem_mb = int(memory_gb) * 1024 if int(memory_gb) > 0 else 32768
+        fn = _apply_options(eval_bfcl_v4, gpu=eff_gpu, timeout_sec=eff_timeout, cpu=eff_cpu, memory_mb=eff_mem_mb)
         res = fn.remote(
             model_or_ckpt=model_dir,
             eval_name=eval_name,
